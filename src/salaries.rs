@@ -340,6 +340,19 @@ impl Store {
         Ok(())
     }
 
+    /// What an employee earns in a full month at the salary of a date.
+    pub(crate) fn full_month(
+        &self,
+        company: i64,
+        employee: i64,
+        on: &str,
+    ) -> Result<Vec<PayAmount>> {
+        match self.salary(company, employee, on)? {
+            Some((_, lines)) => work_out(&lines, &self.head_kinds(company)?, 1, 1),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn head_kinds(&self, company: i64) -> Result<HashMap<i64, PayHeadKind>> {
         Ok(self
             .pay_heads(company)?

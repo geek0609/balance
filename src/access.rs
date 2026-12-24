@@ -100,6 +100,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("held_vouchers", "Held voucher"),
     ("held_voucher_lines", "Held voucher line"),
     ("payroll_employees", "Employee"),
+    ("employee_details", "Employee details"),
+    ("pay_head_uses", "Pay head use"),
     ("payroll_accruals", "Salary"),
     ("salary_lines", "Salary structure"),
     ("attendance", "Attendance"),

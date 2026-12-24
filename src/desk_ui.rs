@@ -63,6 +63,12 @@ const REPORTS: Menu = &[
             ("payroll list", "Salaries"),
             ("payroll sheet", "Pay sheet"),
             ("payroll slip", "Payslip"),
+            ("payroll pf-file", "Provident fund file"),
+            ("payroll esi", "ESI contribution"),
+            ("payroll income-tax", "Income tax on salaries"),
+            ("payroll transfer", "Bank transfer list"),
+            ("employee details", "UAN, PAN and bank account"),
+            ("pay-head use", "What a pay head is for"),
         ],
     ),
 ];
@@ -167,6 +173,7 @@ enum Shown {
         json: Value,
     },
     Page(String),
+    Text(String),
 }
 
 type Drafts = BTreeMap<&'static str, Draft>;
@@ -340,6 +347,7 @@ fn plain(value: &Value) -> String {
 fn shown(answer: Answer, command: &str, company: &str) -> Shown {
     match answer {
         Answer::Page(html) => Shown::Page(html),
+        Answer::Text(text) => Shown::Text(text),
         Answer::Table(mut table) => {
             if follow(command).is_none() {
                 // Other tables lead to a voucher when they name one.
@@ -907,6 +915,15 @@ impl App {
                             opened = table.rows[row].key;
                         }
                     }
+                    Shown::Text(text) => {
+                        if theme::primary_button(ui, "Save file").clicked() {
+                            report = save_text(desk.form.name, text, "txt");
+                        }
+                        ui.add_space(6.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("text-file")
+                            .show(ui, |ui| ui.monospace(text));
+                    }
                     Shown::Page(html) => {
                         ui.label("The page is ready.");
                         if theme::primary_button(ui, "Open to print").clicked() {
@@ -1004,10 +1021,14 @@ impl App {
 }
 
 fn save_json(command: &str, json: &Value) -> Option<Result<String, String>> {
-    let name = format!("{}.json", sentence(command));
-    let path = dialogs::save_file("Save file", &name, "JSON file", "json")?;
+    save_text(command, &format!("{json:#}\n"), "json")
+}
+
+fn save_text(command: &str, text: &str, kind: &str) -> Option<Result<String, String>> {
+    let name = format!("{}.{kind}", sentence(command));
+    let path = dialogs::save_file("Save file", &name, "File for the portal", kind)?;
     Some(
-        std::fs::write(&path, format!("{json:#}\n"))
+        std::fs::write(&path, text)
             .map(|()| format!("Exported {}", path.display()))
             .map_err(|error| format!("Cannot save the file: {error}")),
     )

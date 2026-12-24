@@ -12,6 +12,7 @@ use crate::{
     parse_quantity,
     payroll::{EmployeeDraft, PayAmount, PayHeadDraft, PayHeadKind, PayrollDraft},
     payroll_payments::PayrollPaymentDraft,
+    payroll_returns::HeadUse,
     reorder::ReorderRule,
     salaries::{parse_days, Pay, Rounding, SalaryLine},
     stock_counts::{CountLine, StockCountDraft},
@@ -27,6 +28,7 @@ const DATE: Arg = arg("date", Date, "Defaults to today");
 const REASON: Arg = arg("reason", Text, "Reason").must();
 const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
 const NAME: Arg = arg("name", Text, "Name").must().bare();
+const MONTH: Arg = arg("month", Text, "Month such as 2026-04").must().bare();
 const EMPLOYEE: Arg = arg("employee", Name, "Employee code or name").must();
 
 pub(super) const COMMANDS: &[Command] = &[
@@ -441,8 +443,105 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("month", Text, "Month such as 2026-04").must().bare(),
             arg("employee", Name, "One employee only"),
             arg("date", Date, "Voucher date. Defaults to the last day of the month"),
+            arg("income-tax", Flag, "Work out the income tax and deduct it. See payroll income-tax"),
         ],
         run: payroll_run,
+    },
+    Command {
+        name: "employee details",
+        about: "Numbers and bank account of an employee for returns and transfers. Options left out stay as they are",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("uan", Text, "Universal account number of the provident fund"),
+            arg("esi-number", Text, "Insurance number"),
+            arg("pan", Text, "PAN"),
+            arg("account", Text, "Bank account number"),
+            arg("ifsc", Text, "IFSC of the branch"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let id = employee(c, company)?;
+            let mut details = c.store.employee_details(id)?;
+            for (name, slot) in [
+                ("uan", &mut details.uan),
+                ("esi-number", &mut details.esi_number),
+                ("pan", &mut details.pan),
+                ("account", &mut details.account_number),
+                ("ifsc", &mut details.ifsc),
+            ] {
+                if let Some(value) = c.given(name) {
+                    *slot = value.to_owned();
+                }
+            }
+            c.store.save_employee_details(company, id, &details)?;
+            done(id, "Employee details saved")
+        },
+    },
+    Command {
+        name: "pay-head use",
+        about: "Say what a pay head is for, so that the provident fund, ESI and income tax returns find it",
+        writes: true,
+        args: &[
+            arg("pay-head", Name, "Pay head").must().bare(),
+            arg(
+                "for",
+                Choice(&["pf", "employer-pf", "employer-pension", "esi", "employer-esi", "income-tax", "nothing"]),
+                "What it is",
+            )
+            .must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let heads: Vec<_> = c.store.pay_heads(company)?.into_iter().map(|h| (h.id, h.details.name)).collect();
+            let head = pick("pay head", c.text("pay-head"), &heads)?;
+            let used = match c.text("for") {
+                "nothing" => None,
+                name => Some(HeadUse::parse(name)?),
+            };
+            c.store.set_head_use(company, head, used)?;
+            done(head, "Pay head saved")
+        },
+    },
+    Command {
+        name: "payroll pf-file",
+        about: "Provident fund return (ECR) of a month, as the text file the portal takes",
+        writes: false,
+        args: &[MONTH],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Text(c.store.provident_fund_file(company, c.text("month"))?))
+        },
+    },
+    Command {
+        name: "payroll esi",
+        about: "Wages and contributions of a month for the ESI portal",
+        writes: false,
+        args: &[MONTH],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.state_insurance_table(company, c.text("month"))?))
+        },
+    },
+    Command {
+        name: "payroll transfer",
+        about: "Accounts and net pay of a month, for a bulk bank transfer",
+        writes: false,
+        args: &[MONTH],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.salary_transfer_table(company, c.text("month"))?))
+        },
+    },
+    Command {
+        name: "payroll income-tax",
+        about: "Income tax of the year on each salary and what to deduct in a month",
+        writes: false,
+        args: &[MONTH],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.income_tax_table(company, c.text("month"))?))
+        },
     },
     Command {
         name: "payroll sheet",
@@ -1190,7 +1289,22 @@ fn payroll_run(c: &mut Context<'_>) -> Result<Output> {
         .map(|_| employee(c, company))
         .transpose()?;
     let date = c.date("date")?;
-    let slips = c.store.plan_payroll(company, &month, only)?;
+    let mut slips = c.store.plan_payroll(company, &month, only)?;
+    if c.flag("income-tax") {
+        let head = c.store.income_tax_head(company)?.ok_or_else(|| {
+            Error::Validation("Say which pay head is the income tax with pay-head use".into())
+        })?;
+        for slip in &mut slips {
+            let [.., share] = c.store.income_tax_due(company, slip.employee_id, &month)?;
+            slip.amounts.retain(|pay| pay.head_id != head);
+            if let Ok(amount @ 1..) = i64::try_from(share) {
+                slip.amounts.push(PayAmount {
+                    head_id: head,
+                    amount,
+                });
+            }
+        }
+    }
     let ids = c
         .store
         .post_payroll(company, &month, date.as_deref(), &slips)?;

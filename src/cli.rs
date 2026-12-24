@@ -125,6 +125,8 @@ pub(crate) enum Output {
     Value(Value),
     /// A page to print.
     Page(String),
+    /// A text file for another program.
+    Text(String),
 }
 
 /// What a command works with.
@@ -744,6 +746,8 @@ fn render(output: Output, globals: &Globals) -> std::result::Result<Vec<u8>, Fai
                 "This command makes a page to print. Add --format html or --output FILE.html",
             ))
         }
+        (Output::Text(text), "json") => pretty(&json!({ "text": text })),
+        (Output::Text(text), _) => text.clone().into_bytes(),
         (Output::Value(value), "table") => describe(value).into_bytes(),
         (Output::Value(value), "json") => pretty(value),
         (Output::Value(_), _) => {
@@ -966,7 +970,7 @@ fn batch(context: &mut Context<'_>) -> Result<Output> {
             match (command.run)(&mut context) {
                 Ok(Output::Value(value)) => results.push(value),
                 Ok(Output::Table(table)) => results.push(table.to_json()),
-                Ok(Output::Page(html)) => results.push(json!(html)),
+                Ok(Output::Page(text) | Output::Text(text)) => results.push(json!(text)),
                 Err(error) => {
                     return Err(Error::Validation(format!(
                         "Entry {}: {}",
@@ -1163,6 +1167,85 @@ mod tests {
         }
         let owed = desk.row(&["ledger", "list"], "name", "Asha");
         assert_eq!(owed["balance"], "-17.00");
+    }
+
+    #[test]
+    fn salaries_reach_the_fund_the_insurance_and_the_tax_office() {
+        let desk = Desk::new("returns");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for (name, group) in [
+            ("Salaries", "Indirect Expenses"),
+            ("Salary payable", "Current Liabilities"),
+            ("PF payable", "Current Liabilities"),
+            ("ESI payable", "Current Liabilities"),
+            ("TDS payable", "Current Liabilities"),
+        ] {
+            run(&format!(r#"ledger create "{name}" --under "{group}""#));
+        }
+        for (name, kind, ledger, used) in [
+            ("Basic", "earning", "Salaries", ""),
+            ("Allowance", "earning", "Salaries", ""),
+            ("PF", "deduction", "PF payable", "pf"),
+            ("Tax", "deduction", "TDS payable", "income-tax"),
+            (
+                "Pension",
+                "employer",
+                r#"Salaries" --liability "PF payable"#,
+                "employer-pension",
+            ),
+            (
+                "Employer PF",
+                "employer",
+                r#"Salaries" --liability "PF payable"#,
+                "employer-pf",
+            ),
+        ] {
+            run(&format!(
+                r#"pay-head create "{name}" --kind {kind} --ledger "{ledger}""#
+            ));
+            if !used.is_empty() {
+                run(&format!(r#"pay-head use "{name}" --for {used}"#));
+            }
+        }
+        run(r#"employee create "Asha Rao" --code E1 --payable "Salary payable""#);
+        run(
+            r#"salary set E1 --from 2026-04-01 --line "Basic;amount=100000" --line "Allowance;amount=50000" --line "PF;percent=12;of=Basic;ceiling=15000" --line "Pension;percent=8.33;of=Basic;ceiling=15000" --line "Employer PF;percent=3.67;of=Basic;ceiling=15000""#,
+        );
+        let run_month = |month: &str| run(&format!("payroll run {month} --income-tax"));
+        run_month("2026-04");
+        desk.refused(&["payroll", "pf-file", "2026-04"], 1, "Give the UAN");
+        run("employee details E1 --uan 100200300400 --pan abcde1234f --account 0012345 --ifsc hdfc0000001");
+        let file = desk.ok(&["payroll", "pf-file", "2026-04"]);
+        assert_eq!(
+            file["text"],
+            "100200300400#~#ASHA RAO#~#150000#~#15000#~#15000#~#15000#~#1800#~#1250#~#551#~#0#~#0\r\n"
+        );
+        // 18 lakh a year: 17.25 lakh of income is taxed 1,45,000 and cess.
+        let tax = |month: &str| desk.ok(&["payroll", "income-tax", month])["rows"][0].clone();
+        assert_eq!(tax("2026-04")["tax_of_the_year"], "150800.00");
+        assert_eq!(tax("2026-05")["deducted_so_far"], "12567.00");
+        for month in 5..=12 {
+            run_month(&format!("2026-{month:02}"));
+        }
+        for month in ["2027-01", "2027-02", "2027-03"] {
+            run_month(month);
+        }
+        let sheet = desk.ok(&[
+            "payroll",
+            "sheet",
+            "--from",
+            "2026-04-01",
+            "--to",
+            "2027-03-31",
+        ]);
+        assert_eq!(sheet["rows"][0]["tax"], "150800.00");
+        let list = desk.ok(&["payroll", "transfer", "2026-04"]);
+        assert_eq!(list["rows"][0]["account_number"], "0012345");
+        assert_eq!(list["rows"][0]["amount"], "135633.00");
     }
 
     #[test]

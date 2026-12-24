@@ -67,6 +67,8 @@ pub enum Answer {
     Value(Value),
     /// A page to print.
     Page(String),
+    /// A text file for another program.
+    Text(String),
 }
 
 /// Commands about files and databases have their own screens, or make no sense
@@ -154,7 +156,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("centre" | "share", _) | ("under", "centre") => Source::CostCentre,
         ("group" | "under", _) => Source::AccountGroup,
         ("employee", _) => Source::Employee,
-        ("pay", _) => Source::PayHead,
+        ("pay" | "pay-head", _) => Source::PayHead,
         ("list", _) => Source::PriceList,
         ("invoice" | "bill", _) => Source::Invoice,
         ("order", _) => Source::Order,
@@ -277,6 +279,7 @@ pub fn submit(
         Output::Table(table) => Answer::Table(table),
         Output::Value(value) => Answer::Value(value),
         Output::Page(html) => Answer::Page(html),
+        Output::Text(text) => Answer::Text(text),
     })
 }
 
