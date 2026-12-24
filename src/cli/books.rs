@@ -209,7 +209,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("under", Name, "Account group").must(),
             arg("opening", Text, "Opening balance, such as 5000 or 5000 Cr"),
             arg("opening-date", Date, "Defaults to the start of the financial year"),
-            GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
+            GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, ACCOUNT_NUMBER, IFSC, ACCOUNT_NAME, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_create,
     },
@@ -221,7 +221,7 @@ pub(super) const COMMANDS: &[Command] = &[
             LEDGER,
             arg("rename", Text, "New name"),
             arg("under", Name, "New account group"),
-            GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
+            GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, ACCOUNT_NUMBER, IFSC, ACCOUNT_NAME, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_update,
     },
@@ -354,6 +354,13 @@ const PINCODE: Arg = arg("pincode", Text, "Postal code");
 const EMAIL: Arg = arg("email", Text, "Email address");
 const PHONE: Arg = arg("phone", Text, "Phone number");
 const PAN: Arg = arg("pan", Text, "Income tax PAN");
+const ACCOUNT_NUMBER: Arg = arg("account-number", Text, "Bank account to pay to");
+const IFSC: Arg = arg("ifsc", Text, "IFSC of that account's branch");
+const ACCOUNT_NAME: Arg = arg(
+    "account-name",
+    Text,
+    "Name on that account. Defaults to the ledger's",
+);
 const REGISTRATION: Arg = arg(
     "registration",
     Choice(&[
@@ -597,6 +604,18 @@ fn save_ledger_facts(c: &mut Context<'_>, company: i64, ledger: i64) -> Result<(
     if let Some(head) = c.given("tax-head") {
         head.clone_into(&mut details.duty_head);
         details.tax_type = "GST".into();
+    }
+    if let Some(number) = c.given("account-number") {
+        details.account_number = number.replace(' ', "");
+    }
+    if let Some(ifsc) = c.given("ifsc") {
+        details.ifsc = ifsc.to_uppercase();
+        if !ifsc.is_empty() && !crate::supplier_dues::valid_ifsc(&details.ifsc) {
+            return Err(Error::Validation("An IFSC looks like HDFC0001234".into()));
+        }
+    }
+    if let Some(name) = c.given("account-name") {
+        name.clone_into(&mut details.account_holder);
     }
     if details != before {
         c.store.save_ledger_details(company, ledger, &details)?;

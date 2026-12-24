@@ -3922,6 +3922,118 @@ mod tests {
     }
 
     #[test]
+    fn trade_reports_and_dues_to_small_suppliers() {
+        let desk = Desk::new("trade");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "unit create Kg",
+            "item create Wire --unit Kg",
+            "invoice create --kind purchase --party Metro --number P1 --date 2026-04-05 --line \"Bolt; qty=100; rate=12\" --line \"Wire; qty=10; rate=50\"",
+            "invoice create --kind sale --party Asha --number S1 --date 2026-04-10 --line \"Bolt; qty=50; rate=20\" --line \"Wire; qty=4; rate=80\"",
+            "invoice return --invoice S1 --number C1 --date 2026-06-15 --reason Damaged --line \"Bolt; qty=5\"",
+            "invoice return --invoice P1 --number D1 --date 2026-06-16 --reason Damaged --line \"Wire; qty=1\"",
+            "item reorder Wire --level 10 --quantity 5",
+            "party pay --party Metro --bank Bank --bill P1=700 --date 2026-05-10",
+            "party pay --party Metro --bank Bank --bill P1=300 --date 2026-06-20",
+            "invoice create --kind purchase --party Metro --number P2 --date 2026-07-01 --line \"Wire; qty=1; rate=1000\"",
+            "party pay --party Metro --bank Bank --bill P2=400 --date 2026-08-01",
+        ] {
+            run(line);
+        }
+        let table = |line: &str| run(line)["rows"].as_array().unwrap().clone();
+        let to = "--from 2026-04-01 --to 2026-06-30";
+        let bills = table(&format!("report profit {to}"));
+        assert_eq!(bills.len(), 3);
+        assert_eq!(
+            (&bills[0]["cost"], &bills[0]["profit"]),
+            (&json!("750.00"), &json!("570.00"))
+        );
+        assert_eq!(bills[1]["profit"], "-45.00");
+        let items = table(&format!("report profit --by item {to}"));
+        assert_eq!(items[0]["quantity"], "45");
+        assert_eq!(items[0]["profit"], "405.00");
+        assert_eq!(items[2]["profit"], "525.00");
+        let goods = table(&format!("report trade {to}"));
+        assert_eq!(goods[1]["bought"], "9");
+        assert_eq!(goods[1]["purchases"], "450.00");
+        assert_eq!(goods[1]["average_price"], "80.00");
+        assert_eq!(
+            table(&format!("report trade --by party --item Wire {to}")).len(),
+            3
+        );
+        let months = table(&format!("report register sales {to}"));
+        assert_eq!(
+            [&months[0]["amount"], &months[1]["vouchers"]],
+            [&json!("1320.00"), &json!(0)]
+        );
+        let months = table(&format!("report ledger Asha --monthly {to}"));
+        assert_eq!(
+            [&months[2]["balance"], &months[3]["balance"]],
+            ["1320.00", "1220.00"]
+        );
+        assert_eq!(table("report reorder")[0]["to_order"], "5");
+
+        assert_eq!(table("report msme --as-of 2026-09-30").len(), 1);
+        run("ledger msme Metro --size small --udyam udyam-mh-01-0001234 --activity services");
+        let dues = table("report msme --as-of 2026-09-30 --bank-rate 6");
+        assert_eq!(
+            [
+                &dues[0]["pay_by"],
+                &dues[0]["days_late"],
+                &dues[0]["late"],
+                &dues[1]["late"]
+            ],
+            [
+                &json!("2026-04-20"),
+                &json!(163),
+                &json!("650.00"),
+                &json!("600.00")
+            ]
+        );
+        let form = &table("report msme-form --from 2026-04-01 --to 2026-09-30")[0];
+        assert_eq!(
+            [
+                &form["paid_within_45_days"],
+                &form["paid_after_45_days"],
+                &form["owed_up_to_45_days"],
+                &form["owed_over_45_days"]
+            ],
+            ["1100.00", "350.00", "0.00", "1250.00"]
+        );
+        run("ledger msme Metro --size small --activity trading");
+        assert_eq!(table("report msme --as-of 2026-09-30").len(), 1);
+        desk.refused(
+            &[
+                "ledger", "msme", "Metro", "--size", "small", "--udyam", "12",
+            ],
+            1,
+            "UDYAM-MH",
+        );
+
+        let payments = "bank payments Bank --from 2026-05-01 --to 2026-06-30";
+        assert_eq!(table(payments).len(), 1);
+        desk.refused(
+            &["ledger", "update", "Metro", "--ifsc", "HDFC123"],
+            1,
+            "IFSC",
+        );
+        run("ledger update Metro --account-number \"1234 5678\" --ifsc hdfc0001234");
+        let sent = table(payments);
+        assert_eq!(
+            [
+                &sent[0]["account_number"],
+                &sent[0]["method"],
+                &sent[2]["amount"]
+            ],
+            ["12345678", "NEFT", "1000.00"]
+        );
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();

@@ -5,6 +5,7 @@ use crate::{
     item_labels::StockSort,
     letters::Letter,
     reports::{Detail, Period},
+    trade_reports::{RegisterBy, TradeBy},
     Error, Result,
 };
 use chrono::{Datelike, NaiveDate};
@@ -105,14 +106,170 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "report ledger",
         about: "Entries and running balance of one ledger, including cash and bank books",
         writes: false,
-        args: &[arg("ledger", Name, "Ledger").must().bare(), FROM, TO],
+        args: &[
+            arg("ledger", Name, "Ledger").must().bare(),
+            FROM,
+            TO,
+            arg("monthly", Flag, "Totals and balance of each month"),
+        ],
         run: |c| {
             let company = c.company()?;
             let ledger = c.ledger(company, "ledger")?;
             let period = c.period(company)?;
+            if c.flag("monthly") {
+                return Ok(Output::Table(
+                    c.store.ledger_months_table(company, ledger, &period)?,
+                ));
+            }
             Ok(Output::Table(
                 c.store.ledger_table(company, ledger, &period)?,
             ))
+        },
+    },
+    Command {
+        name: "report register",
+        about: "Number and total of vouchers by month, day or type, such as a sales register",
+        writes: false,
+        args: &[
+            arg("type", Text, "One voucher type. Defaults to all").bare(),
+            FROM,
+            TO,
+            arg("by", Choice(&["month", "day", "type"]), "Defaults to month"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let by = match c.text("by") {
+                "day" => RegisterBy::Day,
+                "type" => RegisterBy::Type,
+                _ => RegisterBy::Month,
+            };
+            Ok(Output::Table(c.store.register_table(
+                company,
+                &period,
+                c.optional("type"),
+                by,
+            )?))
+        },
+    },
+    Command {
+        name: "report profit",
+        about: "Sales of goods, their cost and the profit on each bill, item, group or customer",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg(
+                "by",
+                Choice(&["bill", "item", "group", "category", "party"]),
+                "Defaults to bill",
+            ),
+            arg("only", Text, "One item, group, category or customer, as chosen with --by"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let by = trade_by(c, TradeBy::Bill);
+            Ok(Output::Table(c.store.profit_table(
+                company,
+                &period,
+                by,
+                c.optional("only"),
+            )?))
+        },
+    },
+    Command {
+        name: "report trade",
+        about: "Goods bought and sold with average rates, by item, group, category, customer or supplier",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg(
+                "by",
+                Choice(&["item", "group", "category", "party"]),
+                "Defaults to item",
+            ),
+            arg("party", Name, "Dealings with one party only"),
+            arg("item", Name, "One item only"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let party = c
+                .optional("party")
+                .map(|_| c.ledger(company, "party"))
+                .transpose()?;
+            let item = c
+                .optional("item")
+                .map(|name| c.item_named(company, name))
+                .transpose()?;
+            let by = trade_by(c, TradeBy::Item);
+            Ok(Output::Table(
+                c.store.trade_table(company, &period, by, party, item)?,
+            ))
+        },
+    },
+    Command {
+        name: "report msme",
+        about: "Bills of micro and small enterprises, the last day to pay them and what is late",
+        writes: false,
+        args: &[
+            AS_OF,
+            arg("late", Flag, "Only what is late"),
+            arg(
+                "bank-rate",
+                Text,
+                "Bank rate of the Reserve Bank in percent, to work out the interest due",
+            ),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let day = c.date_or_today("as-of")?;
+            let rate = c
+                .optional("bank-rate")
+                .map(crate::gst::parse_percent)
+                .transpose()?;
+            Ok(Output::Table(
+                c.store.msme_table(company, &day, rate, c.flag("late"))?,
+            ))
+        },
+    },
+    Command {
+        name: "report msme-form",
+        about: "Figures of the half-yearly MSME Form 1: paid within 45 days, paid later and still owed",
+        writes: false,
+        args: &[
+            arg(
+                "from",
+                Date,
+                "First day. Defaults to the last half year that is over",
+            ),
+            arg("to", Date, "Last day"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let usual = crate::supplier_dues::last_half_year(&super::today())?;
+            let period = match (c.date("from")?, c.date("to")?) {
+                (None, None) => usual,
+                (Some(from), Some(to)) => Period::new(&from, &to)?,
+                _ => {
+                    return Err(Error::Validation(
+                        "Give both the first and the last day".into(),
+                    ))
+                }
+            };
+            Ok(Output::Table(c.store.msme_form_table(company, &period)?))
+        },
+    },
+    Command {
+        name: "report reorder",
+        about: "Items to order again, counting open orders",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.reorder_table(company)?))
         },
     },
     Command {
@@ -431,6 +588,17 @@ fn day_limits(c: &Context<'_>) -> Result<Vec<i64>> {
         .map(|part| part.trim().parse())
         .collect::<std::result::Result<_, _>>()
         .map_err(|_| Error::Validation("Write --days as numbers such as 30,60,90".into()))
+}
+
+fn trade_by(c: &Context<'_>, usual: TradeBy) -> TradeBy {
+    match c.text("by") {
+        "bill" => TradeBy::Bill,
+        "item" => TradeBy::Item,
+        "group" => TradeBy::StockGroup,
+        "category" => TradeBy::Category,
+        "party" => TradeBy::Party,
+        _ => usual,
+    }
 }
 
 fn detail(c: &Context<'_>) -> Detail {

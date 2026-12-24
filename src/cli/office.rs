@@ -17,6 +17,7 @@ use crate::{
     reorder::ReorderRule,
     salaries::{parse_days, Pay, Rounding, SalaryLine, LEGAL_CEILING},
     stock_counts::{CountLine, StockCountDraft},
+    supplier_dues::Enterprise,
     tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
     tds::Challan,
     terms::LedgerTerms,
@@ -943,6 +944,66 @@ pub(super) const COMMANDS: &[Command] = &[
                 c.store.set_party_price_list(company, ledger, list)?;
             }
             done(ledger, "Terms saved")
+        },
+    },
+    Command {
+        name: "ledger msme",
+        about: "Say that a supplier is a micro, small or medium enterprise, which has to be paid in time",
+        writes: true,
+        args: &[
+            arg("ledger", Name, "Supplier").must().bare(),
+            arg("size", Choice(&["micro", "small", "medium", "none"]), "Size of the enterprise").must(),
+            arg("activity", Choice(&["manufacturing", "services", "trading"]), "What it does. Traders are not covered by the rule"),
+            arg("udyam", Text, "Udyam number, such as UDYAM-MH-01-0001234"),
+            arg("agreed-days", Number, "Days to pay agreed in writing. Without an agreement it is 15"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let before = c.store.enterprise(company, ledger)?.unwrap_or_default();
+            let size = match c.text("size") {
+                "micro" => "Micro",
+                "small" => "Small",
+                "medium" => "Medium",
+                _ => {
+                    c.store.set_enterprise(company, ledger, None)?;
+                    return done(ledger, "No longer kept as a micro, small or medium enterprise");
+                }
+            };
+            let enterprise = Enterprise {
+                size: size.into(),
+                activity: match c.optional("activity") {
+                    Some("manufacturing") => "Manufacturing".into(),
+                    Some("services") => "Services".into(),
+                    Some("trading") => "Trading".into(),
+                    _ => before.activity,
+                },
+                udyam: c.given("udyam").map_or(before.udyam, str::to_owned),
+                agreed_days: match c.number("agreed-days")? {
+                    Some(days) => Some(u32::try_from(days).map_err(|_| Error::Validation("The days must not be negative".into()))?),
+                    None => before.agreed_days,
+                },
+            };
+            c.store.set_enterprise(company, ledger, Some(&enterprise))?;
+            done(ledger, "Saved")
+        },
+    },
+    Command {
+        name: "bank payments",
+        about: "Payments made to accounts of others, to upload on the bank's site. Add --output FILE.csv",
+        writes: false,
+        args: &[
+            BANK,
+            arg("from", Date, "First day. Defaults to the last one"),
+            arg("to", Date, "Last day. Defaults to today"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let to = c.date_or_today("to")?;
+            let from = c.date("from")?.unwrap_or_else(|| to.clone());
+            let period = crate::reports::Period::new(&from, &to)?;
+            Ok(Output::Table(c.store.payment_file_table(company, bank, &period)?))
         },
     },
     Command {

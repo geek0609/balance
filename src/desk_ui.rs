@@ -32,6 +32,7 @@ const REPORTS: Menu = &[
         &[
             ("report day-book", "Day book"),
             ("report ledger", "Ledger statement"),
+            ("report register", "Registers by month"),
             ("ledger list", "Ledger balances"),
             ("report exceptions", "Exceptions"),
             ("held list", "Held vouchers"),
@@ -48,6 +49,17 @@ const REPORTS: Menu = &[
             ("currency balances", "Foreign currency"),
             ("letter reminder", "Payment reminders"),
             ("letter confirmation", "Balance confirmations"),
+        ],
+    ),
+    (
+        "Buying and selling",
+        &[
+            ("report profit", "Profit on sales"),
+            ("report trade", "Purchases and sales"),
+            ("report reorder", "Items to order"),
+            ("report msme", "Dues to small enterprises"),
+            ("report msme-form", "MSME Form 1"),
+            ("ledger msme", "Mark a small enterprise"),
         ],
     ),
     (
@@ -140,6 +152,13 @@ const BANK: Menu = &[
             ("bank reconcile", "Reconciliation"),
             ("bank clear", "Set a clearing date"),
             ("bank unmatch", "Undo a match"),
+        ],
+    ),
+    (
+        "Payments",
+        &[
+            ("bank payments", "Payments to send"),
+            ("ledger update", "Account of a supplier"),
         ],
     ),
     (
@@ -345,7 +364,8 @@ fn follow(command: &str) -> Option<(&'static str, &'static str)> {
         | "report ageing"
         | "budget report"
         | "ledger list" => Some(("report ledger", "ledger")),
-        "report stock" | "item list" => Some(("item movements", "item")),
+        "report msme" | "report msme-form" => Some(("report ledger", "ledger")),
+        "report stock" | "report reorder" | "item list" => Some(("item movements", "item")),
         "report day-book" | "report ledger" | "voucher list" | "bank reconcile" => {
             Some(("voucher show", "voucher"))
         }
