@@ -9,4 +9,3 @@ replacing Tally for daily work.
 4. File directly with the e-invoice and e-way bill portals.
 5. Make the quarterly TDS and TCS return file.
 6. Read scanned bank statements.
-7. Cancel out amounts between companies in combined reports.

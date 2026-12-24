@@ -79,6 +79,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("ledgers", "Ledger"),
     ("ledger_profiles", "Ledger details"),
     ("ledger_terms", "Payment terms"),
+    ("company_ledgers", "Ledger of another company"),
     ("opening_balances", "Opening balance"),
     ("vouchers", "Voucher"),
     ("postings", "Voucher line"),

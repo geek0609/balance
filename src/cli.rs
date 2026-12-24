@@ -3607,6 +3607,108 @@ mod tests {
     }
 
     #[test]
+    fn companies_of_a_group_cancel_out() {
+        let desk = Desk::new("group");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for (company, party, under) in [
+            ("North", "South", "Sundry Debtors"),
+            ("South", "North", "Sundry Creditors"),
+        ] {
+            run(&format!("company create {company}"));
+            for ledger in [
+                format!("{party} --under \"{under}\""),
+                "Sales --under \"Sales Accounts\"".into(),
+                "Purchases --under \"Purchase Accounts\"".into(),
+                "Bank --under \"Bank Accounts\"".into(),
+            ] {
+                run(&format!("--company {company} ledger create {ledger}"));
+            }
+        }
+        let post = |company: &str, debit: &str, credit: &str, amount: &str| {
+            run(&format!(
+                "--company {company} voucher post --type journal --date 2026-05-05 --debit {debit}={amount} --credit {credit}={amount}"
+            ));
+        };
+        post("North", "South", "Sales", "500");
+        post("South", "Purchases", "North", "480");
+        post("South", "Bank", "Sales", "700");
+        let report = |statement: &str, name: &str, more: &str| -> Vec<String> {
+            let row = run(&format!(
+                "combined report --statement {statement} --from 2026-04-01 --to 2026-05-31 {more}"
+            ))["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["particulars"] == name)
+                .unwrap_or_else(|| panic!("{statement} {name}"))
+                .clone();
+            ["north", "south", "cancelled_out", "total"]
+                .iter()
+                .map(|key| row[key].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let cancel = "combined report --cancel --from 2026-04-01 --to 2026-05-31";
+        let asked: Vec<_> = words(cancel);
+        desk.refused(
+            &asked.iter().map(String::as_str).collect::<Vec<_>>(),
+            1,
+            "company link",
+        );
+        run("--company North company link South --other-company South");
+        run("--company South company link North --other-company North");
+        assert_eq!(
+            run("--company North company links")["rows"][0]["company"],
+            "South"
+        );
+        for detail in ["ledgers", "tree", "groups"] {
+            let more = format!("--cancel --detail {detail}");
+            assert_eq!(
+                report("profit-loss", "Sales Accounts", &more),
+                ["500.00", "700.00", "-500.00", "700.00"]
+            );
+            assert_eq!(
+                report("profit-loss", "Purchase Accounts", &more),
+                ["0.00", "480.00", "-480.00", "0.00"]
+            );
+            assert_eq!(
+                report("profit-loss", "Net profit", &more),
+                ["500.00", "220.00", "0.00", "720.00"]
+            );
+            assert_eq!(
+                report("profit-loss", "Difference between the companies", &more)[2..],
+                ["20.00", "20.00"]
+            );
+            assert_eq!(
+                report("balance-sheet", "Assets", &more)[2..],
+                ["-500.00", "700.00"]
+            );
+            assert_eq!(
+                report("balance-sheet", "Liabilities", &more)[2..],
+                ["-500.00", "700.00"]
+            );
+            assert_eq!(
+                report("balance-sheet", "Difference between the companies", &more)[2],
+                "-20.00"
+            );
+        }
+        // Both sides are off by the same 20, once as a debt and once as a cost.
+        assert_eq!(report("trial-balance", "Total", "--cancel")[3], "0.00");
+        assert_eq!(report("trial-balance", "South", "--cancel")[3], "0.00");
+        assert!(run(cancel).to_string().contains("500.00 Dr for South"));
+        post("South", "Purchases", "North", "20");
+        assert!(!run(cancel).to_string().contains("Difference between"));
+        run("--company North company link South");
+        run("--company South company link North");
+        assert!(run("--company North company links")["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();

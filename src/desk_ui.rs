@@ -23,6 +23,8 @@ const REPORTS: Menu = &[
             ("report funds-flow", "Funds flow"),
             ("report ratios", "Ratios"),
             ("combined report", "Several companies"),
+            ("company link", "Ledger for another company"),
+            ("company links", "Ledgers for other companies"),
         ],
     ),
     (

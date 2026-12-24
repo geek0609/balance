@@ -165,7 +165,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("name", "budget") => Source::Budget,
         ("name", "recipe") => Source::Recipe,
         ("name", "scenario") => Source::Scenario,
-        ("into", _) => Source::Company,
+        ("into" | "other-company", _) => Source::Company,
         ("type" | "voucher-type", _) => Source::VoucherType,
         ("line", "salary") => Source::PayHead,
         ("asset", _) => Source::Asset,

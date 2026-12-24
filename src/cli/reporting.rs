@@ -1,7 +1,7 @@
 //! Financial and stock reports.
 use super::{arg, lookup::invoice_kind, Arg, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
-    analysis::Statement,
+    analysis::{Cancelling, Statement},
     item_labels::StockSort,
     letters::Letter,
     reports::{Detail, Period},
@@ -366,6 +366,21 @@ pub(super) const COMMANDS: &[Command] = &[
             FROM,
             TO,
             DETAIL,
+            arg(
+                "cancel",
+                Flag,
+                "Cancel out what the companies owe and sell each other. Link their ledgers first, with company link",
+            ),
+            arg(
+                "stock-profit",
+                Amount,
+                "With --cancel: profit in goods bought from each other and still in stock at the end",
+            ),
+            arg(
+                "opening-stock-profit",
+                Amount,
+                "With --cancel: the same for the stock at the start",
+            ),
         ],
         run: |c| {
             let all: Vec<(i64, String)> = c
@@ -381,6 +396,14 @@ pub(super) const COMMANDS: &[Command] = &[
                     .map(|name| super::lookup::pick("company", name.trim(), &all))
                     .collect::<Result<_>>()?,
             };
+            let cancelling = Cancelling {
+                opening_stock_profit: c.amount("opening-stock-profit")?.unwrap_or(0),
+                closing_stock_profit: c.amount("stock-profit")?.unwrap_or(0),
+            };
+            let cancel = c.flag("cancel");
+            if !cancel && (c.optional("stock-profit").is_some() || c.optional("opening-stock-profit").is_some()) {
+                return Err(Error::Validation("Profit in stock is only taken out with --cancel".into()));
+            }
             let first = *chosen
                 .first()
                 .ok_or_else(|| Error::Validation("There are no companies yet".into()))?;
@@ -395,6 +418,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 statement,
                 &period,
                 detail(c),
+                cancel.then_some(&cancelling),
             )?))
         },
     },

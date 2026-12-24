@@ -115,6 +115,46 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "company link",
+        about: "Say which other company a ledger stands for, so that combined reports can cancel it out",
+        writes: true,
+        args: &[
+            LEDGER,
+            arg("other-company", Name, "Company in the same database. Leave out to remove the link"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let list: Vec<_> = c.store.companies()?.into_iter().map(|c| (c.id, c.name)).collect();
+            let other = c
+                .optional("other-company")
+                .map(|name| super::lookup::pick("company", name, &list))
+                .transpose()?;
+            c.store.link_company_ledger(company, ledger, other)?;
+            done(ledger, if other.is_some() { "Ledger linked" } else { "Link removed" })
+        },
+    },
+    Command {
+        name: "company links",
+        about: "Ledgers that stand for other companies",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            let name = c.store.company_name(company)?;
+            let mut table = ReportTable::new(
+                "Ledgers for other companies",
+                &name,
+                "",
+                &[("Ledger", Column::Text), ("Company", Column::Text)],
+            );
+            for link in c.store.company_ledgers(company)? {
+                table.push(vec![link.ledger.into(), link.other.into()]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
         name: "group list",
         about: "List account groups",
         writes: false,

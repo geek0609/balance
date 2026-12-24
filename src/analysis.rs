@@ -7,6 +7,7 @@ use crate::{
     Error, Result, Store,
 };
 use chrono::Days;
+use std::collections::{HashMap, HashSet};
 
 /// Which statement to combine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,12 +17,31 @@ pub enum Statement {
     BalanceSheet,
 }
 
+/// What to take out of a combined statement.
+#[derive(Debug, Clone, Default)]
+pub struct Cancelling {
+    /// Profit still in goods bought from each other, at the start and the end.
+    pub opening_stock_profit: i64,
+    pub closing_stock_profit: i64,
+}
+
+/// What is taken off the rows of one company, by ledger.
+#[derive(Default)]
+struct Cuts {
+    rows: HashMap<i64, i128>,
+    /// The part of it that changes the profit.
+    profit: HashMap<i64, i128>,
+}
+
+const DIFFERENCE: &str = "Difference between the companies";
+
 #[derive(Default)]
 struct Node {
     name: String,
     style: RowStyle,
     values: Vec<i128>,
     children: Vec<Node>,
+    ledger: bool,
 }
 
 impl Node {
@@ -43,6 +63,7 @@ impl Node {
                     style,
                     values: vec![0; width],
                     children: Vec::new(),
+                    ledger: false,
                 },
             );
             for place in used.iter_mut().filter(|place| **place >= at) {
@@ -52,6 +73,41 @@ impl Node {
         });
         used.push(index);
         index
+    }
+
+    /// The main row with this name, with its amount in the last column.
+    fn last(&mut self, name: &str) -> Option<&mut i128> {
+        self.children
+            .iter_mut()
+            .find(|node| node.name == name)
+            .and_then(|node| node.values.last_mut())
+    }
+
+    /// Put what does not cancel out on a row of its own before another row.
+    fn difference(&mut self, before: usize, amount: i128) {
+        if amount != 0 {
+            let mut values = vec![0; self.children[before].values.len()];
+            *values.last_mut().expect("there is a column") = amount;
+            self.children.insert(
+                before,
+                Node {
+                    name: DIFFERENCE.into(),
+                    style: RowStyle::Group,
+                    values,
+                    ..Node::default()
+                },
+            );
+        }
+    }
+
+    /// Leave out the detail that was only needed to work out the groups.
+    fn prune(&mut self, depth: u8, limit: u8) {
+        self.children.retain(|node| {
+            !(depth > 0 && node.ledger || node.style == RowStyle::Group && depth > limit)
+        });
+        for node in &mut self.children {
+            node.prune(depth + 1, limit);
+        }
     }
 
     fn write(&self, table: &mut ReportTable, depth: u8) {
@@ -66,14 +122,16 @@ impl Node {
 }
 
 /// Lay statements with the same shape side by side. The last column of each is
-/// used, and rows are matched by their place and name.
-fn side_by_side(tables: &[ReportTable]) -> Node {
-    let width = tables.len();
+/// used, and rows are matched by their place and name. With cuts, one more
+/// column holds what is taken off.
+fn side_by_side(tables: &[ReportTable], cuts: Option<&[Cuts]>) -> Node {
+    let width = tables.len() + usize::from(cuts.is_some());
     let mut root = Node::default();
     for (index, table) in tables.iter().enumerate() {
         // The way down to the last row, and the children seen at each level.
         let mut path: Vec<usize> = Vec::new();
         let mut used: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut profit = 0;
         for row in &table.rows {
             let depth = usize::from(row.indent).min(path.len());
             path.truncate(depth);
@@ -92,9 +150,119 @@ fn side_by_side(tables: &[ReportTable]) -> Node {
             }
             path.push(at);
             used.push(Vec::new());
+            let Some(cuts) = cuts.map(|cuts| &cuts[index]) else {
+                continue;
+            };
+            // A ledger is taken off its groups too, and profits carry the sum
+            // of what came before them.
+            let cut = match row.key {
+                Some(ledger) => {
+                    profit += cuts.profit.get(&ledger).unwrap_or(&0);
+                    cuts.rows.get(&ledger).copied().unwrap_or(0)
+                }
+                None if row.style == RowStyle::Total => profit,
+                None => 0,
+            };
+            let mut node = &mut root;
+            for step in &path {
+                node = &mut node.children[*step];
+                node.values[width - 1] += cut;
+            }
+            node.ledger = row.key.is_some();
         }
     }
     root
+}
+
+fn side(amount: i128) -> String {
+    let shown = crate::format_amount(i64::try_from(amount.abs()).unwrap_or(i64::MAX));
+    match amount {
+        0 => "nothing".into(),
+        1.. => format!("{shown} Dr"),
+        _ => format!("{shown} Cr"),
+    }
+}
+
+/// Bring the totals in line with what was taken off the rows, and show what
+/// one company has and the other does not.
+fn settle(root: &mut Node, statement: Statement, cancelling: &Cancelling) -> Result<()> {
+    let opening = i128::from(cancelling.opening_stock_profit);
+    let closing = i128::from(cancelling.closing_stock_profit);
+    let changes: &[(&str, i128)] = match statement {
+        Statement::TrialBalance if opening != 0 || closing != 0 => {
+            return Err(Error::Validation(
+                "Take the profit in stock out of the balance sheet or the profit and loss account"
+                    .into(),
+            ))
+        }
+        Statement::TrialBalance => &[],
+        Statement::ProfitAndLoss => &[
+            ("Opening stock", -opening),
+            ("Closing stock", -closing),
+            ("Gross profit", opening - closing),
+            ("Net profit", opening - closing),
+        ],
+        Statement::BalanceSheet => &[
+            ("Closing stock", -closing),
+            ("Profit and loss account", -closing),
+        ],
+    };
+    let place = |root: &Node, name: &str| root.children.iter().position(|node| node.name == name);
+    let cut = |node: &Node| node.values.last().copied().unwrap_or(0);
+    // Before the profit in stock, as only the dealings can disagree.
+    if let Some(at) = place(root, "Net profit").filter(|_| statement == Statement::ProfitAndLoss) {
+        let left = cut(&root.children[at]);
+        root.difference(at, -left);
+        if let Some(net) = root.last("Net profit") {
+            *net = 0;
+        }
+    }
+    for (name, change) in changes.iter().filter(|(_, change)| *change != 0) {
+        *root.last(name).ok_or_else(|| {
+            Error::Validation(format!(
+                "There is no {} to take profit out of",
+                name.to_lowercase()
+            ))
+        })? += change;
+    }
+    match statement {
+        Statement::ProfitAndLoss => {}
+        Statement::TrialBalance => {
+            if let Some(at) = place(root, "Total") {
+                let left: i128 = root.children[..at].iter().map(cut).sum();
+                root.difference(at, -left);
+            }
+        }
+        Statement::BalanceSheet => {
+            if let Some(profit) = root
+                .children
+                .iter_mut()
+                .find(|node| node.name == "Profit and loss account")
+            {
+                for (name, change) in [
+                    ("Earlier years", -opening),
+                    ("Current year", opening - closing),
+                ] {
+                    if let Some(value) = profit.last(name) {
+                        *value += change;
+                    }
+                }
+            }
+            let (Some(top), Some(middle)) = (place(root, "Liabilities"), place(root, "Assets"))
+            else {
+                return Ok(());
+            };
+            let owed: i128 = root.children[top + 1..middle].iter().map(cut).sum();
+            let owned: i128 = root.children[middle + 1..].iter().map(cut).sum();
+            root.difference(middle, owned - owed);
+            for name in ["Liabilities", "Assets"] {
+                if let Some(total) = root.last(name) {
+                    *total = owned;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Store {
@@ -106,12 +274,16 @@ impl Store {
         statement: Statement,
         period: &Period,
         detail: Detail,
+        cancelling: Option<&Cancelling>,
     ) -> Result<ReportTable> {
         if companies.len() < 2 {
             return Err(Error::Validation("Choose at least two companies".into()));
         }
         let mut tables = Vec::new();
         let mut names = Vec::new();
+        let asked = detail;
+        // What cancels out is known for each ledger.
+        let detail = cancelling.map_or(asked, |_| Detail::Ledgers);
         for (index, company) in companies.iter().enumerate() {
             if companies[..index].contains(company) {
                 return Err(Error::Validation("Give each company once".into()));
@@ -131,6 +303,9 @@ impl Store {
         }
         let mut columns = vec![("Particulars", Column::Text)];
         columns.extend(names.iter().map(|name| (name.as_str(), Column::Money)));
+        if cancelling.is_some() {
+            columns.push(("Cancelled out", Column::Money));
+        }
         columns.push(("Total", Column::Money));
         let subtitle = if statement == Statement::BalanceSheet {
             format!("As at {}", period.to)
@@ -140,7 +315,27 @@ impl Store {
         let title = format!("Combined {}", tables[0].title.to_lowercase());
         let mut table = ReportTable::new(&title, &names.join(", "), &subtitle, &columns);
         table.indian_digits = tables.iter().any(|t| t.indian_digits);
-        side_by_side(&tables).write(&mut table, 0);
+        let mut notes = Vec::new();
+        match cancelling {
+            None => side_by_side(&tables, None).write(&mut table, 0),
+            Some(cancelling) => {
+                let mut cuts = Vec::new();
+                for (company, one) in companies.iter().zip(&tables) {
+                    cuts.push(self.cuts(*company, companies, statement, period, one)?);
+                }
+                let mut root = side_by_side(&tables, Some(&cuts));
+                settle(&mut root, statement, cancelling)?;
+                match asked {
+                    Detail::Ledgers => {}
+                    Detail::Tree => root.prune(0, u8::MAX),
+                    Detail::Groups => {
+                        root.prune(0, u8::from(statement == Statement::TrialBalance));
+                    }
+                }
+                root.write(&mut table, 0);
+                notes = self.disagreements(companies, &names, &period.to)?;
+            }
+        }
         for (name, one) in names.iter().zip(&tables) {
             for note in &one.notes {
                 let note = format!("{name}: {note}");
@@ -149,10 +344,114 @@ impl Store {
                 }
             }
         }
+        table.notes.append(&mut notes);
         table.notes.push(
-            "Amounts between these companies are not cancelled out. All must keep their books in the same currency.".into(),
+            match cancelling {
+                None => "Amounts between these companies are not cancelled out.",
+                Some(_) => "Balances of the ledgers linked to these companies are cancelled out, with the income and expenses on their vouchers. Profit in goods still in stock is only taken out when it is given.",
+            }
+            .into(),
         );
+        table
+            .notes
+            .push("All companies must keep their books in the same currency.".into());
         Ok(table)
+    }
+
+    /// What one company's statement holds for the others.
+    fn cuts(
+        &self,
+        company: i64,
+        companies: &[i64],
+        statement: Statement,
+        period: &Period,
+        table: &ReportTable,
+    ) -> Result<Cuts> {
+        let linked: HashSet<i64> = self
+            .company_ledgers(company)?
+            .into_iter()
+            .filter(|link| companies.contains(&link.other_id))
+            .map(|link| link.ledger_id)
+            .collect();
+        let mut cuts = Cuts::default();
+        if statement != Statement::ProfitAndLoss {
+            for row in &table.rows {
+                if let (Some(key), Some(Cell::Number(value))) = (row.key, row.cells.last()) {
+                    if linked.contains(&key) {
+                        cuts.rows.insert(key, -value);
+                    }
+                }
+            }
+        }
+        if statement == Statement::BalanceSheet {
+            return Ok(cuts);
+        }
+        // A trial balance shows income and expenses since the year began.
+        let from = match statement {
+            Statement::TrialBalance => self.financial_year(company, &period.from)?.from,
+            _ => period.from.clone(),
+        };
+        let dealings = self.dealings(company, &linked, &from, &period.to)?;
+        if statement == Statement::TrialBalance {
+            cuts.rows
+                .extend(dealings.into_iter().map(|(id, amount)| (id, -amount)));
+            return Ok(cuts);
+        }
+        let income: HashSet<i64> = self
+            .ledgers(company)?
+            .into_iter()
+            .filter(|ledger| ledger.category == crate::Category::Income)
+            .map(|ledger| ledger.id)
+            .collect();
+        for (id, amount) in dealings {
+            let shown = if income.contains(&id) {
+                amount
+            } else {
+                -amount
+            };
+            cuts.rows.insert(id, shown);
+            cuts.profit.insert(id, amount);
+        }
+        Ok(cuts)
+    }
+
+    /// Pairs of companies whose books say different things about each other.
+    fn disagreements(
+        &self,
+        companies: &[i64],
+        names: &[String],
+        date: &str,
+    ) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
+        let mut linked = false;
+        for (first, company) in companies.iter().enumerate() {
+            linked |= self
+                .company_ledgers(*company)?
+                .iter()
+                .any(|link| companies.contains(&link.other_id));
+            for (second, other) in companies.iter().enumerate().skip(first + 1) {
+                let one = self.balance_with(*company, *other, date)?;
+                let two = self.balance_with(*other, *company, date)?;
+                if one + two != 0 {
+                    notes.push(format!(
+                        "On {date} {} has {} for {}, and {} has {} for {}",
+                        names[first],
+                        side(one),
+                        names[second],
+                        names[second],
+                        side(two),
+                        names[first],
+                    ));
+                }
+            }
+        }
+        if linked {
+            Ok(notes)
+        } else {
+            Err(Error::Validation(
+                "Say which ledgers stand for the other companies first, with company link".into(),
+            ))
+        }
     }
 
     /// Where money came from in a period and what it was used for, from the
@@ -455,7 +754,7 @@ mod tests {
         let both = [north, south];
         for statement in [Statement::BalanceSheet, Statement::TrialBalance] {
             let table = store
-                .combined_table(&both, statement, &period, Detail::Ledgers)
+                .combined_table(&both, statement, &period, Detail::Ledgers, None)
                 .unwrap();
             assert_eq!(get(&table, "Current"), [900, 63, 963]);
             assert_eq!(
@@ -468,7 +767,13 @@ mod tests {
             );
         }
         let profit = store
-            .combined_table(&both, Statement::ProfitAndLoss, &period, Detail::Ledgers)
+            .combined_table(
+                &both,
+                Statement::ProfitAndLoss,
+                &period,
+                Detail::Ledgers,
+                None,
+            )
             .unwrap();
         assert_eq!(get(&profit, "Fuel"), [100, 0, 100]);
         assert_eq!(get(&profit, "Alpha"), [0, 7, 7]);
@@ -477,7 +782,8 @@ mod tests {
                 &[north, north],
                 Statement::BalanceSheet,
                 &period,
-                Detail::Ledgers
+                Detail::Ledgers,
+                None
             )
             .is_err());
 
