@@ -424,15 +424,17 @@ pub fn stat_tile(
     let inner = card_frame(&p)
         .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
-            ui.set_width(width - 38.0);
-            ui.label(
-                RichText::new(label)
-                    .font(semibold(13.0))
-                    .color(p.text_muted),
-            );
-            ui.add_space(4.0);
-            ui.label(RichText::new(value).font(semibold(22.0)).color(p.text));
-            ui.label(RichText::new(note).size(12.0).color(note_color));
+            ui.vertical(|ui| {
+                ui.set_width(width - 38.0);
+                ui.label(
+                    RichText::new(label)
+                        .font(semibold(13.0))
+                        .color(p.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(value).font(semibold(22.0)).color(p.text));
+                ui.label(RichText::new(note).size(12.0).color(note_color));
+            });
         });
     inner.response
 }
