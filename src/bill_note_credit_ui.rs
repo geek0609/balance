@@ -145,6 +145,10 @@ impl App {
         if action.is_some() {
             self.note_credit_action = action;
         }
+        if self.note_credit_action.is_none() {
+            return;
+        }
+        let invoices = self.all_invoices(company);
         let Some(form) = &mut self.note_credit_action else {
             return;
         };
@@ -158,7 +162,7 @@ impl App {
                 date,
                 amount,
             } => {
-                match self.store.invoices(company) {
+                match &invoices {
                     Ok(invoices) => {
                         let choices = outstanding_bill_choices(invoices.iter().filter(|invoice| {
                             invoice.party_ledger_id == *party && invoice.kind == *kind

@@ -96,6 +96,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("tds_sections", "Tax section"),
     ("tds_entries", "Tax deduction"),
     ("tds_deposits", "Tax deposit"),
+    ("reverse_charge_postings", "Reverse-charge tax"),
     ("held_vouchers", "Held voucher"),
     ("held_voucher_lines", "Held voucher line"),
     ("payroll_employees", "Employee"),
@@ -104,6 +105,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("attendance", "Attendance"),
     ("period_lock_events", "Period lock"),
     ("users", "User"),
+    ("settings", "Setting"),
 ];
 
 /// Not changed by people who only enter new documents.
@@ -118,6 +120,7 @@ const SETTLED: &[&str] = &[
     "invoices",
     "invoice_lines",
     "stock_items",
+    "settings",
 ];
 
 pub(crate) const TABLES: &[&str] = &["users", "audit_log"];

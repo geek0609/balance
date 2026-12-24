@@ -140,6 +140,10 @@ impl App {
         invoice: &InvoiceSummary,
         note: i64,
     ) -> Result<()> {
+        if self.invoice_refund.is_none() {
+            return Ok(());
+        }
+        let invoices = self.all_invoices(company)?;
         let Some(form) = self
             .invoice_refund
             .as_mut()
@@ -166,7 +170,6 @@ impl App {
             );
         }
         if matches!(form.action, CreditAction::Apply) {
-            let invoices = self.store.invoices(company)?;
             let choices = crate::outstanding_bill_choices(invoices.iter().filter(|bill| {
                 bill.kind == invoice.kind && bill.party_ledger_id == invoice.party_ledger_id
             }));

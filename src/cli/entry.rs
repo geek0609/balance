@@ -49,15 +49,15 @@ const MONEY: [Arg; 11] = [
         "Name on the cheque. Defaults to the other ledger",
     ),
 ];
-const INVOICE_UPDATE: [Arg; 19] = {
-    let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 19];
+const INVOICE_UPDATE: [Arg; 20] = {
+    let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 20];
     args[1] = arg(
         "party",
         Name,
         "Another customer or supplier, while nothing is settled",
     );
     let mut index = 2;
-    while index < 19 {
+    while index < 20 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
@@ -217,6 +217,14 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
         old.clone()
     };
     keep_unless_given(c, &mut draft, &old)?;
+    if anew {
+        let before = if draft.party_ledger_id == old.party_ledger_id {
+            saved.total
+        } else {
+            0
+        };
+        trade::check_limit(c, company, &draft, choices.as_ref(), before)?;
+    }
     c.store
         .update_gst_invoice(company, saved.id, &draft, choices.as_ref())?;
     let mut output = trade::created(c, company, saved.id)?;
@@ -322,4 +330,202 @@ pub fn preview_invoice(
         additions,
         total: draft.total()?,
     })
+}
+
+/// A saved voucher as the entry screen fills it in.
+pub enum SavedEntry {
+    /// The values of "invoice update".
+    Invoice(Map<String, Value>),
+    Voucher(crate::Voucher),
+    /// An invoice with details that only its own screen shows.
+    Detailed(i64),
+}
+
+pub fn saved_entry(store: &mut Store, company: i64, voucher: i64) -> Result<SavedEntry> {
+    use rusqlite::OptionalExtension;
+    let invoice: Option<i64> = store
+        .conn
+        .query_row(
+            "SELECT id FROM invoices WHERE company_id = ?1 AND voucher_id = ?2",
+            [company, voucher],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = invoice {
+        return Ok(match invoice_values(store, company, id, voucher)? {
+            Some(values) => SavedEntry::Invoice(values),
+            None => SavedEntry::Detailed(id),
+        });
+    }
+    if store.is_invoice_voucher(company, voucher)? {
+        return Err(Error::Validation(
+            "This voucher settles bills, pays salaries or belongs to another document. Reverse it and enter it again".into(),
+        ));
+    }
+    store
+        .voucher(company, voucher)?
+        .map(SavedEntry::Voucher)
+        .ok_or_else(|| Error::Validation("The voucher is gone".into()))
+}
+
+/// The values that would create an invoice again, if they add up to the same.
+fn invoice_values(
+    store: &mut Store,
+    company: i64,
+    invoice: i64,
+    voucher: i64,
+) -> Result<Option<Map<String, Value>>> {
+    use crate::{format_quantity, inventory::InvoiceDiscount};
+    let draft = store.invoice_draft(company, invoice)?;
+    if !draft.bill_splits.is_empty()
+        || draft.bill_reference.is_some()
+        || draft.lines.iter().any(|line| {
+            !line.extra_allocations.is_empty()
+                || line.rate_basis.is_some()
+                || line.billed_quantity.is_some_and(|q| q > line.quantity)
+        })
+    {
+        return Ok(None);
+    }
+    let names: std::collections::HashMap<i64, String> = store
+        .ledgers(company)?
+        .into_iter()
+        .map(|l| (l.id, l.name))
+        .collect();
+    let name = |id: i64| names.get(&id).cloned().unwrap_or_default();
+    let items: std::collections::HashMap<i64, String> = store
+        .stock_items(company)?
+        .into_iter()
+        .map(|i| (i.id, i.name))
+        .collect();
+    let godowns: std::collections::HashMap<i64, String> = store
+        .stock_locations(company)?
+        .into_iter()
+        .map(|l| (l.id, l.name))
+        .collect();
+    let mut lines = Vec::new();
+    for line in &draft.lines {
+        let billed = line.billed_quantity.unwrap_or(line.quantity);
+        let mut map = Map::new();
+        let mut put = |key: &str, value: String| map.insert(key.into(), json!(value));
+        put(
+            "item",
+            items.get(&line.item_id).cloned().unwrap_or_default(),
+        );
+        put("qty", format_quantity(billed.into()));
+        put("rate", format_amount(line.unit_price));
+        put(
+            "godown",
+            godowns.get(&line.location_id).cloned().unwrap_or_default(),
+        );
+        match &line.discount {
+            InvoiceDiscount::None => None,
+            InvoiceDiscount::Percent(rate) => put("discount", format!("{rate}%")),
+            InvoiceDiscount::Fixed(amount) => put("discount", format_amount(*amount)),
+        };
+        if line.quantity > billed {
+            put("free", format_quantity((line.quantity - billed).into()));
+        }
+        if let Some(ledger) = line.trade_ledger_id {
+            put("ledger", name(ledger));
+        }
+        if let Some(batch) = line.batch_id {
+            let name = store
+                .stock_batches(company, line.item_id)?
+                .into_iter()
+                .find(|b| b.id == batch)
+                .map(|b| b.name);
+            put("batch", name.unwrap_or_default());
+        }
+        lines.push(Value::Object(map));
+    }
+    let details = store.voucher_details(company, voucher)?;
+    let mut values = Map::new();
+    let mut put = |key: &str, value: String| {
+        if !value.is_empty() {
+            values.insert(key.into(), json!(value));
+        }
+    };
+    put("kind", draft.kind.as_str().to_lowercase());
+    put("party", name(draft.party_ledger_id));
+    put("ledger", name(draft.trade_ledger_id));
+    put("date", draft.date.clone());
+    put("number", draft.reference.clone());
+    put("narration", draft.narration.clone());
+    put("due", draft.due_date.clone().unwrap_or_default());
+    put(
+        "credit-days",
+        draft.credit_days.map(|d| d.to_string()).unwrap_or_default(),
+    );
+    put(
+        "supplier-number",
+        draft.external_reference.number.clone().unwrap_or_default(),
+    );
+    put(
+        "supplier-date",
+        draft.external_reference.date.clone().unwrap_or_default(),
+    );
+    put("place-of-supply", details.place_of_supply.clone());
+    if details.reverse_charge {
+        values.insert("reverse-charge".into(), json!(true));
+    }
+    if !lines.is_empty() {
+        values.insert("line".into(), Value::Array(lines));
+    }
+    let total = draft.total()?;
+    let taxes = |additions: &[(String, i64)]| {
+        let mut list = additions.to_vec();
+        list.sort();
+        list
+    };
+    let mut before: Vec<(String, i64)> = draft
+        .tax_ledger_id
+        .map(|id| (name(id), draft.tax_amount))
+        .into_iter()
+        .chain(
+            draft
+                .additional_taxes
+                .iter()
+                .map(|t| (name(t.ledger_id), t.amount)),
+        )
+        .collect();
+    before.sort();
+    // The last charge may be what rounded the total.
+    let rounding = draft
+        .adjustments
+        .last()
+        .filter(|a| a.amount.abs() < 100)
+        .map(|a| a.ledger_id);
+    for round_off in [rounding, None] {
+        let mut values = values.clone();
+        let mut charges = draft.adjustments.as_slice();
+        if let Some(ledger) = round_off {
+            charges = &charges[..charges.len() - 1];
+            values.insert("round-off".into(), json!(name(ledger)));
+        }
+        if !charges.is_empty() {
+            let charges: Vec<Value> = charges
+                .iter()
+                .map(|a| json!(format!("{}={}", name(a.ledger_id), format_amount(a.amount))))
+                .collect();
+            values.insert("charge".into(), Value::Array(charges));
+        }
+        for flag in ["", "export-with-tax", "no-gst"] {
+            let mut values = values.clone();
+            if !flag.is_empty() {
+                values.insert(flag.into(), json!(true));
+            }
+            let Ok(shown) = preview_invoice(store, company, &values) else {
+                continue;
+            };
+            let mut after = shown.additions;
+            if round_off.is_some() {
+                after.pop();
+            }
+            if shown.total == total && taxes(&after) == before {
+                return Ok(Some(values));
+            }
+        }
+    }
+    Ok(None)
 }

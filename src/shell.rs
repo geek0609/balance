@@ -6,8 +6,8 @@ use crate::{App, Page};
 use balance::inventory::InvoiceKind;
 use balance::{DayBookEntry, VoucherKind};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, RichText,
-    Sense, Stroke, Theme, Vec2,
+    self, emath::GuiRounding as _, Align, Align2, Color32, CornerRadius, FontId, Key, Layout,
+    Margin, Modifiers, RichText, Sense, Stroke, Theme, Vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,14 @@ pub(crate) const NAV: &[NavSection] = &[
     NavSection {
         title: "Transactions",
         items: &[
+            nav(
+                Page::Entry,
+                "⌨",
+                "Entry",
+                "Enter vouchers and invoices",
+                "Payments, receipts, journals, sales and purchases with the keyboard",
+                "entry voucher invoice payment receipt contra journal sales purchase post",
+            ),
             nav(
                 Page::Voucher,
                 "✏",
@@ -424,6 +432,11 @@ pub(crate) struct Shell {
 }
 
 impl Shell {
+    /// The change counter of other computers, as last looked at.
+    pub(crate) fn seen_version(&self) -> Option<i64> {
+        self.seen.map(|(_, version)| version)
+    }
+
     pub(crate) fn go_to_is_open(&self) -> bool {
         self.go_to.is_some()
     }
@@ -456,10 +469,12 @@ struct DashboardData {
 }
 
 pub(crate) fn today() -> String {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + OFFSET.get_or_init(balance::cli::local_offset);
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|d| d.date_naive().format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -564,6 +579,7 @@ impl App {
             return self.sign_in_screen(ctx, &p);
         }
         self.notice_others(ctx);
+        self.notice_backups();
         self.handle_shortcuts(ctx);
         self.sidebar(ctx, &p);
         self.status_bar(ctx, &p);
@@ -604,6 +620,7 @@ impl App {
             for desk in self.desks.values_mut() {
                 desk.refresh();
             }
+            self.entries.refresh();
         }
         self.shell.seen = Some((Instant::now(), version));
     }
@@ -699,51 +716,6 @@ impl App {
         self.shell.dashboard = None;
     }
 
-    fn open_voucher(&mut self, kind: VoucherKind) {
-        self.navigate(Page::Voucher);
-        if self.voucher_kind != kind {
-            if self.editing_voucher.is_some()
-                || !self.voucher_reference.trim().is_empty()
-                || !self.narration.trim().is_empty()
-                || self
-                    .lines
-                    .iter()
-                    .any(|line| line.ledger.is_some() || !line.amount.trim().is_empty())
-            {
-                self.message =
-                    "Finish the current voucher before starting one of a different type.".into();
-            } else {
-                self.voucher_kind = kind;
-            }
-        }
-    }
-
-    fn open_invoice(&mut self, kind: InvoiceKind) {
-        self.navigate(Page::Invoice);
-        if self.invoice_kind != kind {
-            if self.invoice_draft_in_use()
-                || !self.invoice_reference.trim().is_empty()
-                || !self.invoice_bill_reference.trim().is_empty()
-                || !self.invoice_bill_splits.is_empty()
-                || !self.invoice_narration.trim().is_empty()
-                || !self.invoice_tax_amount.trim().is_empty()
-                || !self.invoice_additional_taxes.is_empty()
-                || !self.invoice_adjustments.is_empty()
-                || self.invoice_lines.iter().any(|line| {
-                    line.item.is_some()
-                        || !line.quantity.trim().is_empty()
-                        || !line.billed_quantity.trim().is_empty()
-                        || !line.price.trim().is_empty()
-                })
-            {
-                self.message =
-                    "Finish the current invoice before starting one of a different type.".into();
-            } else {
-                self.invoice_kind = kind;
-            }
-        }
-    }
-
     fn run(&mut self, ctx: &egui::Context, action: Action) {
         let company_needed = !matches!(action, Action::Company(_) | Action::ToggleTheme)
             && !matches!(action, Action::Go(page) if !needs_company(page));
@@ -754,8 +726,8 @@ impl App {
         }
         match action {
             Action::Go(page) => self.navigate(page),
-            Action::Voucher(kind) => self.open_voucher(kind),
-            Action::Invoice(kind) => self.open_invoice(kind),
+            Action::Voucher(kind) => self.open_entry(kind),
+            Action::Invoice(kind) => self.open_entry(kind.voucher_kind()),
             Action::Company(id) => {
                 self.switch_company(id);
                 if self.company == Some(id) {
@@ -874,18 +846,24 @@ impl App {
     fn brand(&self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            // The mark, a square B whose counters are an equals sign, on a grid
+            // of half points. See assets/mark.svg.
             let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(theme::CORNER), p.accent);
-            // Two balanced bars: a small mark for "Balance".
-            let c = rect.center();
-            for dy in [-4.0, 4.0] {
-                painter.rect_filled(
-                    egui::Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(14.0, 3.0)),
-                    CornerRadius::same(2),
-                    p.on_accent,
-                );
-            }
+            let corner = rect.min.round_to_pixels(painter.pixels_per_point());
+            let at = |x: f32, y: f32| corner + Vec2::new(x, y);
+            let block = |x0, y0, x1, y1, color| {
+                let area = egui::Rect::from_min_max(at(x0, y0), at(x1, y1));
+                painter.rect_filled(area, CornerRadius::ZERO, color);
+            };
+            block(2.0, 1.0, 30.0, 31.0, p.sidebar_text);
+            block(8.0, 7.0, 23.0, 13.0, p.sidebar_bg);
+            block(8.0, 19.0, 23.0, 25.0, p.sidebar_bg);
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(30.5, 10.5), at(25.0, 16.0), at(30.5, 21.5)],
+                p.sidebar_bg,
+                Stroke::NONE,
+            ));
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1270,6 +1248,7 @@ impl App {
         theme::card(ui, |ui| match self.page {
             Page::Home | Page::Company | Page::Backup | Page::Migration => {}
             Page::Ledger => self.ledger_page(ui, company),
+            Page::Entry => self.entry_page(ui, company),
             Page::Voucher => self.voucher_page(ui, company),
             Page::Recurring => self.show_recurring_journals(ui, company),
             Page::Currencies => self.currency_page(ui, company),
@@ -1548,7 +1527,7 @@ impl App {
         };
         let stale =
             self.shell.dashboard.as_ref().is_none_or(|d| {
-                d.company != company || d.loaded.elapsed() > Duration::from_secs(30)
+                d.company != company || d.loaded.elapsed() > Duration::from_secs(600)
             });
         if stale {
             self.shell.dashboard = Some(Dashboard {
@@ -1597,9 +1576,9 @@ impl App {
             .low_stock(company, Some(&today))
             .map_err(|e| e.to_string())?
             .len();
-        let vouchers = self
+        let (voucher_count, recent) = self
             .store
-            .day_book(company, None, Some(&today), None, "")
+            .latest_in_day_book(company, &today, 8)
             .map_err(|e| e.to_string())?;
         let mut data = DashboardData {
             today,
@@ -1617,8 +1596,8 @@ impl App {
             payable: 0,
             payable_count: 0,
             low_stock,
-            voucher_count: vouchers.len(),
-            recent: vouchers.into_iter().take(8).collect(),
+            voucher_count,
+            recent,
         };
         for invoice in outstanding.iter().filter(|i| i.outstanding != 0) {
             match invoice.kind {
@@ -1672,7 +1651,7 @@ impl App {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "Through {} (UTC) · {} posted vouchers",
+                        "Through {} · {} posted vouchers",
                         d.today, d.voucher_count
                     ))
                     .color(p.text_muted),
@@ -1819,16 +1798,18 @@ impl App {
                     ui.add_space(8.0);
                     return;
                 }
+                let amount_width = 130.0;
+                let rest =
+                    (ui.available_width() - 76.0 - 84.0 - amount_width - 3.0 * 14.0).max(120.0);
+                let left = Layout::left_to_right(Align::Center);
                 egui::Grid::new("dashboard-recent")
                     .num_columns(4)
-                    .striped(true)
                     .spacing(Vec2::new(14.0, 8.0))
                     .min_col_width(0.0)
                     .show(ui, |ui| {
                         for heading in ["Date", "Type", "Particulars"] {
                             ui.label(theme::caption(heading, p.text_faint));
                         }
-                        let amount_width = 130.0;
                         ui.allocate_ui_with_layout(
                             Vec2::new(amount_width, 20.0),
                             Layout::right_to_left(Align::Center),
@@ -1840,7 +1821,10 @@ impl App {
                         for entry in &d.recent {
                             let voucher = &entry.voucher;
                             ui.label(RichText::new(&voucher.date).color(p.text_muted));
-                            theme::badge(ui, voucher.kind.as_str(), voucher_tone(voucher.kind));
+                            ui.allocate_ui_with_layout(Vec2::new(84.0, 20.0), left, |ui| {
+                                let name = balance::voucher_types::base_name(voucher.kind);
+                                theme::badge(ui, name, voucher_tone(voucher.kind))
+                            });
                             let particulars =
                                 match (voucher.reference.trim(), voucher.narration.trim()) {
                                     ("", "") => format!("Voucher #{}", voucher.id),
@@ -1848,8 +1832,14 @@ impl App {
                                     (reference, "") => reference.to_owned(),
                                     (reference, narration) => format!("{reference} · {narration}"),
                                 };
-                            ui.label(truncate(&particulars, 46))
-                                .on_hover_text(format!("Voucher #{}\n{particulars}", voucher.id));
+                            ui.allocate_ui_with_layout(Vec2::new(rest, 20.0), left, |ui| {
+                                ui.set_min_width(rest);
+                                ui.add(egui::Label::new(&particulars).truncate())
+                                    .on_hover_text(format!(
+                                        "Voucher #{}\n{particulars}",
+                                        voucher.id
+                                    ));
+                            });
                             ui.allocate_ui_with_layout(
                                 Vec2::new(amount_width, 20.0),
                                 Layout::right_to_left(Align::Center),
@@ -2238,7 +2228,7 @@ mod tests {
         pages.sort_by_key(|p| format!("{p:?}"));
         pages.dedup();
         assert_eq!(pages.len(), total);
-        assert_eq!(total, 33);
+        assert_eq!(total, 34);
     }
 
     #[test]

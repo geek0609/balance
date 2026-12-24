@@ -78,6 +78,11 @@ impl Store {
             .pragma_query_value(None, "data_version", |r| r.get(0))?)
     }
 
+    /// Rows changed through this connection since it was opened.
+    pub fn changes_made(&self) -> u64 {
+        self.conn.total_changes()
+    }
+
     /// How often a voucher has been altered. An editor compares it before
     /// saving, so that it does not undo what someone else changed meanwhile.
     pub fn alterations(&self, company: i64, voucher: i64) -> Result<i64> {

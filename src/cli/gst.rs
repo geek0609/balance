@@ -3,7 +3,7 @@ use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, FRO
 use crate::{
     gst::{parse_percent, Rate, RateOwner, Section, Transport},
     reports::Period,
-    Error, Result,
+    Error, Result, VoucherKind,
 };
 use serde_json::json;
 
@@ -137,6 +137,56 @@ pub(super) const COMMANDS: &[Command] = &[
             Ok(Output::Value(
                 c.store.gstr3b(company, &period)?.portal_json()?,
             ))
+        },
+    },
+    Command {
+        name: "gst reverse-charge",
+        about: "Purchases whose reverse-charge tax is not in the ledgers yet",
+        writes: false,
+        args: &[MONTH, FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            Ok(Output::Table(
+                c.store.reverse_charge_table(company, &period)?,
+            ))
+        },
+    },
+    Command {
+        name: "gst post-reverse-charge",
+        about: "Post a month's reverse-charge tax as input credit and tax to pay",
+        writes: true,
+        args: &[
+            MONTH,
+            FROM,
+            TO,
+            arg(
+                "date",
+                Date,
+                "Date of the journal. Defaults to the last day of the period",
+            ),
+            arg("number", Text, "Journal number. Defaults to the next one"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            let date = c.date("date")?.unwrap_or_else(|| period.to.clone());
+            let number = match c.optional("number") {
+                Some(number) => number.to_owned(),
+                None => c
+                    .store
+                    .next_voucher_number(company, VoucherKind::Journal, &date)?,
+            };
+            let (id, tax) = c
+                .store
+                .post_reverse_charge(company, &period, &date, &number)?;
+            done(
+                id,
+                format!(
+                    "Journal {number} posted for {} of reverse-charge tax",
+                    crate::format_amount(tax)
+                ),
+            )
         },
     },
     Command {

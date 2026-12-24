@@ -31,9 +31,11 @@ mod cost_ui;
 mod currency_ui;
 mod desk_ui;
 mod dialogs;
+mod entry_ui;
 mod invoice_credit_ui;
 mod invoice_refund_ui;
 mod manufacturing_ui;
+mod memo;
 mod migration_ui;
 mod opening_bill_ui;
 mod order_ui;
@@ -72,6 +74,7 @@ enum Page {
     Home,
     Company,
     Ledger,
+    Entry,
     Voucher,
     Register,
     Import,
@@ -109,15 +112,45 @@ enum InvoiceSource {
     StockNotes,
 }
 
+/// A saved voucher and what stops it from being edited.
+#[derive(Clone)]
+struct VoucherRow {
+    voucher: balance::Voucher,
+    invoice_backed: bool,
+    reversal: Option<balance::reversals::VoucherReversal>,
+    bill_note: bool,
+    named_refund: bool,
+    foreign: bool,
+    recurring: bool,
+}
+
+impl VoucherRow {
+    fn load(store: &Store, company: i64, voucher: balance::Voucher) -> balance::Result<Self> {
+        let id = voucher.id;
+        Ok(Self {
+            invoice_backed: store.is_invoice_voucher(company, id)?,
+            reversal: store.voucher_reversal(company, id)?,
+            bill_note: store.is_bill_note(company, id)?,
+            named_refund: store.is_named_credit_refund(company, id)?,
+            foreign: store.is_foreign_voucher(company, id)?,
+            recurring: store.is_monthly_journal_voucher(company, id)?,
+            voucher,
+        })
+    }
+}
+
 struct App {
     store: Store,
     sign_in: shell::SignIn,
     desks: std::collections::HashMap<Page, desk_ui::Desk>,
+    entries: entry_ui::Entries,
+    memo: memo::Memory,
     shell: shell::Shell,
     opening_bill: opening_bill_ui::OpeningBillForm,
     #[cfg(all(windows, target_arch = "x86_64", feature = "windows-updater"))]
     updates: updates::Updates,
     database_path: std::path::PathBuf,
+    backups: Option<std::sync::mpsc::Receiver<String>>,
     page: Page,
     company: Option<i64>,
     company_name: String,
@@ -296,6 +329,7 @@ struct App {
     cash_flow_screen: CashFlowScreen,
     migration_screen: migration_ui::MigrationScreen,
     invoice_document_path: String,
+    invoice_find: String,
     settlement_invoice: Option<BillSettlementTarget>,
     settlement_bank: Option<i64>,
     settlement_date: String,
@@ -475,6 +509,8 @@ impl App {
     fn new(store: Store, database_path: std::path::PathBuf) -> Self {
         Self {
             desks: Default::default(),
+            entries: Default::default(),
+            memo: Default::default(),
             sign_in: Default::default(),
             store,
             shell: shell::Shell::default(),
@@ -482,6 +518,7 @@ impl App {
             #[cfg(all(windows, target_arch = "x86_64", feature = "windows-updater"))]
             updates: updates::Updates::default(),
             database_path,
+            backups: None,
             page: Page::Home,
             company: None,
             company_name: String::new(),
@@ -659,6 +696,7 @@ impl App {
             cash_flow_screen: CashFlowScreen::default(),
             migration_screen: Default::default(),
             invoice_document_path: String::new(),
+            invoice_find: String::new(),
             settlement_invoice: None,
             settlement_bank: None,
             settlement_date: String::new(),
@@ -692,6 +730,7 @@ impl App {
     }
     fn reset_company_forms(&mut self) {
         self.desks.clear();
+        self.entries = Default::default();
         self.opening_bill = opening_bill_ui::OpeningBillForm::default();
         self.company_profile_selection = None;
         self.company_profile = CompanyProfile::default();
@@ -839,6 +878,7 @@ impl App {
                 && (self.terms_days != self.terms_original_days
                     || self.terms_limit != self.terms_original_limit))
             || self.editing_ledger.is_some()
+            || self.entries.in_use()
             || self.invoice_draft_in_use()
             || self.invoice_refund.is_some()
             || self.note_credit_action.is_some()
@@ -1861,34 +1901,27 @@ impl App {
             });
             ui.small("The counter-entry offsets the original postings and restores linked bill balances or available credit from the reversal date.");
         }
-        match self.store.vouchers(company) {
+        ui.weak("The last 50 vouchers entered. Open older ones from the day book.");
+        let latest = self.remember(format!("latest {company}"), |store| {
+            store
+                .latest_vouchers(company, 50)?
+                .into_iter()
+                .map(|voucher| VoucherRow::load(store, company, voucher))
+                .collect::<balance::Result<Vec<_>>>()
+        });
+        match latest {
             Ok(vouchers) => {
-                for voucher in vouchers {
-                    let invoice_backed = self
-                        .store
-                        .is_invoice_voucher(company, voucher.id)
-                        .unwrap_or(true);
-                    let reversal = match self.store.voucher_reversal(company, voucher.id) {
-                        Ok(value) => value,
-                        Err(e) => {
-                            self.failure(e);
-                            return;
-                        }
-                    };
+                for row in vouchers.iter().cloned() {
+                    let VoucherRow {
+                        voucher,
+                        invoice_backed,
+                        reversal,
+                        bill_note,
+                        named_refund,
+                        foreign,
+                        recurring,
+                    } = row;
                     let protected = invoice_backed || reversal.is_some();
-                    let bill_note = self.store.is_bill_note(company, voucher.id).unwrap_or(true);
-                    let named_refund = self
-                        .store
-                        .is_named_credit_refund(company, voucher.id)
-                        .unwrap_or(true);
-                    let foreign = self
-                        .store
-                        .is_foreign_voucher(company, voucher.id)
-                        .unwrap_or(true);
-                    let recurring = self
-                        .store
-                        .is_monthly_journal_voucher(company, voucher.id)
-                        .unwrap_or(true);
                     ui.horizontal(|ui| {
                         ui.label(format!(
                             "{}  #{}  {}",
@@ -3102,7 +3135,11 @@ impl App {
                     end,
                 )
             }
-            None => self.store.stock_balances(company, end),
+            None => self
+                .remember(format!("stock {company} {end:?}"), |store| {
+                    store.stock_balances(company, end)
+                })
+                .map(|rows| rows.to_vec()),
         };
         match balances {
             Ok(balances) => {
@@ -3122,7 +3159,12 @@ impl App {
         ui.small("See Stock valuation for ageing and cost reports.");
         crate::theme::section(ui, "Low stock across all locations");
         ui.small("Uses the as-of date above and current reorder settings, regardless of the location filter. Suggested quantities are fixed and do not account for pending orders.");
-        match self.store.low_stock(company, end) {
+        let low = self
+            .remember(format!("low {company} {end:?}"), |store| {
+                store.low_stock(company, end)
+            })
+            .map(|rows| rows.to_vec());
+        match low {
             Ok(rows) if rows.is_empty() => {
                 ui.label("No enabled reorder thresholds reached.");
             }
@@ -3726,7 +3768,7 @@ impl App {
                     Ok(terms) => {
                         if let Some(limit) = terms.credit_limit {
                             ui.small(format!(
-                                "Party credit limit: {} (informational; not enforced)",
+                                "Party credit limit: {} (checked on the Entry page and the command line)",
                                 format_amount(limit)
                             ));
                         }
@@ -4366,11 +4408,11 @@ impl App {
                 }
             });
         }
-        match self.store.invoices(company) {
+        match self.all_invoices(company) {
             Ok(invoices) => {
                 crate::theme::section(ui, "Record a receipt or payment");
                 ui.small("Choose outstanding bills of the same party and type.");
-                let bill_choices = outstanding_bill_choices(&invoices);
+                let bill_choices = outstanding_bill_choices(invoices.iter());
                 pick_settlement_bill(
                     ui,
                     "settlement-bill",
@@ -4561,7 +4603,27 @@ impl App {
                 });
                 ui.small("Export a saved invoice or note for printing in a browser. Use a new file path. The document uses current company and party details.");
                 ui.small("Editing or copying an invoice replaces the current invoice form. A copy retains prices, tax and allocations for review; enter a new date and reference before saving.");
-                for invoice in invoices {
+                ui.horizontal(|ui| {
+                    ui.label("Find an invoice");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.invoice_find)
+                            .hint_text("Number or party")
+                            .desired_width(220.0),
+                    );
+                });
+                let wanted = self.invoice_find.trim().to_lowercase();
+                let found: Vec<_> = invoices
+                    .iter()
+                    .filter(|invoice| {
+                        wanted.is_empty()
+                            || invoice.reference.to_lowercase().contains(&wanted)
+                            || invoice.party.to_lowercase().contains(&wanted)
+                    })
+                    .collect();
+                if found.len() > 50 {
+                    ui.weak(format!("The newest 50 of {} are shown.", found.len()));
+                }
+                for invoice in found.into_iter().take(50).cloned() {
                     ui.strong(format!(
                         "{}  {}  {}  {}  Total {}  Settled {}  Advances {}  Notes {}  Outstanding {}",
                         invoice.date,
@@ -5767,14 +5829,21 @@ impl App {
             .then_some(self.invoice_register_from.trim());
         let to = (!self.invoice_register_to.trim().is_empty())
             .then_some(self.invoice_register_to.trim());
-        match self.store.invoice_register(
-            company,
-            from,
-            to,
-            self.invoice_register_kind,
-            self.invoice_register_party,
-            &self.invoice_register_search,
-        ) {
+        let key = format!(
+            "register {company} {from:?} {to:?} {:?} {:?} {}",
+            self.invoice_register_kind, self.invoice_register_party, self.invoice_register_search
+        );
+        let rows = self.remember(key, |store| {
+            store.invoice_register(
+                company,
+                from,
+                to,
+                self.invoice_register_kind,
+                self.invoice_register_party,
+                &self.invoice_register_search,
+            )
+        });
+        match rows {
             Ok(rows) => {
                 if ui.button("Export invoice register as CSV").clicked() {
                     match self.store.export_invoice_register_csv(
@@ -5813,10 +5882,13 @@ impl App {
                             ui.strong(label);
                         }
                         ui.end_row();
-                        for invoice in &rows {
+                        for (index, invoice) in rows.iter().enumerate() {
                             match invoice.kind {
                                 InvoiceKind::Sale => sales += invoice.total,
                                 InvoiceKind::Purchase => purchases += invoice.total,
+                            }
+                            if index >= memo::SHOWN {
+                                continue;
                             }
                             ui.label(&invoice.date);
                             ui.label(invoice.document_type());
@@ -5846,6 +5918,7 @@ impl App {
                             ui.end_row();
                         }
                     });
+                memo::more_rows(ui, rows.len());
                 ui.label(format!(
                     "{} invoices · Original sales {} · Original purchases {}",
                     rows.len(),
@@ -5876,10 +5949,11 @@ impl App {
         }
         self.refund_balances_panel(ui, company);
         self.bill_note_credits_panel(ui, company);
-        match self
-            .store
-            .outstanding_invoices(company, &self.outstanding_date)
-        {
+        let date = self.outstanding_date.trim().to_owned();
+        let rows = self.remember(format!("outstanding {company} {date}"), |store| {
+            store.outstanding_invoices(company, &date)
+        });
+        match rows {
             Ok(rows) => {
                 if ui.button("Export outstanding invoices as CSV").clicked() {
                     match self.store.export_outstanding_csv(
@@ -5915,7 +5989,7 @@ impl App {
                         ui.strong(title);
                     }
                     ui.end_row();
-                    for row in rows {
+                    for (index, row) in rows.iter().enumerate() {
                         let bucket = match row.age_days {
                             0..=30 => 0,
                             31..=60 => 1,
@@ -5939,14 +6013,17 @@ impl App {
                             payable_age[bucket] += row.outstanding;
                             payable_due[due_bucket] += row.outstanding;
                         }
+                        if index >= memo::SHOWN {
+                            continue;
+                        }
                         if let Some(date) = &row.opening_date {
                             ui.label(balance::opening_bills::label(row.kind))
                                 .on_hover_text(format!("Posted to the books on {date}"));
                         } else {
                             ui.label(row.entry_mode.label(row.kind));
                         }
-                        ui.label(row.party);
-                        ui.label(row.date);
+                        ui.label(&row.party);
+                        ui.label(&row.date);
                         ui.label(row.due_date.as_deref().unwrap_or("—"));
                         ui.label(reference_with_bill(&row.reference, &row.bill_reference));
                         ui.label(money(row.total));
@@ -5963,6 +6040,7 @@ impl App {
                         ui.end_row();
                     }
                 });
+                memo::more_rows(ui, rows.len());
                 ui.label(format!(
                     "Receivable: {}    Payable: {}",
                     money(receivable),
@@ -5980,10 +6058,10 @@ impl App {
                         Err(e) => self.failure(e),
                     }
                 }
-                match self
-                    .store
-                    .party_outstanding(company, self.outstanding_date.trim())
-                {
+                let parties = self.remember(format!("owed {company} {date}"), |store| {
+                    store.party_outstanding(company, &date)
+                });
+                match parties {
                     Ok(parties) => {
                         egui::Grid::new("outstanding-parties")
                             .striped(true)
@@ -6001,7 +6079,7 @@ impl App {
                                     ui.strong(label);
                                 }
                                 ui.end_row();
-                                for party in parties {
+                                for party in parties.iter() {
                                     let limit = self
                                         .store
                                         .ledger_terms(company, party.party_ledger_id)
@@ -6012,7 +6090,7 @@ impl App {
                                                 .unwrap_or_else(|| "—".into())
                                         })
                                         .unwrap_or_else(|_| "Unavailable".into());
-                                    ui.label(party.party);
+                                    ui.label(&party.party);
                                     ui.label(party.invoices.to_string());
                                     ui.label(money(party.receivable));
                                     ui.label(money(party.payable));
@@ -6125,10 +6203,14 @@ impl App {
         } else {
             Some(self.day_to.trim())
         };
-        match self
-            .store
-            .day_book(company, from, to, self.day_kind, &self.day_search)
-        {
+        let key = format!(
+            "day book {company} {from:?} {to:?} {:?} {}",
+            self.day_kind, self.day_search
+        );
+        let entries = self.remember(key, |store| {
+            store.day_book(company, from, to, self.day_kind, &self.day_search)
+        });
+        match entries {
             Ok(entries) => {
                 if ui.button("Export day book as CSV").clicked() {
                     match self.store.export_day_book_csv(
@@ -6144,6 +6226,7 @@ impl App {
                     }
                 }
                 ui.label(format!("{} voucher(s)", entries.len()));
+                memo::more_rows(ui, entries.len());
                 egui::Grid::new("day-book").striped(true).show(ui, |ui| {
                     for name in [
                         "Date",
@@ -6157,12 +6240,12 @@ impl App {
                         ui.strong(name);
                     }
                     ui.end_row();
-                    for entry in entries {
-                        ui.label(entry.voucher.date);
+                    for entry in entries.iter().take(memo::SHOWN) {
+                        ui.label(&entry.voucher.date);
                         ui.label(entry.voucher.id.to_string());
                         ui.label(entry.voucher.kind.as_str());
-                        ui.label(entry.voucher.reference);
-                        ui.label(entry.voucher.narration);
+                        ui.label(&entry.voucher.reference);
+                        ui.label(&entry.voucher.narration);
                         ui.label(money(entry.debit_total));
                         ui.label(money(entry.credit_total));
                         ui.end_row();
@@ -6257,7 +6340,57 @@ impl App {
         });
         ui.small("Exports include the current report filters and never overwrite existing files. Day-book, invoice-register, outstanding, stock and trial-balance files include a context row; ledger files include opening and closing rows. Potential spreadsheet formulas in text are prefixed with an apostrophe.");
     }
+    /// Make backups beside the work, now if one is due and then through the day.
+    fn start_backups(&mut self, ctx: &egui::Context) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let (database, ctx) = (self.database_path.clone(), ctx.clone());
+        std::thread::spawn(move || loop {
+            if let Err(error) = balance::auto_backup::backup_if_due(&database, false) {
+                if send.send(error.to_string()).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+        });
+        self.backups = Some(receive);
+    }
+
+    pub(crate) fn notice_backups(&mut self) {
+        let failed = self.backups.as_ref().and_then(|r| r.try_recv().ok());
+        if let Some(error) = failed {
+            self.message = format!("The automatic backup failed. {error}");
+        }
+    }
+
     fn backup_page(&mut self, ui: &mut egui::Ui) {
+        crate::theme::section(ui, "Automatic backups");
+        match self.store.backup_plan() {
+            Ok(plan) => {
+                let folder = plan.folder_for(&self.database_path);
+                ui.label(if plan.days == 0 {
+                    "Automatic backups are off. Turn them on with Database auto-backup from Ctrl+K.".to_owned()
+                } else {
+                    format!(
+                        "A backup is made every {} day(s) while the app is open, and the newest {} are kept in {}. Change this with Database auto-backup from Ctrl+K.",
+                        plan.days, plan.keep, folder.display()
+                    )
+                });
+                let kept = balance::auto_backup::kept_backups(&self.database_path, &plan);
+                for (path, _) in kept.iter().take(5) {
+                    ui.horizontal(|ui| {
+                        ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                        if ui.button("Restore from this").clicked() {
+                            self.restore_source = path.display().to_string();
+                        }
+                    });
+                }
+            }
+            Err(e) => {
+                ui.label(e.to_string());
+            }
+        }
+        ui.separator();
         crate::theme::section(ui, "Back up data");
         ui.label("Create a snapshot of all companies, ledgers, vouchers, invoices, stock records and saved revisions in this database.");
         ui.label("Choose a new file path. Existing files are not overwritten.");
@@ -6575,6 +6708,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Balance")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/mark-256.png"))
+                    .expect("the icon is a valid picture"),
+            )
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([1024.0, 640.0]),
         ..Default::default()
@@ -6584,7 +6721,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(App::new(store, database_path)))
+            let mut app = App::new(store, database_path);
+            app.start_backups(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )?;
     Ok(())

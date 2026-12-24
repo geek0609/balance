@@ -2,6 +2,7 @@
 use super::gst::{read_rate, CESS_RATE, GST_RATE, HSN, TAXABILITY};
 use super::{arg, batch, done, Arg, Command, Context, Kind::*, Output, AS_OF};
 use crate::{
+    auto_backup,
     gst::RateOwner,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
@@ -174,8 +175,16 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "database backup",
         about: "Copy the database to a new file",
         writes: false,
-        args: &[arg("to", File, "New file").must().bare()],
+        args: &[arg("to", File, "New file. Defaults to the folder of automatic backups").bare()],
         run: |c| {
+            if c.given("to").is_none() {
+                let made = auto_backup::backup_if_due(c.database, true)?;
+                let path = made.map(|path| path.display().to_string());
+                return Ok(Output::Value(json!({
+                    "message": format!("Backup saved to {}", path.clone().unwrap_or_default()),
+                    "path": path,
+                })));
+            }
             c.store.backup_to(c.text("to"))?;
             Ok(Output::Value(json!({ "message": format!("Backup saved to {}", c.text("to")) })))
         },
@@ -191,6 +200,49 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| {
             Store::restore_backup(c.text("from"), c.text("to"))?;
             Ok(Output::Value(json!({ "message": format!("Restored to {}", c.text("to")) })))
+        },
+    },
+    Command {
+        name: "database auto-backup",
+        about: "Show or change the backups made on their own while the app is open",
+        writes: true,
+        args: &[
+            arg("days", Number, "Days between backups. 0 turns them off"),
+            arg("keep", Number, "How many to keep. Older ones are deleted"),
+            arg("folder", File, "Where they go. Defaults to Backups beside the database"),
+        ],
+        run: |c| {
+            let mut plan = c.store.backup_plan()?;
+            let before = plan.clone();
+            let number = |name: &str, now: u32| -> Result<u32> {
+                c.number(name)?.map_or(Ok(now), |given| {
+                    given
+                        .try_into()
+                        .map_err(|_| Error::Validation(format!("--{name} is out of range")))
+                })
+            };
+            plan.days = number("days", plan.days)?;
+            plan.keep = number("keep", plan.keep)?;
+            if let Some(folder) = c.given("folder") {
+                plan.folder = folder.to_owned();
+            }
+            if plan != before {
+                c.store.set_backup_plan(&plan)?;
+            }
+            let kept = auto_backup::kept_backups(c.database, &plan);
+            let when = if plan.days == 0 {
+                "Automatic backups are off".to_owned()
+            } else {
+                format!("A backup is made every {} days and {} are kept", plan.days, plan.keep)
+            };
+            Ok(Output::Value(json!({
+                "message": when,
+                "days": plan.days,
+                "keep": plan.keep,
+                "folder": plan.folder_for(c.database).display().to_string(),
+                "latest": kept.first().map(|(path, _)| path.display().to_string()),
+                "backups": kept.len(),
+            })))
         },
     },
     Command {

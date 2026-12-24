@@ -3,7 +3,7 @@ use super::{
     amount, arg, done, field, fields,
     lookup::{invoice_kind, pick},
     pair,
-    trade::{created, gst_choices, invoice_draft, INVOICE_ARGS},
+    trade::{check_limit, created, gst_choices, invoice_draft, INVOICE_ARGS},
     Arg, Command, Context,
     Kind::*,
     Output, AS_OF,
@@ -126,12 +126,16 @@ pub(super) const COMMANDS: &[Command] = &[
             }
             let id = match gst_choices(c, company)? {
                 Some(choices) => {
+                    check_limit(c, company, &draft, Some(&choices), 0)?;
                     let taxed = c.store.apply_gst(company, &draft, &choices)?;
                     let id = c.store.invoice_order(company, order, &taxed.draft)?;
                     c.store.record_gst(company, id, &taxed)?;
                     id
                 }
-                None => c.store.invoice_order(company, order, &draft)?,
+                None => {
+                    check_limit(c, company, &draft, None, 0)?;
+                    c.store.invoice_order(company, order, &draft)?
+                }
             };
             created(c, company, id)
         },
@@ -337,12 +341,16 @@ pub(super) const COMMANDS: &[Command] = &[
             }
             let id = match gst_choices(c, company)? {
                 Some(choices) => {
+                    check_limit(c, company, &draft, Some(&choices), 0)?;
                     let taxed = c.store.apply_gst(company, &draft, &choices)?;
                     let id = c.store.invoice_stock_note(company, note.id, &taxed.draft)?;
                     c.store.record_gst(company, id, &taxed)?;
                     id
                 }
-                None => c.store.invoice_stock_note(company, note.id, &draft)?,
+                None => {
+                    check_limit(c, company, &draft, None, 0)?;
+                    c.store.invoice_stock_note(company, note.id, &draft)?
+                }
             };
             created(c, company, id)
         },

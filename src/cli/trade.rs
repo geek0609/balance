@@ -45,7 +45,7 @@ const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
 
 /// Options shared by everything that makes an invoice. The first is a
 /// placeholder for the order or note it is made from.
-pub(super) const INVOICE_ARGS: [Arg; 18] = [
+pub(super) const INVOICE_ARGS: [Arg; 19] = [
     arg("source", Name, "Source").must(),
     arg(
         "ledger",
@@ -91,12 +91,17 @@ pub(super) const INVOICE_ARGS: [Arg; 18] = [
     arg("supplier-date", Date, "The supplier's invoice date"),
     NARRATION,
     arg("voucher-type", Name, "Your own voucher type"),
+    arg(
+        "over-limit",
+        Flag,
+        "Allow the customer's credit limit to be exceeded",
+    ),
 ];
-const INVOICE_CREATE: [Arg; 19] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 19];
+const INVOICE_CREATE: [Arg; 20] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 20];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
-    while index < 19 {
+    while index < 20 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
@@ -410,7 +415,7 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
             c.store.set_voucher_type(company, id, own.id)?;
             own.name.as_str()
         }
-        None => kind.as_str(),
+        None => crate::voucher_types::base_name(kind),
     };
     let mut message = format!("{label} {number} posted");
     if let Some(cheque) = c.optional("cheque") {
@@ -485,7 +490,7 @@ fn voucher_show(c: &mut Context<'_>) -> Result<Output> {
     let d = c.store.voucher_details(company, voucher.id)?;
     Ok(Output::Value(json!({
         "id": voucher.id,
-        "type": voucher.kind.as_str(),
+        "type": crate::voucher_types::base_name(voucher.kind),
         "number": voucher.reference,
         "date": voucher.date,
         "narration": voucher.narration,
@@ -748,19 +753,23 @@ pub(super) fn invoice_draft(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let due_date = c.date("due")?;
+    let credit_days = match c.number("credit-days")? {
+        Some(days) => Some(
+            u32::try_from(days)
+                .map_err(|_| Error::Validation("Credit days must not be negative".into()))?,
+        ),
+        // The party's usual credit period.
+        None if due_date.is_none() => c.store.ledger_terms(company, party)?.credit_days,
+        None => None,
+    };
     let mut taxes = taxes.into_iter();
     let first_tax = taxes.next();
     Ok(InvoiceDraft {
         kind,
         entry_mode: InvoiceEntryMode::Invoice,
-        due_date: c.date("due")?,
-        credit_days: c
-            .number("credit-days")?
-            .map(|days| {
-                u32::try_from(days)
-                    .map_err(|_| Error::Validation("Credit days must not be negative".into()))
-            })
-            .transpose()?,
+        due_date,
+        credit_days,
         reference: number(c, company, kind.voucher_kind(), &date)?,
         date,
         external_reference: InvoiceExternalReference {
@@ -801,11 +810,51 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
     let kind = invoice_kind(c.text("kind"));
     let party = c.ledger(company, "party")?;
     let draft = invoice_draft(c, company, kind, party)?;
-    let id = match gst_choices(c, company)? {
+    let choices = gst_choices(c, company)?;
+    check_limit(c, company, &draft, choices.as_ref(), 0)?;
+    let id = match choices {
         Some(choices) => c.store.create_gst_invoice(company, &draft, &choices)?,
         None => c.store.create_invoice(company, &draft)?,
     };
     created(c, company, id)
+}
+
+/// Refuse a sale that takes the customer over the credit limit. `before` is
+/// what the invoice adds to the balance already.
+pub(super) fn check_limit(
+    c: &Context<'_>,
+    company: i64,
+    draft: &InvoiceDraft,
+    choices: Option<&GstChoices>,
+    before: i128,
+) -> Result<()> {
+    if draft.kind != InvoiceKind::Sale || c.flag("over-limit") {
+        return Ok(());
+    }
+    let Some(limit) = c
+        .store
+        .ledger_terms(company, draft.party_ledger_id)?
+        .credit_limit
+    else {
+        return Ok(());
+    };
+    let total = match choices {
+        Some(choices) => c.store.apply_gst(company, draft, choices)?.draft.total()?,
+        None => draft.total()?,
+    };
+    let owed = c
+        .store
+        .ledger_facts(company, draft.party_ledger_id, "9999-12-31")?
+        .balance;
+    let after = i128::from(owed) - before + total;
+    if total > before && after > i128::from(limit) {
+        return Err(Error::Validation(format!(
+            "The customer would owe {}, over the credit limit of {}. Use --over-limit to allow it",
+            money(after),
+            format_amount(limit)
+        )));
+    }
+    Ok(())
 }
 
 /// How to work out GST, or nothing when the tax is given by hand.

@@ -35,7 +35,7 @@ pub fn qr_svg(text: &str) -> Result<String> {
     ))
 }
 
-const STYLE: &str = "@page{size:A4;margin:10mm}body{font:11px 'Segoe UI',Arial,sans-serif;color:#111;margin:0}\
+pub(crate) const STYLE: &str = "@page{size:A4;margin:10mm}body{font:11px 'Segoe UI',Arial,sans-serif;color:#111;margin:0}\
 h1{font-size:15px;text-align:center;margin:0 0 6px}.sheet{border:1px solid #333}.row{display:flex;border-bottom:1px solid #333}\
 .row>div{flex:1;padding:6px 8px}.row>div+div{border-left:1px solid #333}.big{font-size:14px;font-weight:600}\
 .label{color:#555}table{border-collapse:collapse;width:100%}th{font-weight:600;text-align:left;border-bottom:1px solid #333;padding:4px 6px}\
@@ -329,7 +329,7 @@ impl Store {
     }
 }
 
-fn long_date(date: &str) -> String {
+pub(crate) fn long_date(date: &str) -> String {
     crate::parse_date(date)
         .map_or_else(|_| escape(date), |date| date.format("%d %b %Y").to_string())
 }

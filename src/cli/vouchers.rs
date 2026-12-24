@@ -162,6 +162,17 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "voucher print",
+        about: "Receipt, payment voucher or other voucher as a page to print",
+        writes: false,
+        args: &[VOUCHER],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            Ok(Output::Page(c.store.voucher_html(company, voucher)?))
+        },
+    },
+    Command {
         name: "cheque print",
         about: "Print on a cheque leaf of 202 by 92 mm. Try it on plain paper first",
         writes: false,

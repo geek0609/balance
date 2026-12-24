@@ -10,6 +10,7 @@ pub mod access;
 pub mod actual_cost;
 pub mod advances;
 pub mod analysis;
+pub mod auto_backup;
 pub mod bank_statements;
 pub mod banking;
 pub mod bill_note_credits;
@@ -27,6 +28,7 @@ pub mod costs;
 pub mod currencies;
 pub mod details;
 pub mod documents;
+pub mod entry_reads;
 pub mod exchange;
 pub mod grouped_reports;
 pub mod gst;
@@ -81,9 +83,10 @@ pub mod taxes;
 pub mod tds;
 pub mod terms;
 pub mod valuation;
+pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 115;
+const SCHEMA_VERSION: i64 = 117;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -582,6 +585,8 @@ impl Store {
         .chain(salaries::TABLES)
         .chain(held::TABLES)
         .chain(tds::TABLES)
+        .chain(auto_backup::TABLES)
+        .chain(gst::REVERSE_TABLES)
         {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -1207,6 +1212,8 @@ impl Store {
                 (113, held::migrate),
                 (114, tds::migrate),
                 (115, indexes::migrate),
+                (116, gst::migrate_reverse),
+                (117, auto_backup::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1551,6 +1558,57 @@ impl Store {
         Ok(())
     }
     /// Read only vouchers belonging to the given company, newest first.
+    /// The vouchers entered last, newest first.
+    /// How many vouchers there are up to a day, and the latest few by date.
+    pub fn latest_in_day_book(
+        &self,
+        company: i64,
+        through: &str,
+        limit: u32,
+    ) -> Result<(usize, Vec<DayBookEntry>)> {
+        let through = parse_date(through)?.to_string();
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM vouchers WHERE company_id = ?1 AND date <= ?2",
+            params![company, through],
+            |r| r.get(0),
+        )?;
+        let ids = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM vouchers WHERE company_id = ?1 AND date <= ?2
+                 ORDER BY date DESC, id DESC LIMIT ?3",
+            )?
+            .query_map(params![company, through, limit], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let mut entries = Vec::new();
+        for id in ids {
+            if let Some(voucher) = self.voucher(company, id)? {
+                let debit_total = voucher
+                    .postings
+                    .iter()
+                    .map(|p| i128::from(p.amount.max(0)))
+                    .sum();
+                entries.push(DayBookEntry {
+                    credit_total: debit_total,
+                    voucher,
+                    debit_total,
+                });
+            }
+        }
+        Ok((usize::try_from(count).unwrap_or(0), entries))
+    }
+    pub fn latest_vouchers(&self, company: i64, limit: u32) -> Result<Vec<Voucher>> {
+        let ids = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM vouchers WHERE company_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?
+            .query_map(params![company, limit], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        ids.into_iter()
+            .filter_map(|id| self.voucher(company, id).transpose())
+            .collect()
+    }
     pub fn vouchers(&self, company_id: i64) -> Result<Vec<Voucher>> {
         let mut stmt = self.conn.prepare_cached("SELECT id, date, narration, kind, reference FROM vouchers WHERE company_id = ?1 ORDER BY date DESC, id DESC")?;
         let rows = stmt

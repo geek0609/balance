@@ -243,6 +243,19 @@ pub(crate) fn date(text: &str) -> Result<String> {
     Ok(parse_date(text)?.to_string())
 }
 
+/// Seconds the local clock is ahead of UTC.
+pub fn local_offset() -> i64 {
+    rusqlite::Connection::open_in_memory()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT strftime('%s', 'now', 'localtime') - strftime('%s', 'now')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(0)
+}
+
 pub(crate) fn today() -> String {
     // SQLite knows the local time zone; the chrono build used here does not.
     rusqlite::Connection::open_in_memory()
@@ -1150,6 +1163,92 @@ mod tests {
         }
         let owed = desk.row(&["ledger", "list"], "name", "Asha");
         assert_eq!(owed["balance"], "-17.00");
+    }
+
+    #[test]
+    fn credit_limits_hold_and_vouchers_print() {
+        let desk = Desk::new("limits");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run(r#"ledger create Slow --under "Sundry Debtors""#);
+        run("ledger terms Slow --credit-days 15 --credit-limit 1000");
+        run(r#"ledger create Service --under "Direct Incomes""#);
+        let sale = |amount: &str| {
+            format!(
+                r#"invoice create --kind sale --party Slow --date 2026-06-01 --charge Service={amount} --no-gst"#
+            )
+        };
+        run(&sale("900"));
+        let bill = desk.ok(&["invoice", "show", "1"]);
+        assert_eq!(bill["due_date"], "2026-06-16", "{bill}");
+        let over = words(&sale("200"));
+        desk.refused(
+            &over.iter().map(String::as_str).collect::<Vec<_>>(),
+            1,
+            "over the credit limit",
+        );
+        run(&format!("{} --over-limit", sale("200")));
+        let paid =
+            run("party receive --party Slow --bank Bank --amount 900 --oldest --date 2026-06-05");
+        let id = paid["id"].to_string();
+        let page = desk.ok(&["voucher", "print", &id, "--format", "html"]);
+        let page = page.as_str().unwrap();
+        assert!(
+            page.contains("Received with thanks from <b>Slow</b>"),
+            "{page}"
+        );
+        assert!(page.contains("Nine Hundred"), "{page}");
+        assert!(page.contains("Against bills"), "{page}");
+    }
+
+    #[test]
+    fn reverse_charge_tax_is_posted_once() {
+        let desk = Desk::new("reverse");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for name in ["Input CGST", "Input SGST", "Output CGST", "Output SGST"] {
+            let head = if name.ends_with("CGST") {
+                "CGST"
+            } else {
+                "SGST/UTGST"
+            };
+            run(&format!(
+                r#"ledger create "{name}" --under "Duties & Taxes" --tax-head {head}"#
+            ));
+        }
+        run(r#"company update --state Karnataka"#);
+        run(r#"ledger create Lawyer --under "Sundry Creditors" --state Karnataka"#);
+        run(r#"ledger create "Legal fees" --under "Indirect Expenses" --gst-rate 18 --hsn 9982"#);
+        run(
+            r#"invoice create --kind purchase --party Lawyer --number L1 --date 2026-06-03 --charge "Legal fees=1000" --reverse-charge"#,
+        );
+        let due = || desk.ok(&["gst", "reverse-charge", "--month", "2026-06"]);
+        assert_eq!(due()["rows"][0]["cgst"], "90.00");
+        run("gst post-reverse-charge --month 2026-06");
+        assert_eq!(due()["rows"], json!([]));
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Output SGST")["balance"],
+            "-90.00"
+        );
+        desk.refused(
+            &["gst", "post-reverse-charge", "--month", "2026-06"],
+            1,
+            "is posted",
+        );
+        // A smaller bill takes the difference back.
+        run(r#"invoice update L1 --charge "Legal fees=500" --reverse-charge"#);
+        assert_eq!(due()["rows"][0]["cgst"], "-45.00");
+        run("gst post-reverse-charge --month 2026-06");
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Input CGST")["balance"],
+            "45.00"
+        );
     }
 
     #[test]

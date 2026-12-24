@@ -460,7 +460,7 @@ impl App {
     }
 
     fn advance_allocation_form(&mut self, ui: &mut egui::Ui, company: i64, advance: &PartyAdvance) {
-        let invoices = match self.store.invoices(company) {
+        let invoices = match self.all_invoices(company) {
             Ok(invoices) => invoices,
             Err(error) => {
                 self.failure(error);

@@ -125,7 +125,7 @@ impl InvoiceKind {
             Self::Purchase => "Purchase",
         }
     }
-    pub(crate) fn voucher_kind(self) -> VoucherKind {
+    pub fn voucher_kind(self) -> VoucherKind {
         match self {
             Self::Sale => VoucherKind::Sales,
             Self::Purchase => VoucherKind::Purchase,

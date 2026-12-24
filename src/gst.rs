@@ -6,12 +6,15 @@ mod portal;
 mod print;
 mod rates;
 mod returns;
+mod reverse;
 mod supplies;
 
 pub use portal::*;
 pub use print::*;
 pub use rates::*;
 pub use returns::*;
+pub use reverse::ReverseCharge;
+pub(crate) use reverse::{migrate as migrate_reverse, TABLES as REVERSE_TABLES};
 pub use supplies::*;
 
 /// Tables created by this module; checked when a backup is restored.

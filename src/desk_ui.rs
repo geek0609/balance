@@ -74,6 +74,8 @@ const GST: Menu = &[
             ("gst gstr3b", "GSTR-3B"),
             ("gst gstr1", "GSTR-1"),
             ("gst check", "Check documents"),
+            ("gst reverse-charge", "Reverse charge to post"),
+            ("gst post-reverse-charge", "Post reverse charge"),
             ("gst match", "Match GSTR-2B"),
         ],
     ),
@@ -283,6 +285,9 @@ fn label(name: &str) -> String {
 
 /// The name of a command on screen.
 fn title(command: &str) -> String {
+    if command == "voucher show" {
+        return "Voucher".into();
+    }
     [REPORTS, GST, BANK, ACCESS]
         .into_iter()
         .flatten()
@@ -398,33 +403,73 @@ fn shown(answer: Answer, command: &str, company: &str) -> Shown {
     }
 }
 
-/// A text box that suggests names while typing.
-fn name_box(
+/// A text box that suggests names while typing. The arrow keys move through
+/// the names, and Enter or Tab takes the marked one.
+pub(crate) fn name_box(
     ui: &mut egui::Ui,
     id: egui::Id,
     text: &mut String,
     names: &[(i64, String)],
     width: f32,
 ) -> egui::Response {
+    #[derive(Clone, Default)]
+    struct State {
+        held: bool,
+        marked: Option<usize>,
+        typed: String,
+        /// A name that is already filled in shows no list until it is touched.
+        quiet: bool,
+    }
     let popup = id.with("names");
+    let mut state: State = ui.data(|data| data.get_temp(popup)).unwrap_or_default();
+    let mut step = 0_isize;
+    if ui.memory(|memory| memory.has_focus(id)) {
+        ui.input_mut(|input| {
+            let none = egui::Modifiers::NONE;
+            step += input.count_and_consume_key(none, egui::Key::ArrowDown) as isize;
+            step -= input.count_and_consume_key(none, egui::Key::ArrowUp) as isize;
+        });
+    }
     let edit = ui.add_sized(
         [width, 23.0],
         egui::TextEdit::singleline(text)
             .id(id)
             .hint_text("Type to search"),
     );
+    if !edit.has_focus() && !edit.lost_focus() && !state.held {
+        return edit;
+    }
     let typed = text.trim().to_lowercase();
     let exact = names.iter().any(|(_, name)| name.to_lowercase() == typed);
     let mut matches: Vec<&str> = names
         .iter()
         .map(|(_, name)| name.as_str())
         .filter(|name| exact || name.to_lowercase().contains(&typed))
-        .take(200)
         .collect();
-    matches.sort_by_key(|name| !name.to_lowercase().starts_with(&typed));
-    let held: bool = ui.data(|data| data.get_temp(popup)).unwrap_or(false);
+    matches.sort_by_key(|name| {
+        let name = name.to_lowercase();
+        (exact && name != typed, !name.starts_with(&typed))
+    });
+    matches.truncate(200);
+    if state.typed != typed || edit.gained_focus() {
+        state.marked = None;
+        state.quiet = exact && !edit.changed();
+        state.typed.clone_from(&typed);
+    }
+    state.quiet &= step == 0 && !edit.clicked();
+    if step != 0 && !matches.is_empty() {
+        let last = matches.len() - 1;
+        let from = state.marked.or((!typed.is_empty()).then_some(0));
+        state.marked = Some(match from {
+            Some(at) => at.saturating_add_signed(step).min(last),
+            None => 0,
+        });
+    }
+    let marked = state
+        .marked
+        .or((!typed.is_empty() && !matches.is_empty()).then_some(0));
     let mut keep = false;
-    if edit.has_focus() || held {
+    if (edit.has_focus() && !state.quiet) || state.held {
         let area = egui::Area::new(popup)
             .order(egui::Order::Foreground)
             .fixed_pos(edit.rect.left_bottom() + egui::vec2(0.0, 3.0))
@@ -444,11 +489,12 @@ fn name_box(
                                             "No match"
                                         });
                                     }
-                                    for name in &matches {
-                                        if ui
-                                            .selectable_label(name.to_lowercase() == typed, *name)
-                                            .clicked()
-                                        {
+                                    for (index, name) in matches.iter().enumerate() {
+                                        let row = ui.selectable_label(marked == Some(index), *name);
+                                        if step != 0 && marked == Some(index) {
+                                            row.scroll_to_me(None);
+                                        }
+                                        if row.clicked() {
                                             *text = (*name).to_owned();
                                             return true;
                                         }
@@ -467,13 +513,18 @@ fn name_box(
             ui.memory_mut(|memory| memory.surrender_focus(id));
         }
     }
-    ui.data_mut(|data| data.insert_temp(popup, keep));
-    if edit.lost_focus() && !keep && !typed.is_empty() && !exact {
-        // Leaving the box with Tab or Enter takes the only name that fits.
-        if let [only] = matches.as_slice() {
-            *text = (*only).to_owned();
+    let left = edit.lost_focus()
+        && !keep
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Tab)
+        });
+    if left && (!exact || state.marked.is_some()) {
+        if let Some(name) = marked.and_then(|at| matches.get(at)) {
+            *text = (*name).to_owned();
         }
     }
+    state.held = keep;
+    ui.data_mut(|data| data.insert_temp(popup, state));
     edit
 }
 
@@ -833,6 +884,8 @@ impl App {
         let p = theme::ui_palette(ui);
         let mut opened = None;
         let mut report = None;
+        let mut change = None;
+        let mut print = None;
         match &desk.shown {
             None => {}
             Some(Err(error)) => {
@@ -867,6 +920,16 @@ impl App {
                         tables,
                         json,
                     } => {
+                        if desk.form.name == "voucher show" {
+                            ui.horizontal(|ui| {
+                                if ui.button("Change").clicked() {
+                                    change = json["id"].as_i64();
+                                }
+                                if ui.button("Print").clicked() {
+                                    print = json["id"].as_i64();
+                                }
+                            });
+                        }
                         egui::Grid::new((desk.form.name, "facts"))
                             .spacing([18.0, 6.0])
                             .show(ui, |ui| {
@@ -896,6 +959,12 @@ impl App {
             Some(Ok(message)) => self.message = message,
             Some(Err(error)) => self.failure(error),
             None => {}
+        }
+        if let Some(voucher) = print {
+            self.print_voucher(voucher);
+        }
+        if let (Some(voucher), Some(company)) = (change, self.company) {
+            self.edit_entry(company, voucher);
         }
         if let Some(key) = opened {
             let (name, field) = follow(desk.form.name).unwrap_or(("voucher show", "voucher"));
