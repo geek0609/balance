@@ -73,6 +73,7 @@ impl Session {
 /// Tables whose changes are recorded, with the name used in the log.
 const RECORDED: &[(&str, &str)] = &[
     ("companies", "Company"),
+    ("job_orders", "Job work order"),
     ("company_profiles", "Company details"),
     ("account_groups", "Account group"),
     ("ledgers", "Ledger"),

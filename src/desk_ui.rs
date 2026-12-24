@@ -56,6 +56,8 @@ const REPORTS: Menu = &[
             ("item movements", "Item movements"),
             ("item list", "Quantities"),
             ("order pending", "Pending orders"),
+            ("job list", "Job work orders"),
+            ("job stock", "Material under job work"),
             ("price list", "Price list"),
         ],
     ),

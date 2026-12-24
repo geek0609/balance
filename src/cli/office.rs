@@ -989,7 +989,8 @@ pub(super) const COMMANDS: &[Command] = &[
             DATE,
             arg("number", Text, "Production number").must(),
             arg("godown", Name, "Defaults to the first godown"),
-            arg("cost", Amount, "Total cost of what is made"),
+            arg("cost", Amount, "Total cost of what is made. Defaults to the average cost of the components and the charges"),
+            arg("charges", Amount, "Wages, power and other costs to add"),
             arg("narration", Text, "Narration"),
         ],
         run: |c| {
@@ -1005,21 +1006,40 @@ pub(super) const COMMANDS: &[Command] = &[
             let quantity = parse_quantity(c.text("qty"))?;
             let godown = c.godown(company, c.optional("godown"))?;
             let place = || StockBucket { location_id: godown, batch_id: None };
-            let components: HashMap<i64, StockBucket> = c
+            let needs: Vec<_> = c
                 .store
                 .material_requirements(company, revision, quantity)?
                 .into_iter()
-                .map(|need| (need.item_id, place()))
+                .map(|need| (need.item_id, need.quantity))
                 .collect();
+            let components: HashMap<i64, StockBucket> =
+                needs.iter().map(|(item, _)| (*item, place())).collect();
+            let date = c.date_or_today("date")?;
+            let charges = c.amount("charges")?;
+            let cost = match c.amount("cost")? {
+                Some(_) if charges.is_some() => {
+                    return Err(Error::Validation("Give either the cost or the charges".into()))
+                }
+                Some(cost) => Some(cost),
+                None => c
+                    .store
+                    .average_cost_of(company, &date, &needs)?
+                    .map(|cost| cost + charges.unwrap_or(0)),
+            };
+            if cost.is_none() && charges.is_some() {
+                return Err(Error::Validation(
+                    "The cost of the components is not known. Give the cost of what is made".into(),
+                ));
+            }
             let draft = ProductionDraft {
                 revision_id: revision,
-                date: c.date_or_today("date")?,
+                date,
                 reference: c.text("number").to_owned(),
                 narration: c.text("narration").to_owned(),
                 quantity,
                 output: place(),
                 components,
-                acquisition_cost: c.amount("cost")?,
+                acquisition_cost: cost,
             };
             let id = c.store.post_production_run(company, &draft)?;
             done(id, format!("Production {} posted", draft.reference))

@@ -50,6 +50,7 @@ pub mod invoice_returns;
 pub mod invoice_reversals;
 pub mod invoice_stock_links;
 pub mod item_labels;
+pub mod job_work;
 pub mod ledgers;
 pub mod letters;
 pub mod manufacturing;
@@ -97,7 +98,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 131;
+const SCHEMA_VERSION: i64 = 132;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -609,6 +610,7 @@ impl Store {
         .chain(gst::ADVANCE_TABLES)
         .chain(assets::TABLES)
         .chain(gst::FILING_TABLES)
+        .chain(job_work::TABLES)
         {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -1250,6 +1252,7 @@ impl Store {
                 (129, salaries::migrate_slabs),
                 (130, gst::migrate_filing),
                 (131, payroll_returns::migrate_declarations),
+                (132, job_work::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -17,6 +17,7 @@ pub mod entry;
 pub mod forms;
 mod goods;
 mod gst;
+mod job;
 mod lookup;
 mod office;
 mod pos;
@@ -358,6 +359,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         documents::COMMANDS,
         stock::COMMANDS,
         goods::COMMANDS,
+        job::COMMANDS,
         office::COMMANDS,
         assets::COMMANDS,
         reporting::COMMANDS,
@@ -3425,6 +3427,100 @@ mod tests {
             desk.row(&["price", "list"], "item", "Frame")["price"],
             "75.00"
         );
+    }
+
+    #[test]
+    fn job_work_moves_material_and_carries_its_cost() {
+        let desk = Desk::new("job");
+        desk.traders();
+        let split = |line: &str| words(line);
+        let run = |line: &str| {
+            let words = split(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let refused = |line: &str, says: &str| {
+            let words = split(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                says,
+            );
+        };
+        for item in ["Cloth", "Shirt", "Trouser", "Rags", "Customer cloth"] {
+            run(&format!(r#"item create "{item}" --unit Nos"#));
+        }
+        run("godown create Tailor");
+        run("godown create Workshop");
+        run(r#"ledger create Mill --under "Sundry Creditors""#);
+        run(
+            r#"ledger create Ravi --under "Sundry Creditors" --gstin 29AAGCB7383J1Z4 --state Karnataka"#,
+        );
+        run(
+            r#"invoice create --kind purchase --party Mill --number M1 --date 2026-04-05 --line "Cloth;qty=100;rate=50""#,
+        );
+        run("job order JW1 --party Ravi --make Shirt --qty 10 --component Cloth=20 --godown Tailor --process Stitching --date 2026-04-10");
+        refused(
+            "job finish JW1 --qty 1 --date 2026-04-11",
+            "Only 0.000 of Cloth is left",
+        );
+        run("job material JW1 --date 2026-04-11");
+        run("job finish JW1 --qty 4 --charges 40 --scrap Rags=1 --scrap-value 5 --date 2026-04-20");
+        // 8 of cloth at 50, and 40 for the work, less the scrap.
+        let stock = |name: &str| {
+            let row = desk.row(
+                &[
+                    "report",
+                    "stock",
+                    "--from",
+                    "2026-04-01",
+                    "--to",
+                    "2026-04-30",
+                ],
+                "item",
+                name,
+            );
+            (row["closing"].clone(), row["closing_value"].clone())
+        };
+        assert_eq!(stock("Shirt"), (json!("4"), json!("435.00")));
+        assert_eq!(stock("Rags"), (json!("1"), json!("5.00")));
+        assert_eq!(stock("Cloth"), (json!("92"), json!("4600.00")));
+        let left = run("job stock --as-of 2027-05-01");
+        assert_eq!(left["rows"][0]["left"], "12", "{left}");
+        assert!(left["notes"][0].as_str().unwrap().contains("a year"));
+        run("job material JW1 --back --item Cloth=2 --date 2026-04-21");
+        refused(
+            "job finish JW1 --date 2026-04-22",
+            "Only 10.000 of Cloth is left",
+        );
+        refused("job close JW1", "Take back or use up the rest first: Cloth");
+        run("job finish JW1 --qty 5 --date 2026-04-22");
+        // Undoing the journal takes the movement back.
+        let id =
+            run("stock journals --from 2026-04-22 --to 2026-04-22")["rows"][0]["id"].to_string();
+        run(&format!(
+            "stock reverse-journal {id} --reason Mistake --date 2026-04-22 --number R1"
+        ));
+        assert_eq!(desk.row(&["job", "list"], "number", "JW1")["finished"], "4");
+        run("job finish JW1 --qty 6 --used Cloth=10 --date 2026-04-23");
+        run("job close JW1");
+        let form = run("gst itc04 --from 2026-04-01 --to 2026-06-30");
+        assert_eq!(form["rows"][0]["value"], "1000.00", "{form}");
+        assert_eq!(form["rows"][0]["gstin"], "29AAGCB7383J1Z4");
+        assert_eq!(form["rows"][1]["sent_with"], "JW1/1");
+        // A customer's cloth, which is worth nothing in these books.
+        run(
+            r#"job order IN1 --inward --party Asha --make Trouser --qty 5 --component "Customer cloth=10" --godown Workshop --date 2026-04-10"#,
+        );
+        run("job material IN1 --date 2026-04-11");
+        assert_eq!(stock("Customer cloth"), (json!("10"), json!("0.00")));
+        run("job finish IN1 --qty 3 --date 2026-04-12");
+        run("job material IN1 --back --date 2026-04-13");
+        run("job close IN1");
+        assert_eq!(run("job list")["rows"].as_array().unwrap().len(), 0);
+        // Making something here takes the cost of its components, too.
+        run("recipe create Trouser --item Trouser --component Cloth=2");
+        run("recipe make Trouser --qty 3 --charges 30 --number MK1 --date 2026-04-25");
+        assert_eq!(stock("Trouser"), (json!("3"), json!("330.00")));
     }
 
     #[test]

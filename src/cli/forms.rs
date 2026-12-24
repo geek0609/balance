@@ -31,6 +31,7 @@ pub enum Source {
     Batch,
     StockJournal,
     Dispatch,
+    Job,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +164,9 @@ fn source(command: &str, arg: &str) -> Source {
         ("batch", _) => Source::Batch,
         ("journal", "stock") => Source::StockJournal,
         ("dispatch", _) => Source::Dispatch,
+        ("job", _) => Source::Job,
+        ("recipe", "job") => Source::Recipe,
+        ("make" | "used" | "scrap", "job") => Source::StockItem,
         ("out" | "in", "stock") => Source::StockItem,
         ("item" | "component" | "line", _) => Source::StockItem,
         ("unit", _) => Source::Unit,
@@ -205,6 +209,12 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
             .stock_journals(company)?
             .into_iter()
             .map(|j| (j.id, j.reference))
+            .collect(),
+        Source::Job => store
+            .job_orders(company)?
+            .into_iter()
+            .rev()
+            .map(|o| (o.id, o.number))
             .collect(),
         Source::Dispatch => references!(store.stock_dispatches(company, None)),
         Source::Batch => {

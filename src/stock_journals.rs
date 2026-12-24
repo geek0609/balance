@@ -360,7 +360,11 @@ fn read_draft_balances(
         .collect()
 }
 
-fn write_draft(conn: &Connection, company: i64, draft: &StockJournalDraft) -> Result<i64> {
+pub(crate) fn write_draft(
+    conn: &Connection,
+    company: i64,
+    draft: &StockJournalDraft,
+) -> Result<i64> {
     let entries = draft
         .lines
         .iter()
