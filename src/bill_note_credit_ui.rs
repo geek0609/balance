@@ -175,9 +175,9 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Application date");
-                    ui.text_edit_singleline(date);
+                    crate::theme::text_field(ui, date);
                     ui.label("Amount");
-                    ui.text_edit_singleline(amount);
+                    crate::theme::text_field(ui, amount);
                     if ui.button("Apply credit").clicked() {
                         result = Some((|| {
                             let target =
@@ -201,9 +201,9 @@ impl App {
             } => {
                 ui.horizontal(|ui| {
                     ui.label("Release date");
-                    ui.text_edit_singleline(date);
+                    crate::theme::text_field(ui, date);
                     ui.label("Reason");
-                    ui.text_edit_singleline(reason);
+                    crate::theme::text_field(ui, reason);
                     if ui.button("Release credit").clicked() {
                         result = Some(
                             self.store
@@ -238,11 +238,11 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Refund date");
-                    ui.text_edit_singleline(date);
+                    crate::theme::text_field(ui, date);
                     ui.label("Reference");
-                    ui.text_edit_singleline(reference);
+                    crate::theme::text_field(ui, reference);
                     ui.label("Amount");
-                    ui.text_edit_singleline(amount);
+                    crate::theme::text_field(ui, amount);
                     if ui.button("Post refund").clicked() {
                         result = Some((|| {
                             let bank = bank.ok_or_else(|| {

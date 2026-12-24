@@ -106,7 +106,7 @@ impl RecurringJournalScreen {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Skip reason");
-                    ui.text_edit_singleline(&mut self.skip_reason);
+                    crate::theme::text_field(ui, &mut self.skip_reason);
                 });
                 if ui.button(format!("Skip {date}")).clicked() {
                     store.skip_monthly_journal(company, journal.id, date, &self.skip_reason)?;
@@ -126,7 +126,7 @@ impl RecurringJournalScreen {
             let close = ui
                 .collapsing("Close schedule", |ui| {
                     ui.label("Close reason");
-                    ui.text_edit_singleline(&mut self.close_reason);
+                    crate::theme::text_field(ui, &mut self.close_reason);
                     ui.button("Close schedule").clicked()
                 })
                 .body_returned

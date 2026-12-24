@@ -467,6 +467,13 @@ pub fn primary_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Respo
 }
 
 /// A quiet, borderless button.
+/// A one-line text box. Grids start with narrow columns and would squeeze a
+/// plain one down to a few letters.
+pub fn text_field(ui: &mut egui::Ui, value: &mut String) -> egui::Response {
+    let width = ui.spacing().text_edit_width;
+    ui.add(egui::TextEdit::singleline(value).min_size(Vec2::new(width, 0.0)))
+}
+
 pub fn ghost_button(ui: &mut egui::Ui, text: impl Into<RichText>) -> egui::Response {
     ui.add(egui::Button::new(text.into()).frame_when_inactive(false))
 }

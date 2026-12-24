@@ -173,7 +173,7 @@ impl App {
                 ("Reason for this version", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -308,7 +308,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label("Output quantity");
-            if ui.text_edit_singleline(&mut form.quantity).changed() {
+            if crate::theme::text_field(ui, &mut form.quantity).changed() {
                 form.requirements.clear();
             }
         });
@@ -362,7 +362,7 @@ impl App {
                 ("Total output acquisition cost (optional)", &mut form.cost),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });

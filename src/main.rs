@@ -916,7 +916,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.text_edit_singleline(&mut self.company_name);
+            crate::theme::text_field(ui, &mut self.company_name);
             if ui
                 .add_enabled(!profile_dirty, egui::Button::new("Create company"))
                 .clicked()
@@ -982,7 +982,7 @@ impl App {
                         ),
                     ] {
                         ui.label(label);
-                        ui.text_edit_singleline(value);
+                        crate::theme::text_field(ui, value);
                         ui.end_row();
                     }
                 });
@@ -1038,10 +1038,10 @@ impl App {
         );
         egui::Grid::new("period-lock").show(ui, |ui| {
             ui.label("Lock through (YYYY-MM-DD)");
-            ui.text_edit_singleline(&mut self.period_lock_date);
+            crate::theme::text_field(ui, &mut self.period_lock_date);
             ui.end_row();
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.period_lock_reason);
+            crate::theme::text_field(ui, &mut self.period_lock_reason);
             ui.end_row();
         });
         let mut change = None;
@@ -1112,7 +1112,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.text_edit_singleline(&mut self.ledger_name);
+            crate::theme::text_field(ui, &mut self.ledger_name);
             let group_name = groups
                 .iter()
                 .find(|g| Some(g.id) == self.ledger_group)
@@ -1201,7 +1201,7 @@ impl App {
                 ui.small("The group must retain the same accounting category; existing reports use the current ledger name and group.");
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.text_edit_singleline(&mut self.ledger_edit_name);
+                    crate::theme::text_field(ui, &mut self.ledger_edit_name);
                     let group_name = groups
                         .iter()
                         .find(|g| Some(g.id) == self.ledger_edit_group)
@@ -1288,7 +1288,7 @@ impl App {
             ui.label("Date");
             ui.add(egui::TextEdit::singleline(&mut self.opening_date).hint_text("YYYY-MM-DD"));
             ui.label("Amount");
-            ui.text_edit_singleline(&mut self.opening_amount);
+            crate::theme::text_field(ui, &mut self.opening_amount);
             egui::ComboBox::from_id_salt("opening-side")
                 .selected_text(if self.opening_debit {
                     "Debit"
@@ -1338,11 +1338,11 @@ impl App {
                                 .hint_text("YYYY-MM-DD"),
                         );
                         ui.label("Reference");
-                        ui.text_edit_singleline(&mut self.opening_clear_reference);
+                        crate::theme::text_field(ui, &mut self.opening_clear_reference);
                     });
                     ui.horizontal(|ui| {
                         ui.label("Reason");
-                        ui.text_edit_singleline(&mut self.opening_clear_reason);
+                        crate::theme::text_field(ui, &mut self.opening_clear_reason);
                         if ui.button("Post opening balance clearing").clicked() {
                             match self.store.clear_opening_balance(
                                 company,
@@ -1430,37 +1430,37 @@ impl App {
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label("Mailing name");
-                    ui.text_edit_singleline(&mut self.ledger_profile.mailing_name);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.mailing_name);
                     ui.end_row();
                     ui.label("Address");
                     ui.text_edit_multiline(&mut self.ledger_profile.address);
                     ui.end_row();
                     ui.label("Postal code");
-                    ui.text_edit_singleline(&mut self.ledger_profile.postal_code);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.postal_code);
                     ui.end_row();
                     ui.label("Region / state");
-                    ui.text_edit_singleline(&mut self.ledger_profile.region);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.region);
                     ui.end_row();
                     ui.label("Country");
-                    ui.text_edit_singleline(&mut self.ledger_profile.country);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.country);
                     ui.end_row();
                     ui.label("Email");
-                    ui.text_edit_singleline(&mut self.ledger_profile.email);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.email);
                     ui.end_row();
                     ui.label("Email CC");
-                    ui.text_edit_singleline(&mut self.ledger_profile.email_cc);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.email_cc);
                     ui.end_row();
                     ui.label("Phone");
-                    ui.text_edit_singleline(&mut self.ledger_profile.phone);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.phone);
                     ui.end_row();
                     ui.label("Mobile");
-                    ui.text_edit_singleline(&mut self.ledger_profile.mobile);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.mobile);
                     ui.end_row();
                     ui.label("Tax ID");
-                    ui.text_edit_singleline(&mut self.ledger_profile.tax_id);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.tax_id);
                     ui.end_row();
                     ui.label("Registration type");
-                    ui.text_edit_singleline(&mut self.ledger_profile.tax_registration_type);
+                    crate::theme::text_field(ui, &mut self.ledger_profile.tax_registration_type);
                     ui.end_row();
                 });
             ui.horizontal(|ui| {
@@ -1567,9 +1567,9 @@ impl App {
             ui.label(format!("Editing payment terms for {name}"));
             ui.horizontal(|ui| {
                 ui.label("Default credit days");
-                ui.text_edit_singleline(&mut self.terms_days);
+                crate::theme::text_field(ui, &mut self.terms_days);
                 ui.label("Informational credit limit");
-                ui.text_edit_singleline(&mut self.terms_limit);
+                crate::theme::text_field(ui, &mut self.terms_limit);
             });
             ui.horizontal(|ui| {
                 if ui.button("Save payment terms").clicked() {
@@ -1648,7 +1648,7 @@ impl App {
         crate::theme::section(ui, "Account groups");
         ui.horizontal(|ui| {
             ui.label("New group");
-            ui.text_edit_singleline(&mut self.group_name);
+            crate::theme::text_field(ui, &mut self.group_name);
             let parent_name = groups
                 .iter()
                 .find(|g| Some(g.id) == self.group_parent)
@@ -1728,9 +1728,9 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label("Date (YYYY-MM-DD)");
-            ui.text_edit_singleline(&mut self.date);
+            crate::theme::text_field(ui, &mut self.date);
             ui.label("Reference / number");
-            ui.text_edit_singleline(&mut self.voucher_reference);
+            crate::theme::text_field(ui, &mut self.voucher_reference);
         });
         let mut remove = None;
         for (index, line) in self.lines.iter_mut().enumerate() {
@@ -1778,7 +1778,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label("Narration");
-            ui.text_edit_singleline(&mut self.narration);
+            crate::theme::text_field(ui, &mut self.narration);
         });
         let submit = theme::primary_button(
             ui,
@@ -1865,13 +1865,13 @@ impl App {
             ));
             ui.horizontal(|ui| {
                 ui.label("Date (YYYY-MM-DD)");
-                ui.text_edit_singleline(&mut self.voucher_reversal_date);
+                crate::theme::text_field(ui, &mut self.voucher_reversal_date);
                 ui.label("Reference");
-                ui.text_edit_singleline(&mut self.voucher_reversal_reference);
+                crate::theme::text_field(ui, &mut self.voucher_reversal_reference);
             });
             ui.horizontal(|ui| {
                 ui.label("Reason");
-                ui.text_edit_singleline(&mut self.voucher_reversal_reason);
+                crate::theme::text_field(ui, &mut self.voucher_reversal_reason);
                 if ui
                     .add_enabled(
                         self.editing_voucher.is_none(),
@@ -2247,9 +2247,9 @@ impl App {
         crate::theme::section(ui, "Units and stock groups");
         ui.horizontal(|ui| {
             ui.label("Unit symbol");
-            ui.text_edit_singleline(&mut self.unit_symbol);
+            crate::theme::text_field(ui, &mut self.unit_symbol);
             ui.label("Formal name");
-            ui.text_edit_singleline(&mut self.unit_formal_name);
+            crate::theme::text_field(ui, &mut self.unit_formal_name);
             ui.label("Decimal places");
             ui.add(egui::DragValue::new(&mut self.unit_decimals).range(0..=3));
             if ui.button("Create unit").clicked() {
@@ -2325,7 +2325,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("Stock group");
-            ui.text_edit_singleline(&mut self.stock_group_name);
+            crate::theme::text_field(ui, &mut self.stock_group_name);
             let parent = groups
                 .iter()
                 .find(|g| Some(g.id) == self.stock_group_parent)
@@ -2365,7 +2365,7 @@ impl App {
         crate::theme::section(ui, "Stock locations");
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.text_edit_singleline(&mut self.stock_location_name);
+            crate::theme::text_field(ui, &mut self.stock_location_name);
             ui.label("Parent");
             let parent = locations
                 .iter()
@@ -2416,7 +2416,7 @@ impl App {
         crate::theme::section(ui, "Stock items");
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.text_edit_singleline(&mut self.stock_name);
+            crate::theme::text_field(ui, &mut self.stock_name);
             ui.label("Unit");
             let unit = units
                 .iter()
@@ -2476,7 +2476,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("Item description");
-            ui.text_edit_singleline(&mut self.stock_description);
+            crate::theme::text_field(ui, &mut self.stock_description);
         });
         let items = match self.store.stock_items(company) {
             Ok(v) => v,
@@ -2490,7 +2490,7 @@ impl App {
         ui.small("Prices are per base unit. A later entry for the same item and effective date replaces the earlier value for lookup; both remain in history. Invoice prices are saved independently.");
         ui.horizontal(|ui| {
             ui.label("New price list");
-            ui.text_edit_singleline(&mut self.price_list_name);
+            crate::theme::text_field(ui, &mut self.price_list_name);
             if ui.button("Create price list").clicked() {
                 match self.store.create_price_list(company, &self.price_list_name) {
                     Ok(id) => {
@@ -2517,7 +2517,7 @@ impl App {
             ui.label("Price");
             ui.add(egui::TextEdit::singleline(&mut self.price_amount).hint_text("0.00"));
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.price_reason);
+            crate::theme::text_field(ui, &mut self.price_reason);
             if ui.button("Record price").clicked() {
                 let result = (|| -> balance::Result<i64> {
                     self.store.record_stock_price(
@@ -2614,9 +2614,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.reorder_enabled, "Enable warning");
                 ui.label("Reorder at or below");
-                ui.text_edit_singleline(&mut self.reorder_level);
+                crate::theme::text_field(ui, &mut self.reorder_level);
                 ui.label("Suggested quantity");
-                ui.text_edit_singleline(&mut self.reorder_quantity);
+                crate::theme::text_field(ui, &mut self.reorder_quantity);
             });
             ui.horizontal(|ui| {
                 if ui.button("Save reorder settings").clicked() {
@@ -2673,7 +2673,7 @@ impl App {
         pick_stock(ui, "batch-item", "Item", &items, &mut self.batch_item);
         ui.horizontal(|ui| {
             ui.label("Batch name");
-            ui.text_edit_singleline(&mut self.batch_name);
+            crate::theme::text_field(ui, &mut self.batch_name);
             ui.label("Manufactured (optional)");
             ui.add(
                 egui::TextEdit::singleline(&mut self.batch_manufactured).hint_text("YYYY-MM-DD"),
@@ -2788,7 +2788,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.text_edit_singleline(&mut self.stock_edit_name);
+                crate::theme::text_field(ui, &mut self.stock_edit_name);
                 ui.label("Group");
                 let group = groups
                     .iter()
@@ -2809,7 +2809,7 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.label("Description");
-                ui.text_edit_singleline(&mut self.stock_edit_description);
+                crate::theme::text_field(ui, &mut self.stock_edit_description);
             });
             ui.horizontal(|ui| {
                 if ui.button("Save item").clicked() {
@@ -2889,7 +2889,7 @@ impl App {
             ui.label("Date");
             ui.add(egui::TextEdit::singleline(&mut self.adjustment_date).hint_text("YYYY-MM-DD"));
             ui.label("Quantity");
-            ui.text_edit_singleline(&mut self.adjustment_quantity);
+            crate::theme::text_field(ui, &mut self.adjustment_quantity);
             egui::ComboBox::from_id_salt("adjustment-direction")
                 .selected_text(if self.adjustment_increase {
                     "Increase"
@@ -2903,7 +2903,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.adjustment_reason);
+            crate::theme::text_field(ui, &mut self.adjustment_reason);
         });
         if ui.button("Save adjustment").clicked() {
             let result = (|| -> balance::Result<i64> {
@@ -2976,15 +2976,15 @@ impl App {
             ui.label("Date");
             ui.add(egui::TextEdit::singleline(&mut self.transfer_date).hint_text("YYYY-MM-DD"));
             ui.label("Quantity");
-            ui.text_edit_singleline(&mut self.transfer_quantity);
+            crate::theme::text_field(ui, &mut self.transfer_quantity);
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.transfer_reason);
+            crate::theme::text_field(ui, &mut self.transfer_reason);
         });
         let separate = self.stock_transit_screen.separate_dispatch;
         if separate {
             ui.horizontal(|ui| {
                 ui.label("Dispatch reference");
-                ui.text_edit_singleline(&mut self.stock_transit_screen.reference);
+                crate::theme::text_field(ui, &mut self.stock_transit_screen.reference);
             });
         }
         if ui
@@ -3640,7 +3640,7 @@ impl App {
                 );
             }
             ui.label("Reference");
-            ui.text_edit_singleline(&mut self.invoice_reference);
+            crate::theme::text_field(ui, &mut self.invoice_reference);
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(if self.invoice_kind == InvoiceKind::Purchase {
@@ -3648,7 +3648,7 @@ impl App {
             } else {
                 "External invoice number"
             });
-            ui.text_edit_singleline(&mut self.invoice_external_number);
+            crate::theme::text_field(ui, &mut self.invoice_external_number);
             ui.label("External invoice date");
             ui.add(
                 egui::TextEdit::singleline(&mut self.invoice_external_date)
@@ -4153,7 +4153,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label("Narration");
-            ui.text_edit_singleline(&mut self.invoice_narration);
+            crate::theme::text_field(ui, &mut self.invoice_narration);
         });
         if self.invoice_draft_in_use() && ui.button("Cancel invoice draft").clicked() {
             self.editing_invoice = None;
@@ -4381,9 +4381,9 @@ impl App {
                 ui.label("Date");
                 ui.add(egui::TextEdit::singleline(&mut self.reversal_date).hint_text("YYYY-MM-DD"));
                 ui.label("Reference");
-                ui.text_edit_singleline(&mut self.reversal_reference);
+                crate::theme::text_field(ui, &mut self.reversal_reference);
                 ui.label("Reason");
-                ui.text_edit_singleline(&mut self.reversal_reason);
+                crate::theme::text_field(ui, &mut self.reversal_reason);
             });
             ui.horizontal(|ui| {
                 if ui.button("Save reversal").clicked() {
@@ -4435,9 +4435,9 @@ impl App {
                             .hint_text("YYYY-MM-DD"),
                     );
                     ui.label("Reference");
-                    ui.text_edit_singleline(&mut self.settlement_reference);
+                    crate::theme::text_field(ui, &mut self.settlement_reference);
                     ui.label("Amount");
-                    ui.text_edit_singleline(&mut self.settlement_amount);
+                    crate::theme::text_field(ui, &mut self.settlement_amount);
                 });
                 let mut remove_allocation = None;
                 for (index, line) in self.settlement_extra.iter_mut().enumerate() {
@@ -4449,7 +4449,7 @@ impl App {
                             &mut line.target,
                         );
                         ui.label("Amount");
-                        ui.text_edit_singleline(&mut line.amount);
+                        crate::theme::text_field(ui, &mut line.amount);
                         if ui.button("Remove").clicked() {
                             remove_allocation = Some(index);
                         }
@@ -4492,7 +4492,7 @@ impl App {
                                 false,
                             );
                             ui.label("Amount");
-                            ui.text_edit_singleline(&mut line.amount);
+                            crate::theme::text_field(ui, &mut line.amount);
                             if ui.button("Remove").clicked() {
                                 remove = Some(index);
                             }
@@ -5008,7 +5008,7 @@ impl App {
                 ("Reason", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -5366,7 +5366,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.bank_clearance_date).hint_text("YYYY-MM-DD"),
             );
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.bank_reason);
+            crate::theme::text_field(ui, &mut self.bank_reason);
         });
         ui.horizontal(|ui| {
             if ui.button("Set clearance date").clicked() {
@@ -5468,9 +5468,9 @@ impl App {
             ui.label("Start date");
             ui.add(egui::TextEdit::singleline(&mut self.bank_opening_date).hint_text("YYYY-MM-DD"));
             ui.label("Opening amount");
-            ui.text_edit_singleline(&mut self.bank_opening_amount);
+            crate::theme::text_field(ui, &mut self.bank_opening_amount);
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.bank_opening_reason);
+            crate::theme::text_field(ui, &mut self.bank_opening_reason);
         });
         ui.horizontal(|ui| {
             if ui.button("Save statement opening").clicked() {
@@ -5708,7 +5708,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label("Match reason");
-            ui.text_edit_singleline(&mut self.bank_match_reason);
+            crate::theme::text_field(ui, &mut self.bank_match_reason);
         });
         ui.horizontal(|ui| {
             if ui
@@ -5835,7 +5835,7 @@ impl App {
         );
         ui.horizontal(|ui| {
             ui.label("Search party, reference, or invoice ID");
-            ui.text_edit_singleline(&mut self.invoice_register_search);
+            crate::theme::text_field(ui, &mut self.invoice_register_search);
         });
         let from = (!self.invoice_register_from.trim().is_empty())
             .then_some(self.invoice_register_from.trim());
@@ -6203,7 +6203,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("Search reference, narration or ID");
-            ui.text_edit_singleline(&mut self.day_search);
+            crate::theme::text_field(ui, &mut self.day_search);
         });
         let from = if self.day_from.trim().is_empty() {
             None

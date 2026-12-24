@@ -87,7 +87,7 @@ impl App {
                 ("Outstanding amount", &mut form.amount),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });

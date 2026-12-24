@@ -860,7 +860,7 @@ impl App {
                 ("Notes", &mut form.notes),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
             if form.quotation {
@@ -870,7 +870,7 @@ impl App {
             }
             if revising {
                 ui.label("Revision reason");
-                ui.text_edit_singleline(&mut form.revision_reason);
+                crate::theme::text_field(ui, &mut form.revision_reason);
                 ui.end_row();
             }
         });
@@ -1164,7 +1164,7 @@ impl App {
                 ("Expected date (optional)", &mut form.expected_on),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -1184,7 +1184,7 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label("Close reason");
-            ui.text_edit_singleline(&mut form.close_reason);
+            crate::theme::text_field(ui, &mut form.close_reason);
         });
         if ui.button("Close quotation").clicked() {
             self.store
@@ -1422,7 +1422,7 @@ impl App {
                 ("Reason for amendment", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -1642,7 +1642,7 @@ impl App {
         let apply = ui
             .horizontal_wrapped(|ui| {
                 ui.label("Reservation reason");
-                ui.text_edit_singleline(&mut form.reason);
+                crate::theme::text_field(ui, &mut form.reason);
                 ui.add_enabled(
                     !form.reason.trim().is_empty(),
                     egui::Button::new("Apply reservations"),

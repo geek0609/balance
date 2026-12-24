@@ -228,7 +228,7 @@ impl App {
                 ("Reason", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(field);
+                crate::theme::text_field(ui, field);
                 ui.end_row();
             }
         });

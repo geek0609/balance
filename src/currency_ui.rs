@@ -243,7 +243,7 @@ impl App {
                 ("Reason", &mut form.rate_reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -324,7 +324,7 @@ impl App {
                 ("Narration", &mut draft.narration),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });

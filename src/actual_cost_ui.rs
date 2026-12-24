@@ -308,9 +308,9 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Total acquisition cost");
-            ui.text_edit_singleline(&mut self.actual_cost_screen.amount);
+            crate::theme::text_field(ui, &mut self.actual_cost_screen.amount);
             ui.label("Reason");
-            ui.text_edit_singleline(&mut self.actual_cost_screen.reason);
+            crate::theme::text_field(ui, &mut self.actual_cost_screen.reason);
         });
         let mut save = false;
         let mut dismiss = false;

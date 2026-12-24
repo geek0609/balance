@@ -22,7 +22,7 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut form.from).hint_text("YYYY-MM-DD"));
             ui.end_row();
             ui.label("Reason");
-            ui.text_edit_singleline(&mut form.reason);
+            crate::theme::text_field(ui, &mut form.reason);
             ui.end_row();
         });
         let (enable, disable) = ui

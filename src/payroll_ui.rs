@@ -250,7 +250,7 @@ impl App {
                 ("End date (optional)", &mut form.end),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -350,7 +350,7 @@ impl App {
                 ("Narration", &mut form.narration),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -684,7 +684,7 @@ impl App {
                         ("Narration", &mut form.narration),
                     ] {
                         ui.label(label);
-                        ui.text_edit_singleline(field);
+                        crate::theme::text_field(ui, field);
                         ui.end_row();
                     }
                 });
@@ -742,7 +742,7 @@ impl App {
                 ("Reason", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(field);
+                crate::theme::text_field(ui, field);
                 ui.end_row();
             }
         });

@@ -60,9 +60,9 @@ pub(super) fn advance_part_fields(ui: &mut egui::Ui, parts: &mut Vec<AdvancePart
         ui.push_id(("advance-reference", index), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Advance reference");
-                ui.text_edit_singleline(&mut part.reference);
+                crate::theme::text_field(ui, &mut part.reference);
                 ui.label("Amount");
-                ui.text_edit_singleline(&mut part.amount);
+                crate::theme::text_field(ui, &mut part.amount);
                 if ui.button("Remove").clicked() {
                     remove = Some(index);
                 }
@@ -307,7 +307,7 @@ impl App {
                 ("Narration", &mut form.narration),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(field);
+                crate::theme::text_field(ui, field);
                 ui.end_row();
             }
         });
@@ -429,7 +429,7 @@ impl App {
                 ("Reason", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(field);
+                crate::theme::text_field(ui, field);
                 ui.end_row();
             }
         });
@@ -485,7 +485,7 @@ impl App {
                 ("Narration", &mut form.narration),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });
@@ -589,7 +589,7 @@ impl App {
             ui.label("Date");
             ui.add(egui::TextEdit::singleline(&mut form.date).hint_text("YYYY-MM-DD"));
             ui.label("Reason");
-            ui.text_edit_singleline(&mut form.reason);
+            crate::theme::text_field(ui, &mut form.reason);
         });
         let mut release = false;
         let mut dismiss = false;

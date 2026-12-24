@@ -268,11 +268,11 @@ impl App {
             ui.label("Date");
             ui.add(egui::TextEdit::singleline(&mut form.date).hint_text("YYYY-MM-DD"));
             ui.label("Reference");
-            ui.text_edit_singleline(&mut form.reference);
+            crate::theme::text_field(ui, &mut form.reference);
         });
         ui.horizontal(|ui| {
             ui.label("Narration");
-            ui.text_edit_singleline(&mut form.narration);
+            crate::theme::text_field(ui, &mut form.narration);
         });
         if form.kind == InvoiceKind::Purchase {
             ui.small("The receipt price records the acquisition cost on the receipt date.");
@@ -704,7 +704,7 @@ impl App {
                         egui::TextEdit::singleline(&mut form.reverse_date).hint_text("YYYY-MM-DD"),
                     );
                     ui.label("Reason");
-                    ui.text_edit_singleline(&mut form.reverse_reason);
+                    crate::theme::text_field(ui, &mut form.reverse_reason);
                 });
                 if ui.button("Post stock reversal").clicked() {
                     self.store.reverse_stock_note(
@@ -858,7 +858,7 @@ impl App {
             ui.label("Release date");
             ui.add(egui::TextEdit::singleline(&mut form.date).hint_text("YYYY-MM-DD"));
             ui.label("Reason");
-            ui.text_edit_singleline(&mut form.reason);
+            crate::theme::text_field(ui, &mut form.reason);
         });
         if let Some(invoice) = form.invoice {
             if ui.button("Release matched quantities").clicked() {
@@ -962,15 +962,15 @@ impl App {
         };
         egui::Grid::new(("stock-return", note)).show(ui, |ui| {
             ui.label("Date (YYYY-MM-DD)");
-            ui.text_edit_singleline(&mut form.date);
+            crate::theme::text_field(ui, &mut form.date);
             ui.end_row();
             if form.reversal.is_none() {
                 ui.label("Reference");
-                ui.text_edit_singleline(&mut form.reference);
+                crate::theme::text_field(ui, &mut form.reference);
                 ui.end_row();
             }
             ui.label("Reason");
-            ui.text_edit_singleline(&mut form.reason);
+            crate::theme::text_field(ui, &mut form.reason);
             ui.end_row();
         });
         if form.reversal.is_none() {

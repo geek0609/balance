@@ -170,7 +170,7 @@ impl App {
                 ("Reason for this version", &mut form.reason),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(value);
+                crate::theme::text_field(ui, value);
                 ui.end_row();
             }
         });

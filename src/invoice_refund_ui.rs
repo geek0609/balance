@@ -177,14 +177,14 @@ impl App {
         }
         egui::Grid::new(("invoice-refund", note)).show(ui, |ui| {
             ui.label("Date (YYYY-MM-DD)");
-            ui.text_edit_singleline(&mut form.date);
+            crate::theme::text_field(ui, &mut form.date);
             ui.end_row();
             if matches!(
                 form.action,
                 CreditAction::Refund | CreditAction::ReverseRefund(_)
             ) {
                 ui.label("Reference");
-                ui.text_edit_singleline(&mut form.reference);
+                crate::theme::text_field(ui, &mut form.reference);
                 ui.end_row();
             }
             if matches!(
@@ -192,10 +192,10 @@ impl App {
                 CreditAction::ReverseRefund(_) | CreditAction::Release(_)
             ) {
                 ui.label("Reason");
-                ui.text_edit_singleline(&mut form.reason);
+                crate::theme::text_field(ui, &mut form.reason);
             } else {
                 ui.label("Amount");
-                ui.text_edit_singleline(&mut form.amount);
+                crate::theme::text_field(ui, &mut form.amount);
             }
             ui.end_row();
         });

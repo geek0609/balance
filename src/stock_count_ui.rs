@@ -138,7 +138,7 @@ impl App {
                 ("Notes", &mut form.notes),
             ] {
                 ui.label(label);
-                ui.text_edit_singleline(field);
+                crate::theme::text_field(ui, field);
                 ui.end_row();
             }
         });
