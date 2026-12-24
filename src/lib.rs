@@ -8,6 +8,7 @@ use std::{collections::HashMap, path::Path, str::FromStr};
 use thiserror::Error;
 pub mod actual_cost;
 pub mod advances;
+pub mod bank_statements;
 pub mod banking;
 pub mod bill_note_credits;
 pub mod bill_note_refunds;

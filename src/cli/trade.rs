@@ -34,6 +34,65 @@ const CREDIT: Arg = arg("credit", Text, "Ledger=amount to credit").many();
 const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
 const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
 
+/// Options shared by everything that makes an invoice. The first is a
+/// placeholder for the order or note it is made from.
+pub(super) const INVOICE_ARGS: [Arg; 17] = [
+    arg("source", Name, "Source").must(),
+    arg(
+        "ledger",
+        Name,
+        "Sales or purchase ledger. Defaults to the only one",
+    ),
+    DATE,
+    NUMBER,
+    arg(
+        "line",
+        Fields,
+        "Item; qty=10; rate=50; discount=5%; ledger=...; godown=...; batch=...; free=1",
+    )
+    .many(),
+    arg(
+        "tax",
+        Text,
+        "Tax ledger=amount. Replaces the GST worked out from the rates",
+    )
+    .many(),
+    arg("no-gst", Flag, "Do not work out GST"),
+    arg("place-of-supply", Text, "State. Defaults to the customer's"),
+    arg("reverse-charge", Flag, "The buyer pays the tax"),
+    arg(
+        "export-with-tax",
+        Flag,
+        "Charge IGST on an export or a supply to a SEZ",
+    ),
+    arg(
+        "round-off",
+        Name,
+        "Round the total to a rupee with this ledger",
+    ),
+    arg(
+        "charge",
+        Text,
+        "Service, charge or rounding ledger=amount. Negative reduces the total",
+    )
+    .many(),
+    arg("due", Date, "Due date"),
+    arg("credit-days", Number, "Credit period in days"),
+    arg("supplier-number", Text, "The supplier's own invoice number"),
+    arg("supplier-date", Date, "The supplier's invoice date"),
+    NARRATION,
+];
+const INVOICE_CREATE: [Arg; 18] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 18];
+    args[1] = arg("party", Name, "Customer or supplier ledger").must();
+    let mut index = 2;
+    while index < 18 {
+        args[index] = INVOICE_ARGS[index - 1];
+        index += 1;
+    }
+    args
+};
+
 pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "voucher list",
@@ -124,31 +183,7 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "invoice create",
         about: "Create a sales or purchase invoice",
         writes: true,
-        args: &[
-            arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(),
-            arg("party", Name, "Customer or supplier ledger").must(),
-            arg("ledger", Name, "Sales or purchase ledger. Defaults to the only one"),
-            DATE,
-            NUMBER,
-            arg(
-                "line",
-                Fields,
-                "Item; qty=10; rate=50; discount=5%; ledger=...; godown=...; batch=...; free=1",
-            )
-            .many(),
-            arg("tax", Text, "Tax ledger=amount. Replaces the GST worked out from the rates").many(),
-            arg("no-gst", Flag, "Do not work out GST"),
-            arg("place-of-supply", Text, "State. Defaults to the customer's"),
-            arg("reverse-charge", Flag, "The buyer pays the tax"),
-            arg("export-with-tax", Flag, "Charge IGST on an export or a supply to a SEZ"),
-            arg("round-off", Name, "Round the total to a rupee with this ledger"),
-            arg("charge", Text, "Service, charge or rounding ledger=amount. Negative reduces the total").many(),
-            arg("due", Date, "Due date"),
-            arg("credit-days", Number, "Credit period in days"),
-            arg("supplier-number", Text, "The supplier's own invoice number"),
-            arg("supplier-date", Date, "The supplier's invoice date"),
-            NARRATION,
-        ],
+        args: &INVOICE_CREATE,
         run: invoice_create,
     },
     Command {
@@ -209,7 +244,7 @@ fn number(c: &Context<'_>, company: i64, kind: crate::VoucherKind, date: &str) -
     }
 }
 
-fn postings(c: &Context<'_>, company: i64) -> Result<Vec<Posting>> {
+pub(super) fn postings(c: &Context<'_>, company: i64) -> Result<Vec<Posting>> {
     let mut postings = Vec::new();
     for (name, sign) in [("debit", 1), ("credit", -1)] {
         for entry in c.list(name) {
@@ -370,7 +405,7 @@ fn voucher_show(c: &mut Context<'_>) -> Result<Output> {
     })))
 }
 
-fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSummary> {
+pub(super) fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSummary> {
     let wanted = c.text("invoice");
     let mut found: Vec<InvoiceSummary> = c
         .store
@@ -583,9 +618,13 @@ fn invoice_line(c: &Context<'_>, company: i64, value: &Value) -> Result<InvoiceL
     })
 }
 
-fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
-    let company = c.company()?;
-    let kind = invoice_kind(c.text("kind"));
+/// The invoice described by the options in INVOICE_ARGS.
+pub(super) fn invoice_draft(
+    c: &Context<'_>,
+    company: i64,
+    kind: InvoiceKind,
+    party: i64,
+) -> Result<InvoiceDraft> {
     let date = c.date_or_today("date")?;
     let lines = c
         .list("line")
@@ -615,7 +654,7 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
         .collect::<Result<Vec<_>>>()?;
     let mut taxes = taxes.into_iter();
     let first_tax = taxes.next();
-    let draft = InvoiceDraft {
+    Ok(InvoiceDraft {
         kind,
         entry_mode: InvoiceEntryMode::Invoice,
         due_date: c.date("due")?,
@@ -635,7 +674,7 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
         bill_reference: None,
         bill_splits: Vec::new(),
         narration: c.text("narration").to_owned(),
-        party_ledger_id: c.ledger(company, "party")?,
+        party_ledger_id: party,
         trade_ledger_id: trade_ledger(c, company, kind)?,
         tax_ledger_id: first_tax.as_ref().map(|t| t.ledger_id),
         tax_amount: first_tax.map_or(0, |t| t.amount),
@@ -643,22 +682,53 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
         tax_calculation: None,
         lines,
         adjustments,
+    })
+}
+
+pub(super) fn plain_line(item: i64, godown: i64, quantity: i64, rate: i64) -> InvoiceLine {
+    InvoiceLine {
+        item_id: item,
+        location_id: godown,
+        batch_id: None,
+        trade_ledger_id: None,
+        extra_allocations: Vec::new(),
+        quantity,
+        billed_quantity: None,
+        unit_price: rate,
+        rate_basis: None,
+        discount: InvoiceDiscount::None,
+    }
+}
+
+fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let kind = invoice_kind(c.text("kind"));
+    let party = c.ledger(company, "party")?;
+    let draft = invoice_draft(c, company, kind, party)?;
+    let id = match gst_choices(c, company)? {
+        Some(choices) => c.store.create_gst_invoice(company, &draft, &choices)?,
+        None => c.store.create_invoice(company, &draft)?,
     };
-    let gst = c.list("tax").is_empty() && !c.flag("no-gst");
-    let id = if gst {
-        let choices = GstChoices {
-            place_of_supply: c.optional("place-of-supply").map(str::to_owned),
-            reverse_charge: c.flag("reverse-charge"),
-            export_with_tax: c.flag("export-with-tax"),
-            round_off: c
-                .optional("round-off")
-                .map(|name| c.ledger_named(company, name))
-                .transpose()?,
-        };
-        c.store.create_gst_invoice(company, &draft, &choices)?
-    } else {
-        c.store.create_invoice(company, &draft)?
-    };
+    created(c, company, id)
+}
+
+/// How to work out GST, or nothing when the tax is given by hand.
+pub(super) fn gst_choices(c: &Context<'_>, company: i64) -> Result<Option<GstChoices>> {
+    if !c.list("tax").is_empty() || c.flag("no-gst") {
+        return Ok(None);
+    }
+    Ok(Some(GstChoices {
+        place_of_supply: c.optional("place-of-supply").map(str::to_owned),
+        reverse_charge: c.flag("reverse-charge"),
+        export_with_tax: c.flag("export-with-tax"),
+        round_off: c
+            .optional("round-off")
+            .map(|name| c.ledger_named(company, name))
+            .transpose()?,
+    }))
+}
+
+pub(super) fn created(c: &Context<'_>, company: i64, id: i64) -> Result<Output> {
     let saved = c
         .store
         .invoices(company)?

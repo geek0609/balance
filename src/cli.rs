@@ -9,8 +9,10 @@ use std::{
 };
 
 mod books;
+mod documents;
 mod gst;
 mod lookup;
+mod office;
 mod reporting;
 mod stock;
 mod tally;
@@ -284,7 +286,9 @@ fn commands() -> impl Iterator<Item = &'static Command> {
     [
         books::COMMANDS,
         trade::COMMANDS,
+        documents::COMMANDS,
         stock::COMMANDS,
+        office::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
         tally::COMMANDS,
@@ -1697,6 +1701,236 @@ mod tests {
                 "SELECT COUNT(*) AS n FROM stock_items WHERE name = 'Odd'"
             ])["rows"][0]["n"],
             "0"
+        );
+    }
+
+    /// Words split at spaces, with quotes around names that have them.
+    fn words(line: &str) -> Vec<String> {
+        line.split('"')
+            .enumerate()
+            .flat_map(|(at, part)| match at % 2 {
+                1 => vec![part.to_owned()],
+                _ => part.split_whitespace().map(str::to_owned).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn orders_notes_and_returns_keep_their_tax() {
+        let desk = gst_company("orders");
+        let say = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        say("quotation create --kind sale --party \"Mumbai Co\" --number Q1 --date 2026-07-01 --line \"Lamp; qty=4; rate=1500\"");
+        say("quotation accept Q1 --number SO1 --date 2026-07-02");
+        say("note create --kind sale --order SO1 --number DN1 --date 2026-07-03 --line \"Lamp; qty=3\"");
+        let first = say("note invoice DN1 --number S10 --date 2026-07-04");
+        assert_eq!(
+            first["taxes"],
+            json!([{"ledger": "IGST", "amount": "810.00"}])
+        );
+        // Only what the note left open.
+        let second = say("order invoice SO1 --number S11 --date 2026-07-05");
+        assert_eq!(second["total"], "1770.00");
+        assert_eq!(
+            desk.row(&["order", "list"], "number", "SO1")["status"],
+            "Fulfilled"
+        );
+        let goods = say("invoice return S10 --number CN1 --date 2026-07-08 --reason Broken --line \"Lamp; qty=1\"");
+        assert_eq!(goods["amount"], "1770.00");
+        let price = say("invoice return S11 --number CN2 --date 2026-07-08 --reason Discount --reduce Sales=100");
+        assert_eq!(price["amount"], "118.00");
+        let hsn = desk.row(
+            &["gst", "gstr1", "--month", "2026-07", "--show", "hsn"],
+            "hsn",
+            "940540",
+        );
+        // The price cut does not bring goods back.
+        assert_eq!(
+            (&hsn["quantity"], &hsn["taxable_value"], &hsn["igst"]),
+            (&json!("3"), &json!("4400.00"), &json!("792.00"))
+        );
+        let left: Vec<String> = words("invoice return S10 --number CN3 --date 2026-07-09 --reason Broken --line \"Lamp; qty=3\"");
+        desk.refused(
+            &left.iter().map(String::as_str).collect::<Vec<_>>(),
+            1,
+            "Only part of Lamp",
+        );
+    }
+
+    #[test]
+    fn an_office_month_from_statement_to_salary() {
+        let desk = Desk::new("office");
+        desk.traders();
+        let say = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "ledger create Charges --under \"Indirect Expenses\"",
+            "ledger create Salaries --under \"Indirect Expenses\"",
+            "ledger create \"Salary payable\" --under \"Current Liabilities\"",
+            "ledger create \"PF payable\" --under \"Current Liabilities\"",
+            "voucher post --type payment --date 2026-04-06 --debit Rent=250 --credit Bank=250 --narration Landlord",
+            "voucher post --type payment --date 2026-04-07 --debit Rent=100 --credit Bank=100",
+            "voucher post --type payment --date 2026-04-07 --debit Rent=100 --credit Bank=100",
+        ] {
+            say(line);
+        }
+        let path = desk.0.with_extension("csv");
+        std::fs::write(
+            &path,
+            "Some Bank\n\nDate,Narration,Withdrawal Amt.,Deposit Amt.,Balance\n08/04/26,LANDLORD NEFT,250.00,,750\n08/04/26,CHQ,100.00,,650\n09/04/26,SMS CHARGES,17.70,,632.30\n",
+        )
+        .unwrap();
+        let file = path.display().to_string();
+        let import = || desk.ok(&["bank", "import", "Bank", "--file", &file]);
+        let first = import();
+        // Two payments of 100 fit equally well, so neither is chosen.
+        assert_eq!(
+            (&first["added"], &first["matched"]),
+            (&json!(3), &json!(1)),
+            "{first}"
+        );
+        assert_eq!(
+            first["unmatched"][0]["possible_vouchers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(import()["already_there"], 3);
+        std::fs::remove_file(&path).unwrap();
+        let line = first["unmatched"][1]["statement"].to_string();
+        desk.ok(&[
+            "bank",
+            "enter",
+            "Bank",
+            "--statement",
+            &line,
+            "--ledger",
+            "Charges",
+        ]);
+        let bank = |name| {
+            desk.row(
+                &["bank", "reconcile", "Bank", "--as-of", "2026-04-30"],
+                "particulars",
+                name,
+            )["amount"]
+                .clone()
+        };
+        assert_eq!(bank("Balance in the books"), "532.30");
+        assert_eq!(bank("Balance at the bank"), "732.30");
+        for line in [
+            "employee create Ravi --code E1 --payable \"Salary payable\"",
+            "pay-head create Basic --kind earning --ledger Salaries",
+            "pay-head create PF --kind deduction --ledger \"PF payable\"",
+            "payroll post --employee E1 --from 2026-04-01 --to 2026-04-30 --pay Basic=500 --pay PF=60",
+            "payroll pay 1 --bank Bank --date 2026-04-30",
+            "centre create Shop",
+            "budget create Plan --from 2026-04-01 --to 2026-04-30 --target Rent=400",
+            "recurring create Provision --first 2026-01-31 --debit Rent=10 --credit \"Salary payable=10\"",
+        ] {
+            say(line);
+        }
+        let rent = desk.ok(&[
+            "query",
+            "SELECT MIN(id) AS id FROM vouchers WHERE narration = 'Landlord'",
+        ]);
+        let rent = rent["rows"][0]["id"].as_str().unwrap().to_owned();
+        desk.ok(&[
+            "centre", "allocate", &rent, "--ledger", "Rent", "--share", "Shop=250",
+        ]);
+        let salary = desk.row(&["payroll", "list"], "employee", "Ravi");
+        assert_eq!(
+            (&salary["net"], &salary["owed"]),
+            (&json!("440.00"), &json!("0.00"))
+        );
+        assert_eq!(
+            desk.row(&["centre", "report"], "cost_centre", "Shop")["expenses"],
+            "250.00"
+        );
+        assert_eq!(
+            desk.row(&["budget", "report"], "ledger", "Rent")["better_or_worse"],
+            "-50.00"
+        );
+        // The last day of every month, whatever its length.
+        let posted = say("recurring post --through 2026-04-30");
+        let days: Vec<_> = posted["posted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["date"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            days,
+            ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]
+        );
+        say("period lock 2026-04-30 --reason Filed");
+        desk.refused(
+            &[
+                "voucher",
+                "post",
+                "--type",
+                "payment",
+                "--date",
+                "2026-04-30",
+                "--debit",
+                "Rent=5",
+                "--credit",
+                "Bank=5",
+            ],
+            1,
+            "",
+        );
+    }
+
+    #[test]
+    fn stock_is_made_and_counted() {
+        let desk = Desk::new("making");
+        desk.traders();
+        for line in [
+            "item create Frame --unit Nos",
+            "recipe create Frame --item Frame --component Bolt=4",
+            "recipe make Frame --qty 5 --number M1 --date 2026-04-10 --cost 200",
+            "price set Frame --price 75 --date 2026-04-10",
+            "item reorder Bolt --level 90 --quantity 50",
+        ] {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        let count = desk.ok(&[
+            "stock",
+            "count",
+            "--line",
+            "Bolt=78",
+            "--number",
+            "C1",
+            "--date",
+            "2026-04-30",
+        ]);
+        assert_eq!(count["lines"][0]["books"], "80.000");
+        assert_eq!(count["lines"][0]["difference"], "-2.000");
+        let stock = |name| {
+            desk.row(
+                &[
+                    "report",
+                    "stock",
+                    "--from",
+                    "2026-04-01",
+                    "--to",
+                    "2026-04-30",
+                ],
+                "item",
+                name,
+            )["closing"]
+                .clone()
+        };
+        assert_eq!((stock("Frame"), stock("Bolt")), (json!("5"), json!("78")));
+        assert_eq!(
+            desk.row(&["price", "list"], "item", "Frame")["price"],
+            "75.00"
         );
     }
 

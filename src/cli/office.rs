@@ -1,0 +1,1013 @@
+//! Bank reconciliation, budgets, cost centres, payroll, period locks and the
+//! other routines of an accounts office.
+use super::{
+    amount, arg, done, lookup::pick, pair, read_input, Arg, Command, Context, Kind::*, Output,
+    AS_OF, FROM, TO,
+};
+use crate::{
+    budgets::{BudgetDraft, BudgetTarget},
+    costs::CostShare,
+    format_amount, format_quantity,
+    manufacturing::{ComponentDraft, MaterialDraft, ProductionDraft, StockBucket},
+    parse_quantity,
+    payroll::{EmployeeDraft, PayAmount, PayHeadDraft, PayHeadKind, PayrollDraft},
+    payroll_payments::PayrollPaymentDraft,
+    reorder::ReorderRule,
+    stock_counts::{CountLine, StockCountDraft},
+    tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
+    terms::LedgerTerms,
+    Error, Result, VoucherKind,
+};
+use serde_json::json;
+use std::collections::HashMap;
+
+const BANK: Arg = arg("bank", Name, "Bank ledger").must().bare();
+const DATE: Arg = arg("date", Date, "Defaults to today");
+const REASON: Arg = arg("reason", Text, "Reason").must();
+const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
+const NAME: Arg = arg("name", Text, "Name").must().bare();
+const EMPLOYEE: Arg = arg("employee", Name, "Employee code or name").must();
+
+pub(super) const COMMANDS: &[Command] = &[
+    Command {
+        name: "bank import",
+        about: "Import a CSV statement downloaded from a bank and match it with the books",
+        writes: true,
+        args: &[
+            BANK,
+            arg("file", File, "CSV statement").must(),
+            arg("no-match", Flag, "Only import"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let bytes = read_input(c.text("file"))?;
+            let result = c.store.import_statement(company, bank, &bytes)?;
+            let (matched, left) = if c.flag("no-match") {
+                (0, Vec::new())
+            } else {
+                c.store.match_statement(company, bank, "9999-12-31")?
+            };
+            Ok(Output::Value(json!({
+                "message": format!("{} lines added, {matched} matched", result.added),
+                "added": result.added,
+                "already_there": result.already_there,
+                "matched": matched,
+                "unmatched": left.iter().map(unmatched).collect::<Vec<_>>(),
+            })))
+        },
+    },
+    Command {
+        name: "bank match",
+        about: "Match imported statement lines with vouchers. Name one line and one voucher to match them by hand",
+        writes: true,
+        args: &[
+            BANK,
+            arg("statement", Number, "Statement line id"),
+            arg("voucher", Number, "Voucher id"),
+            AS_OF,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            match (c.number("statement")?, c.number("voucher")?) {
+                (Some(line), Some(voucher)) => {
+                    let as_of = "9999-12-31";
+                    let amount = c
+                        .store
+                        .bank_statement_entries(company, bank, as_of)?
+                        .into_iter()
+                        .find(|entry| entry.id == line)
+                        .map(|entry| entry.amount);
+                    let posting = c
+                        .store
+                        .bank_report(company, bank, as_of)?
+                        .entries
+                        .into_iter()
+                        .find(|e| e.voucher_id == voucher && Some(e.amount) == amount)
+                        .ok_or_else(|| {
+                            Error::Validation(
+                                "The voucher has no line on this bank with the statement's amount".into(),
+                            )
+                        })?;
+                    c.store.match_bank_statement(company, bank, line, posting.posting_id, "Matched by hand")?;
+                    done(line, "Matched")
+                }
+                (None, None) => {
+                    let as_of = c.date_or_today("as-of")?;
+                    let (matched, left) = c.store.match_statement(company, bank, &as_of)?;
+                    Ok(Output::Value(json!({
+                        "message": format!("{matched} matched, {} left", left.len()),
+                        "matched": matched,
+                        "unmatched": left.iter().map(unmatched).collect::<Vec<_>>(),
+                    })))
+                }
+                _ => Err(Error::Validation("Give both --statement and --voucher, or neither".into())),
+            }
+        },
+    },
+    Command {
+        name: "bank unmatch",
+        about: "Undo the match of a statement line",
+        writes: true,
+        args: &[BANK, arg("statement", Number, "Statement line id").must(), REASON],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let line = c.number("statement")?.unwrap_or(0);
+            let reason = c.text("reason").to_owned();
+            c.store.unmatch_bank_statement(company, bank, line, &reason)?;
+            done(line, "Match removed")
+        },
+    },
+    Command {
+        name: "bank enter",
+        about: "Post the voucher a statement line is missing, such as bank charges, and match it",
+        writes: true,
+        args: &[
+            BANK,
+            arg("statement", Number, "Statement line id").must(),
+            arg("ledger", Name, "The other ledger").must(),
+            NUMBER,
+            arg("narration", Text, "Defaults to the statement's description"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let other = c.ledger(company, "ledger")?;
+            let line = c.number("statement")?.unwrap_or(0);
+            let number = c.optional("number").map(str::to_owned);
+            let narration = c.text("narration").to_owned();
+            let id = c.store.enter_statement_line(
+                company, bank, line, other, number.as_deref(), &narration,
+            )?;
+            done(id, "Voucher posted and matched")
+        },
+    },
+    Command {
+        name: "bank clear",
+        about: "Set the date a voucher cleared at the bank, without a statement",
+        writes: true,
+        args: &[
+            BANK,
+            arg("voucher", Number, "Voucher id").must(),
+            arg("date", Date, "Clearing date. Leave out to mark it as not cleared"),
+            arg("reason", Text, "Reason"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            let date = c.date("date")?;
+            let reason = c.optional("reason").unwrap_or("Bank reconciliation").to_owned();
+            let postings: Vec<i64> = c
+                .store
+                .bank_report(company, bank, "9999-12-31")?
+                .entries
+                .into_iter()
+                .filter(|e| e.voucher_id == voucher)
+                .map(|e| e.posting_id)
+                .collect();
+            if postings.is_empty() {
+                return Err(Error::Validation("The voucher does not use this bank".into()));
+            }
+            for posting in postings {
+                c.store.set_bank_clearance(company, bank, posting, date.as_deref(), &reason)?;
+            }
+            done(voucher, if date.is_some() { "Marked as cleared" } else { "Marked as not cleared" })
+        },
+    },
+    Command {
+        name: "bank reconcile",
+        about: "Bank reconciliation statement with the entries that have not cleared",
+        writes: false,
+        args: &[BANK, AS_OF],
+        run: bank_reconcile,
+    },
+    Command {
+        name: "bank lines",
+        about: "Imported statement lines and whether they are matched",
+        writes: false,
+        args: &[BANK, AS_OF, arg("open", Flag, "Only lines that are not matched")],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let as_of = c.date_or_today("as-of")?;
+            let mut table = new_table(c, company, "Bank statement", &[
+                ("Id", Column::Count),
+                ("Date", Column::Date),
+                ("Description", Column::Text),
+                ("Amount", Column::Money),
+                ("Matched", Column::Text),
+            ])?;
+            for line in c.store.bank_statement_entries(company, bank, &as_of)? {
+                if c.flag("open") && line.matched_posting.is_some() {
+                    continue;
+                }
+                table.push(vec![
+                    line.id.into(),
+                    line.date.into(),
+                    line.description.into(),
+                    line.amount.into(),
+                    if line.matched_posting.is_some() { "Yes" } else { "No" }.into(),
+                ]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
+        name: "budget create",
+        about: "Set planned amounts for ledgers. The same name again makes a new version",
+        writes: true,
+        args: &[
+            NAME,
+            arg("from", Date, "First day").must(),
+            arg("to", Date, "Last day").must(),
+            arg("target", Text, "Ledger=amount").must().many(),
+            arg("centre", Name, "Cost centre"),
+            arg("reason", Text, "Why this version was made"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let mut targets = Vec::new();
+            for entry in c.list("target") {
+                let (ledger, value) = pair(entry)?;
+                targets.push(BudgetTarget {
+                    ledger_id: c.ledger_named(company, &ledger)?,
+                    amount: amount(&value)?,
+                });
+            }
+            let draft = BudgetDraft {
+                name: c.text("name").to_owned(),
+                start_date: c.date_or_today("from")?,
+                end_date: c.date_or_today("to")?,
+                centre_id: c.optional("centre").map(|name| centre(c, company, name)).transpose()?,
+                include_children: true,
+                reason: c.optional("reason").unwrap_or("Budget").to_owned(),
+                targets,
+            };
+            let id = c.store.save_budget_version(company, &draft)?;
+            done(id, format!("Budget {} saved", draft.name))
+        },
+    },
+    Command {
+        name: "budget report",
+        about: "Planned against actual, with the difference",
+        writes: false,
+        args: &[arg("name", Name, "Budget. Defaults to the only one").bare()],
+        run: budget_report,
+    },
+    Command {
+        name: "centre create",
+        about: "Create a cost centre",
+        writes: true,
+        args: &[NAME, arg("under", Name, "Parent cost centre")],
+        run: |c| {
+            let company = c.company()?;
+            let parent = c.optional("under").map(|name| centre(c, company, name)).transpose()?;
+            let name = c.text("name").to_owned();
+            let id = c.store.create_cost_centre(company, &name, parent)?;
+            done(id, format!("Cost centre {name} created"))
+        },
+    },
+    Command {
+        name: "centre allocate",
+        about: "Share a voucher's income or expense line over cost centres",
+        writes: true,
+        args: &[
+            arg("voucher", Number, "Voucher id").must().bare(),
+            arg("ledger", Name, "Income or expense ledger of the voucher").must(),
+            arg("share", Text, "Cost centre=amount").must().many(),
+            arg("reason", Text, "Reason"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            let ledger = c.ledger(company, "ledger")?;
+            let posting = c
+                .store
+                .cost_postings(company, "")?
+                .into_iter()
+                .find(|p| p.voucher_id == voucher && p.ledger_id == ledger)
+                .ok_or_else(|| Error::Validation("The voucher has no income or expense line on this ledger".into()))?;
+            let before = c.store.posting_cost_shares(company, posting.id)?;
+            let mut shares = Vec::new();
+            for entry in c.list("share") {
+                let (name, value) = pair(entry)?;
+                shares.push(CostShare { centre_id: centre(c, company, &name)?, amount: amount(&value)? });
+            }
+            let reason = c.optional("reason").unwrap_or("Allocated").to_owned();
+            c.store.save_cost_shares(company, &posting, &before, &shares, &reason)?;
+            done(voucher, "Cost centres saved")
+        },
+    },
+    Command {
+        name: "centre report",
+        about: "Income and expense by cost centre",
+        writes: false,
+        args: &[FROM, TO],
+        run: centre_report,
+    },
+    Command {
+        name: "employee create",
+        about: "Create an employee",
+        writes: true,
+        args: &[
+            NAME,
+            arg("code", Text, "Employee code").must(),
+            arg("payable", Name, "Salary payable ledger").must(),
+            arg("department", Text, "Department"),
+            arg("title", Text, "Job title"),
+            arg("joined", Date, "First day"),
+            arg("left", Date, "Last day"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let draft = EmployeeDraft {
+                code: c.text("code").to_owned(),
+                name: c.text("name").to_owned(),
+                department: c.text("department").to_owned(),
+                title: c.text("title").to_owned(),
+                start_date: c.date("joined")?,
+                end_date: c.date("left")?,
+                payable_ledger_id: c.ledger(company, "payable")?,
+            };
+            let id = c.store.create_employee(company, &draft)?;
+            done(id, format!("Employee {} created", draft.name))
+        },
+    },
+    Command {
+        name: "employee list",
+        about: "List employees",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            let mut table = new_table(c, company, "Employees", &[
+                ("Id", Column::Count),
+                ("Code", Column::Text),
+                ("Name", Column::Text),
+                ("Department", Column::Text),
+                ("Title", Column::Text),
+                ("Joined", Column::Date),
+                ("Left", Column::Date),
+                ("Payable ledger", Column::Text),
+            ])?;
+            for e in c.store.employees(company)? {
+                table.push(vec![
+                    e.id.into(),
+                    e.details.code.into(),
+                    e.details.name.into(),
+                    e.details.department.into(),
+                    e.details.title.into(),
+                    e.details.start_date.into(),
+                    e.details.end_date.into(),
+                    e.payable_ledger.into(),
+                ]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
+        name: "pay-head create",
+        about: "Create an earning, deduction or employer contribution",
+        writes: true,
+        args: &[
+            NAME,
+            arg("kind", Choice(&["earning", "deduction", "employer"]), "Kind").must(),
+            arg("ledger", Name, "Expense ledger, or the liability ledger of a deduction").must(),
+            arg("liability", Name, "Liability ledger of an employer contribution"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let draft = PayHeadDraft {
+                kind: match c.text("kind") {
+                    "earning" => PayHeadKind::Earning,
+                    "deduction" => PayHeadKind::Deduction,
+                    _ => PayHeadKind::EmployerContribution,
+                },
+                name: c.text("name").to_owned(),
+                ledger_id: c.ledger(company, "ledger")?,
+                liability_ledger_id: c.optional("liability").map(|name| c.ledger_named(company, name)).transpose()?,
+            };
+            let id = c.store.create_pay_head(company, &draft)?;
+            done(id, format!("Pay head {} created", draft.name))
+        },
+    },
+    Command {
+        name: "payroll post",
+        about: "Post one employee's salary for a period",
+        writes: true,
+        args: &[
+            EMPLOYEE,
+            arg("from", Date, "First day of the pay period").must(),
+            arg("to", Date, "Last day of the pay period").must(),
+            arg("pay", Text, "Pay head=amount").must().many(),
+            arg("date", Date, "Voucher date. Defaults to the last day of the period"),
+            NUMBER,
+            arg("narration", Text, "Narration"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let heads: Vec<_> = c.store.pay_heads(company)?.into_iter().map(|h| (h.id, h.details.name)).collect();
+            let mut amounts = Vec::new();
+            for entry in c.list("pay") {
+                let (name, value) = pair(entry)?;
+                amounts.push(PayAmount { head_id: pick("pay head", &name, &heads)?, amount: amount(&value)? });
+            }
+            let end = c.date_or_today("to")?;
+            let date = c.date("date")?.unwrap_or_else(|| end.clone());
+            let draft = PayrollDraft {
+                employee_id: employee(c, company)?,
+                reference: number(c, company, VoucherKind::Journal, &date)?,
+                date,
+                period_start: c.date_or_today("from")?,
+                period_end: end,
+                narration: c.text("narration").to_owned(),
+                amounts,
+            };
+            let id = c.store.post_payroll_accrual(company, &draft)?;
+            done(id, format!("Salary {} posted", draft.reference))
+        },
+    },
+    Command {
+        name: "payroll pay",
+        about: "Pay a posted salary",
+        writes: true,
+        args: &[
+            arg("salary", Number, "Id from payroll list").must().bare(),
+            arg("bank", Name, "Cash or bank ledger").must(),
+            arg("amount", Amount, "Defaults to everything still owed"),
+            DATE,
+            NUMBER,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let salary = c.number("salary")?.unwrap_or(0);
+            let date = c.date_or_today("date")?;
+            let value = match c.amount("amount")? {
+                Some(value) => value,
+                None => {
+                    let owed = c.store.payroll_register(company, None, None, None)?
+                        .into_iter()
+                        .find(|a| a.id == salary)
+                        .ok_or_else(|| Error::Validation("There is no such salary".into()))?
+                        .outstanding;
+                    i64::try_from(owed).map_err(|_| Error::Validation("The amount is too large".into()))?
+                }
+            };
+            let draft = PayrollPaymentDraft {
+                bank_ledger_id: c.ledger(company, "bank")?,
+                amount: value,
+                reference: number(c, company, VoucherKind::Payment, &date)?,
+                date,
+                narration: String::new(),
+            };
+            let id = c.store.pay_payroll_accrual(company, salary, &draft)?;
+            done(id, format!("{} paid", format_amount(value)))
+        },
+    },
+    Command {
+        name: "payroll list",
+        about: "Posted salaries with what is still owed",
+        writes: false,
+        args: &[FROM, TO, arg("employee", Name, "Employee code or name")],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let who = c.optional("employee").map(|_| employee(c, company)).transpose()?;
+            let mut table = new_table(c, company, "Salaries", &[
+                ("Id", Column::Count),
+                ("Date", Column::Date),
+                ("Number", Column::Text),
+                ("Employee", Column::Text),
+                ("From", Column::Date),
+                ("To", Column::Date),
+                ("Gross", Column::Money),
+                ("Deductions", Column::Money),
+                ("Net", Column::Money),
+                ("Employer", Column::Money),
+                ("Owed", Column::Money),
+                ("Reversed", Column::Date),
+            ])?;
+            for a in c.store.payroll_register(company, Some(&period.from), Some(&period.to), who)? {
+                table.push(vec![
+                    a.id.into(),
+                    a.date.into(),
+                    a.reference.into(),
+                    a.employee.into(),
+                    a.period_start.into(),
+                    a.period_end.into(),
+                    a.gross.into(),
+                    a.deductions.into(),
+                    a.net.into(),
+                    a.employer_contributions.into(),
+                    a.outstanding.into(),
+                    a.reversal.map(|r| r.date).into(),
+                ]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
+        name: "period lock",
+        about: "Stop changes on or before a day",
+        writes: true,
+        args: &[arg("through", Date, "Last locked day. Leave out to open every period").bare(), REASON],
+        run: |c| {
+            let company = c.company()?;
+            let through = c.date("through")?;
+            let reason = c.text("reason").to_owned();
+            c.store.set_period_lock(company, through.as_deref(), &reason)?;
+            Ok(Output::Value(json!({
+                "message": through.map_or_else(|| "Every period is open".to_owned(), |day| format!("Locked through {day}")),
+            })))
+        },
+    },
+    Command {
+        name: "price set",
+        about: "Set an item's price in a price list from a date. The list is created when it is new",
+        writes: true,
+        args: &[
+            arg("item", Name, "Stock item").must().bare(),
+            arg("price", Amount, "Price per unit").must(),
+            arg("list", Text, "Price list. Defaults to Standard"),
+            DATE,
+            arg("reason", Text, "Reason"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let date = c.date_or_today("date")?;
+            let price = c.amount("price")?.unwrap_or(0);
+            let wanted = c.optional("list").unwrap_or("Standard").to_owned();
+            let known = c.store.price_lists(company)?.into_iter().find(|l| l.name.eq_ignore_ascii_case(&wanted));
+            let list = match known {
+                Some(list) => list.id,
+                None => c.store.create_price_list(company, &wanted)?,
+            };
+            let reason = c.optional("reason").unwrap_or("Price set").to_owned();
+            let id = c.store.record_stock_price(company, list, item, &date, price, &reason)?;
+            done(id, format!("Price saved in {wanted}"))
+        },
+    },
+    Command {
+        name: "price list",
+        about: "Prices in a price list with their dates",
+        writes: false,
+        args: &[arg("list", Name, "Price list. Defaults to Standard").bare()],
+        run: |c| {
+            let company = c.company()?;
+            let lists: Vec<_> = c.store.price_lists(company)?.into_iter().map(|l| (l.id, l.name)).collect();
+            let list = pick("price list", c.optional("list").unwrap_or("Standard"), &lists)?;
+            let mut table = new_table(c, company, "Prices", &[
+                ("Item", Column::Text),
+                ("Unit", Column::Text),
+                ("From", Column::Date),
+                ("Price", Column::Money),
+                ("Reason", Column::Text),
+            ])?;
+            for p in c.store.stock_price_history(company, list)? {
+                table.push(vec![
+                    p.item.into(),
+                    p.unit.into(),
+                    p.effective_date.into(),
+                    p.unit_price.into(),
+                    p.reason.into(),
+                ]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
+        name: "ledger terms",
+        about: "Set the credit period and limit of a customer or supplier",
+        writes: true,
+        args: &[
+            arg("ledger", Name, "Ledger").must().bare(),
+            arg("credit-days", Number, "Credit period in days"),
+            arg("credit-limit", Amount, "Highest amount outstanding"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let before = c.store.ledger_terms(company, ledger)?;
+            let terms = LedgerTerms {
+                credit_days: match c.number("credit-days")? {
+                    Some(days) => Some(u32::try_from(days).map_err(|_| Error::Validation("Credit days must not be negative".into()))?),
+                    None => before.credit_days,
+                },
+                credit_limit: c.amount("credit-limit")?.or(before.credit_limit),
+            };
+            c.store.save_ledger_terms(company, ledger, &terms)?;
+            done(ledger, "Terms saved")
+        },
+    },
+    Command {
+        name: "item reorder",
+        about: "Set the level at which an item should be ordered again",
+        writes: true,
+        args: &[
+            arg("item", Name, "Stock item").must().bare(),
+            arg("level", Text, "Order when stock falls to this quantity").must(),
+            arg("quantity", Text, "Quantity to order").must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let rule = ReorderRule {
+                enabled: true,
+                level: parse_quantity(c.text("level"))?,
+                quantity: parse_quantity(c.text("quantity"))?,
+            };
+            c.store.save_reorder_rule(company, item, &rule)?;
+            done(item, "Reorder level saved")
+        },
+    },
+    Command {
+        name: "stock count",
+        about: "Record a physical count and adjust the books to it",
+        writes: true,
+        args: &[
+            arg("line", Text, "Item=counted quantity").must().many(),
+            arg("godown", Name, "Defaults to the first godown"),
+            DATE,
+            arg("number", Text, "Count number").must(),
+            arg("notes", Text, "Notes"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let mut lines = Vec::new();
+            for entry in c.list("line") {
+                let (item, counted) = pair(entry)?;
+                lines.push(CountLine {
+                    item_id: c.item_named(company, &item)?,
+                    batch_id: None,
+                    counted_quantity: parse_quantity(&counted)?,
+                });
+            }
+            let draft = StockCountDraft {
+                location_id: c.godown(company, c.optional("godown"))?,
+                date: c.date_or_today("date")?,
+                reference: c.text("number").to_owned(),
+                notes: c.text("notes").to_owned(),
+                lines,
+            };
+            let plan = c.store.preview_stock_count(company, &draft)?;
+            let id = c.store.post_stock_count(company, &plan)?;
+            Ok(Output::Value(json!({
+                "id": id,
+                "message": format!("Count {} posted", draft.reference),
+                "lines": plan.lines().iter().map(|l| json!({
+                    "item": l.item,
+                    "books": format_quantity(l.book_quantity.into()),
+                    "counted": format_quantity(l.counted_quantity.into()),
+                    "difference": format_quantity(l.variance()),
+                })).collect::<Vec<_>>(),
+            })))
+        },
+    },
+    Command {
+        name: "recipe create",
+        about: "Bill of materials: what goes into a finished item",
+        writes: true,
+        args: &[
+            arg("name", Text, "Name. Defaults to the item").bare(),
+            arg("item", Name, "Finished item").must(),
+            arg("makes", Text, "Quantity one batch makes. Defaults to 1"),
+            arg("component", Text, "Item=quantity").must().many(),
+            arg("reason", Text, "Why this version was made"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let mut components = Vec::new();
+            for entry in c.list("component") {
+                let (item, quantity) = pair(entry)?;
+                components.push(ComponentDraft {
+                    item_id: c.item_named(company, &item)?,
+                    quantity: parse_quantity(&quantity)?,
+                });
+            }
+            let draft = MaterialDraft {
+                output_item_id: c.item_named(company, c.text("item"))?,
+                name: c.optional("name").unwrap_or(c.text("item")).to_owned(),
+                output_quantity: parse_quantity(c.optional("makes").unwrap_or("1"))?,
+                reason: c.optional("reason").unwrap_or("Recipe").to_owned(),
+                components,
+            };
+            let id = c.store.save_material_revision(company, &draft)?;
+            done(id, format!("Recipe {} saved", draft.name))
+        },
+    },
+    Command {
+        name: "recipe make",
+        about: "Make a finished item: uses up the components and adds the item to stock",
+        writes: true,
+        args: &[
+            arg("name", Name, "Recipe").must().bare(),
+            arg("qty", Text, "Quantity to make").must(),
+            DATE,
+            arg("number", Text, "Production number").must(),
+            arg("godown", Name, "Defaults to the first godown"),
+            arg("cost", Amount, "Total cost of what is made"),
+            arg("narration", Text, "Narration"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let recipes: Vec<_> = c
+                .store
+                .material_revisions(company)?
+                .into_iter()
+                .filter(|r| r.latest)
+                .map(|r| (r.id, r.name))
+                .collect();
+            let revision = pick("recipe", c.text("name"), &recipes)?;
+            let quantity = parse_quantity(c.text("qty"))?;
+            let godown = c.godown(company, c.optional("godown"))?;
+            let place = || StockBucket { location_id: godown, batch_id: None };
+            let components: HashMap<i64, StockBucket> = c
+                .store
+                .material_requirements(company, revision, quantity)?
+                .into_iter()
+                .map(|need| (need.item_id, place()))
+                .collect();
+            let draft = ProductionDraft {
+                revision_id: revision,
+                date: c.date_or_today("date")?,
+                reference: c.text("number").to_owned(),
+                narration: c.text("narration").to_owned(),
+                quantity,
+                output: place(),
+                components,
+                acquisition_cost: c.amount("cost")?,
+            };
+            let id = c.store.post_production_run(company, &draft)?;
+            done(id, format!("Production {} posted", draft.reference))
+        },
+    },
+    Command {
+        name: "recurring create",
+        about: "Create a journal that repeats every month",
+        writes: true,
+        args: &[
+            NAME,
+            arg("first", Date, "First day. The same day is used every month").must(),
+            arg("debit", Text, "Ledger=amount to debit").must().many(),
+            arg("credit", Text, "Ledger=amount to credit").must().many(),
+            arg("narration", Text, "Narration"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let postings = super::trade::postings(c, company)?;
+            let first = c.date_or_today("first")?;
+            let (name, narration) = (c.text("name").to_owned(), c.text("narration").to_owned());
+            let id = c.store.create_monthly_journal(company, &name, &first, &narration, &postings)?;
+            done(id, format!("Monthly journal {name} created"))
+        },
+    },
+    Command {
+        name: "recurring post",
+        about: "Post every monthly journal that is due",
+        writes: true,
+        args: &[arg("through", Date, "Post those due on or before this day. Defaults to today")],
+        run: |c| {
+            let company = c.company()?;
+            let through = crate::parse_date(&c.date_or_today("through")?)?;
+            let mut posted = Vec::new();
+            for journal in c.store.monthly_journals(company)? {
+                if journal.closed_at.is_some() {
+                    continue;
+                }
+                let mut next = journal.next_date();
+                while let Some(date) = next.filter(|date| *date <= through) {
+                    let voucher = c.store.post_monthly_journal(company, journal.id, date)?;
+                    posted.push(json!({ "name": journal.name, "date": date.to_string(), "voucher": voucher }));
+                    next = c
+                        .store
+                        .monthly_journals(company)?
+                        .into_iter()
+                        .find(|j| j.id == journal.id)
+                        .and_then(|j| j.next_date());
+                }
+            }
+            Ok(Output::Value(json!({
+                "message": format!("{} journals posted", posted.len()),
+                "posted": posted,
+            })))
+        },
+    },
+];
+
+fn new_table(
+    c: &Context<'_>,
+    company: i64,
+    title: &str,
+    columns: &[(&str, Column)],
+) -> Result<ReportTable> {
+    let mut table = ReportTable::new(title, &c.store.company_name(company)?, "", columns);
+    table.indian_digits = true;
+    Ok(table)
+}
+
+fn unmatched(line: &crate::bank_statements::UnmatchedLine) -> serde_json::Value {
+    json!({
+        "statement": line.statement,
+        "date": line.date,
+        "description": line.description,
+        "amount": format_amount(line.amount),
+        "possible_vouchers": line.candidates.iter()
+            .map(|(_, number, date)| format!("{number} of {date}"))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn number(c: &Context<'_>, company: i64, kind: VoucherKind, date: &str) -> Result<String> {
+    match c.optional("number") {
+        Some(number) => Ok(number.to_owned()),
+        None => c.store.next_voucher_number(company, kind, date),
+    }
+}
+
+fn centre(c: &Context<'_>, company: i64, name: &str) -> Result<i64> {
+    let list: Vec<_> = c
+        .store
+        .cost_centres(company)?
+        .into_iter()
+        .map(|centre| (centre.id, centre.name))
+        .collect();
+    pick("cost centre", name, &list)
+}
+
+fn employee(c: &Context<'_>, company: i64) -> Result<i64> {
+    let wanted = c.text("employee");
+    let list = c.store.employees(company)?;
+    if let Some(found) = list
+        .iter()
+        .find(|e| e.details.code.eq_ignore_ascii_case(wanted))
+    {
+        return Ok(found.id);
+    }
+    let names: Vec<_> = list.into_iter().map(|e| (e.id, e.details.name)).collect();
+    pick("employee", wanted, &names)
+}
+
+fn bank_reconcile(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let bank = c.ledger(company, "bank")?;
+    let as_of = c.date_or_today("as-of")?;
+    let report = c.store.bank_report(company, bank, &as_of)?;
+    let mut table = new_table(
+        c,
+        company,
+        "Bank reconciliation",
+        &[
+            ("Date", Column::Date),
+            ("Particulars", Column::Text),
+            ("Number", Column::Text),
+            ("Amount", Column::Money),
+            ("Voucher", Column::Count),
+        ],
+    )?;
+    table.subtitle = format!("{}, as at {as_of}", c.text("bank"));
+    let total = |table: &mut ReportTable, text: &str, value: i128| {
+        table.push_styled(
+            vec![
+                Cell::Empty,
+                text.into(),
+                Cell::Empty,
+                value.into(),
+                Cell::Empty,
+            ],
+            RowStyle::Total,
+            0,
+            None,
+        );
+    };
+    total(&mut table, "Balance in the books", report.book_balance);
+    for entry in report.entries.iter().filter(|e| {
+        e.cleared_on
+            .as_deref()
+            .is_none_or(|cleared| cleared > as_of.as_str())
+    }) {
+        table.push_styled(
+            vec![
+                entry.date.clone().into(),
+                if entry.narration.is_empty() {
+                    if entry.amount > 0 {
+                        "Received, not in the bank yet"
+                    } else {
+                        "Paid, not presented yet"
+                    }
+                    .into()
+                } else {
+                    entry.narration.clone().into()
+                },
+                entry.reference.clone().into(),
+                (-entry.amount).into(),
+                entry.voucher_id.into(),
+            ],
+            RowStyle::Normal,
+            1,
+            Some(entry.voucher_id),
+        );
+    }
+    total(&mut table, "Balance at the bank", report.cleared_balance);
+    if let Some(balance) = c.store.statement_balance(company, bank, &as_of)? {
+        total(
+            &mut table,
+            "Balance on the statement",
+            balance.ending_balance,
+        );
+    }
+    Ok(Output::Table(table))
+}
+
+fn budget_report(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let budgets: Vec<_> = c
+        .store
+        .budget_versions(company)?
+        .into_iter()
+        .filter(|b| b.latest)
+        .map(|b| (b.id, b.name))
+        .collect();
+    let id = match (c.optional("name"), budgets.as_slice()) {
+        (None, [only]) => only.0,
+        (None, []) => return Err(Error::Validation("There are no budgets yet".into())),
+        (name, _) => pick("budget", name.unwrap_or_default(), &budgets)?,
+    };
+    let report = c.store.budget_report(company, id)?;
+    let mut table = new_table(
+        c,
+        company,
+        &format!("Budget {}", report.version.name),
+        &[
+            ("Ledger", Column::Text),
+            ("Category", Column::Text),
+            ("Planned", Column::Money),
+            ("Actual", Column::Money),
+            ("Better or worse", Column::Money),
+        ],
+    )?;
+    table.subtitle = format!(
+        "{} to {}",
+        report.version.start_date, report.version.end_date
+    );
+    for row in &report.rows {
+        table.push_styled(
+            vec![
+                row.ledger.clone().into(),
+                row.category.as_str().into(),
+                row.planned.into(),
+                row.actual.into(),
+                row.planned.map(|_| row.favourable_variance()).into(),
+            ],
+            RowStyle::Normal,
+            0,
+            Some(row.ledger_id),
+        );
+    }
+    table
+        .notes
+        .push("A negative last column means less income or more expense than planned.".into());
+    Ok(Output::Table(table))
+}
+
+fn centre_report(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let period = c.period(company)?;
+    let report = c
+        .store
+        .cost_report(company, Some(&period.from), Some(&period.to))?;
+    let mut table = new_table(
+        c,
+        company,
+        "Cost centres",
+        &[
+            ("Cost centre", Column::Text),
+            ("Income", Column::Money),
+            ("Expenses", Column::Money),
+            ("Net", Column::Money),
+        ],
+    )?;
+    table.subtitle = period.label();
+    let mut row = |name: String, totals: crate::costs::CostTotals, style| {
+        table.push_styled(
+            vec![
+                name.into(),
+                totals.income.into(),
+                totals.expenses.into(),
+                (totals.income - totals.expenses).into(),
+            ],
+            style,
+            0,
+            None,
+        );
+    };
+    for r in report.rows {
+        row(r.path, r.including_children, RowStyle::Normal);
+    }
+    row("Not allocated".into(), report.unallocated, RowStyle::Normal);
+    row("Total".into(), report.total, RowStyle::Total);
+    Ok(Output::Table(table))
+}

@@ -71,6 +71,14 @@ pub struct GstChoices {
     pub round_off: Option<i64>,
 }
 
+/// An invoice with its GST worked out, ready to be saved.
+#[derive(Debug, Clone)]
+pub struct TaxedInvoice {
+    pub draft: InvoiceDraft,
+    lines: Vec<GstLine>,
+    details: VoucherDetails,
+}
+
 struct Party {
     name: String,
     gstin: String,
@@ -110,6 +118,41 @@ impl Store {
         draft: &InvoiceDraft,
         choices: &GstChoices,
     ) -> Result<i64> {
+        let taxed = self.apply_gst(company, draft, choices)?;
+        let tx = self.conn.transaction()?;
+        let (invoice, voucher) = inventory::insert_direct_invoice(
+            &tx,
+            company,
+            &taxed.draft,
+            StockInvoicePosting::Direct,
+        )?;
+        write_voucher_details(&tx, company, voucher, &taxed.details)?;
+        write_lines(&tx, company, voucher, &taxed.lines)?;
+        tx.commit()?;
+        Ok(invoice)
+    }
+
+    /// Keep the return details of an invoice made from an order or a note.
+    pub fn record_gst(&mut self, company: i64, invoice: i64, taxed: &TaxedInvoice) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let voucher = tx.query_row(
+            "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
+            params![invoice, company],
+            |r| r.get(0),
+        )?;
+        write_voucher_details(&tx, company, voucher, &taxed.details)?;
+        write_lines(&tx, company, voucher, &taxed.lines)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Add the tax the books' rates give to an invoice that is not saved yet.
+    pub fn apply_gst(
+        &self,
+        company: i64,
+        draft: &InvoiceDraft,
+        choices: &GstChoices,
+    ) -> Result<TaxedInvoice> {
         let mut draft = draft.clone();
         let date = crate::parse_date(&draft.date)?.to_string();
         let sale = draft.kind == InvoiceKind::Sale;
@@ -235,14 +278,10 @@ impl Store {
                 });
             }
         }
-        let tx = self.conn.transaction()?;
-        let (invoice, voucher) =
-            inventory::insert_direct_invoice(&tx, company, &draft, StockInvoicePosting::Direct)?;
-        write_voucher_details(
-            &tx,
-            company,
-            voucher,
-            &VoucherDetails {
+        Ok(TaxedInvoice {
+            draft,
+            lines,
+            details: VoucherDetails {
                 party_name: party.name,
                 party_gstin: party.gstin,
                 party_registration: party.registration,
@@ -250,10 +289,7 @@ impl Store {
                 reverse_charge: choices.reverse_charge,
                 ..Default::default()
             },
-        )?;
-        write_lines(&tx, company, voucher, &lines)?;
-        tx.commit()?;
-        Ok(invoice)
+        })
     }
 
     /// Ids and numbers of all sales, purchases and notes.
@@ -531,9 +567,10 @@ impl Store {
                         self.gst_postings(source)?
                     };
                     self.derived_lines(
+                        company,
                         &book,
                         invoice,
-                        f.credit.and(f.linked),
+                        f.credit.zip(f.linked),
                         &source_postings,
                         party_ledger,
                         &supply.date,
@@ -584,9 +621,10 @@ impl Store {
     /// ledgers and tax postings.
     fn derived_lines(
         &self,
+        company: i64,
         book: &TaxBook,
         invoice: Option<i64>,
-        credited: Option<i64>,
+        credited: Option<(i64, i64)>,
         postings: &[(i64, i64, bool)],
         party: Option<i64>,
         date: &str,
@@ -617,7 +655,7 @@ impl Store {
             }
         }
         let mut lines = Vec::new();
-        if let Some(invoice) = invoice.or(credited) {
+        if let Some(invoice) = invoice.or(credited.map(|(_, invoice)| invoice)) {
             let trade: i64 = self.conn.query_row(
                 "SELECT trade_ledger_id FROM invoices WHERE id = ?1",
                 [invoice],
@@ -653,7 +691,21 @@ impl Store {
                     None => {}
                 }
             }
-            if credited.is_some() {
+            if let Some((note, _)) = credited {
+                let returned = self.invoice_return_lines(company, note)?;
+                if !returned.is_empty() {
+                    let sold = std::mem::take(&mut lines);
+                    for back in returned {
+                        let line = sold.iter().find(|line| line.description == back.item);
+                        lines.push(GstLine {
+                            quantity: back.quantity,
+                            taxable: back.net_amount,
+                            ..line.cloned().unwrap_or_default()
+                        });
+                    }
+                    spread_tax(&mut lines, tax);
+                    return Ok(lines);
+                }
                 scale(&mut lines, charges.iter().map(|(_, amount)| *amount).sum());
             }
         } else {

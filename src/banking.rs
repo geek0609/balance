@@ -514,10 +514,12 @@ impl Store {
         Ok(rows)
     }
     /// Report book postings through an inclusive date, using current clearance dates.
+    /// Books and bank side by side. An opening balance is money the bank
+    /// already had, so it counts as cleared unless it has its own date.
     pub fn bank_report(&self, company: i64, ledger: i64, as_of: &str) -> Result<BankReport> {
         asset_ledger(&self.conn, company, ledger)?;
         let end = parse_date(as_of)?;
-        let mut stmt = self.conn.prepare_cached("SELECT p.id, v.id, v.date, v.reference, v.narration, p.amount, c.cleared_on FROM postings p JOIN vouchers v ON v.id = p.voucher_id LEFT JOIN bank_clearances c ON c.posting_id = p.id AND c.company_id = v.company_id WHERE v.company_id = ?1 AND p.ledger_id = ?2 ORDER BY v.date, v.id, p.id")?;
+        let mut stmt = self.conn.prepare_cached("SELECT p.id, v.id, v.date, v.reference, v.narration, p.amount, COALESCE(c.cleared_on, CASE WHEN EXISTS(SELECT 1 FROM postings o JOIN company_controls k ON k.company_id = v.company_id AND k.opening_difference_ledger_id = o.ledger_id WHERE o.voucher_id = v.id) THEN v.date END) FROM postings p JOIN vouchers v ON v.id = p.voucher_id LEFT JOIN bank_clearances c ON c.posting_id = p.id AND c.company_id = v.company_id WHERE v.company_id = ?1 AND p.ledger_id = ?2 ORDER BY v.date, v.id, p.id")?;
         let rows = stmt.query_map(params![company, ledger], |r| {
             Ok(BankEntry {
                 posting_id: r.get(0)?,
