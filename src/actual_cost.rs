@@ -1277,7 +1277,7 @@ impl Store {
         method: ActualCostMethod,
     ) -> Result<ActualCostValuation> {
         let end = parse_date(date)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let mut events = events(&tx, company, end)?;
         let balances = self.stock_balances(company, Some(date))?;
         let mut report = ActualCostValuation {
@@ -1335,7 +1335,7 @@ impl Store {
                 "Enter three increasing age cutoffs in days".into(),
             ));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let mut movements = events(&tx, company, date)?;
         let balances = self.stock_balances(company, Some(as_of))?;
         let mut rows = Vec::new();
@@ -1399,7 +1399,7 @@ impl Store {
                 "Report start date must not follow the end date".into(),
             ));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let mut sales = stock_sales(&tx, company, start, end)?;
         sales.retain(|sale| !sale.reversed_same_day);
         let mut report = ActualSalesCostReport {

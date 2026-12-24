@@ -387,7 +387,7 @@ impl Store {
         draft: &StockCountDraft,
         mode: StockCountMode,
     ) -> Result<StockCountPlan> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let lines = draft
             .lines
             .iter()

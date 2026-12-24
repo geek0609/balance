@@ -280,7 +280,7 @@ impl Store {
     }
 
     pub fn budget_report(&self, company: i64, version: i64) -> Result<BudgetReport> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let version = tx
             .query_row(
                 &format!("{VERSIONS} AND v.id = ?2"),

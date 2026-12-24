@@ -62,6 +62,7 @@ pub mod reports;
 pub mod reversals;
 pub mod salaries;
 pub mod settlement_discounts;
+pub mod sharing;
 pub mod stock_allocation;
 pub mod stock_counts;
 pub mod stock_journals;
@@ -103,6 +104,12 @@ impl From<rusqlite::Error> for Error {
             return Self::Validation(
                 "Your role does not allow this, or you are not signed in".into(),
             );
+        }
+        if matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) {
+            return Self::Validation(sharing::BUSY_MESSAGE.into());
         }
         Self::Database(error)
     }
@@ -610,6 +617,7 @@ impl Store {
     fn from_connection(mut conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let session = access::Session::default();
+        sharing::connect(&mut conn)?;
         indexes::tune(&conn);
         access::connect(&conn, &session)?;
         conn.set_prepared_statement_cache_capacity(512);

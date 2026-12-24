@@ -219,7 +219,7 @@ impl Store {
 
     /// Plan from company-wide stock and open order quantities across all saved dates.
     pub fn replenishment_suggestions(&self, company: i64) -> Result<Vec<ReplenishmentSuggestion>> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let mut rules = {
             let mut stmt = tx.prepare_cached(
                 "SELECT item_id, reorder_level, reorder_quantity FROM stock_reorder_rules

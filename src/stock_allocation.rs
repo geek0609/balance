@@ -153,7 +153,7 @@ impl Store {
         draft: &StockAllocationDraft,
         expires_on: Option<&str>,
     ) -> Result<StockAllocationPlan> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let plan = preview(&tx, company, draft, expires_on)?;
         tx.commit()?;
         Ok(plan)

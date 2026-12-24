@@ -419,6 +419,8 @@ pub(crate) struct Shell {
     message_seen: String,
     message_since: Option<Instant>,
     pub last_failure: String,
+    /// The books as last seen, to notice what others save.
+    seen: Option<(Instant, i64)>,
 }
 
 impl Shell {
@@ -561,6 +563,7 @@ impl App {
         if self.store.needs_sign_in().unwrap_or(true) {
             return self.sign_in_screen(ctx, &p);
         }
+        self.notice_others(ctx);
         self.handle_shortcuts(ctx);
         self.sidebar(ctx, &p);
         self.status_bar(ctx, &p);
@@ -584,6 +587,25 @@ impl App {
                     });
             });
         self.go_to_palette(ctx, &p);
+    }
+
+    /// Reload what is on screen when someone else has saved something.
+    fn notice_others(&mut self, ctx: &egui::Context) {
+        const PAUSE: Duration = Duration::from_secs(3);
+        if self.shell.seen.is_some_and(|(at, _)| at.elapsed() < PAUSE) {
+            return;
+        }
+        ctx.request_repaint_after(PAUSE);
+        let Ok(version) = self.store.data_version() else {
+            return;
+        };
+        if self.shell.seen.is_some_and(|(_, seen)| seen != version) {
+            self.shell.dashboard = None;
+            for desk in self.desks.values_mut() {
+                desk.refresh();
+            }
+        }
+        self.shell.seen = Some((Instant::now(), version));
     }
 
     fn sign_in_screen(&mut self, ctx: &egui::Context, p: &Palette) {

@@ -297,7 +297,7 @@ impl Store {
         as_of: Option<&str>,
     ) -> Result<Vec<StockDispatch>> {
         let cutoff = as_of.map(parse_date).transpose()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let arrivals = arrival_totals(&tx, company, cutoff)?;
         let mut dispatches = Vec::new();
         {

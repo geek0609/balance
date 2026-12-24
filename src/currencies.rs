@@ -488,7 +488,7 @@ impl Store {
         company: i64,
         draft: &ForeignVoucherDraft,
     ) -> Result<ForeignVoucherPlan> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let plan = prepare(&tx, company, draft)?;
         tx.commit()?;
         Ok(plan)

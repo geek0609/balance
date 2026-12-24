@@ -268,7 +268,7 @@ impl Store {
                 "Cash flow start date cannot follow its end date".into(),
             ));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let rules = self
             .cash_ledger_rules(company, None)?
             .into_iter()

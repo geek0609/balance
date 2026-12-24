@@ -151,7 +151,7 @@ impl Store {
         destination: impl AsRef<Path>,
     ) -> Result<()> {
         let destination = html_destination(destination.as_ref())?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let register = self.ledger_register(company_id, ledger_id, start, end)?;
         let company = self
             .companies()?
@@ -248,7 +248,7 @@ impl Store {
         destination: impl AsRef<Path>,
     ) -> Result<()> {
         let destination = html_destination(destination.as_ref())?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let (business, party, kind, invoice, invoice_date, voucher, date, reference, amount, reason, reversed_on, reversal_reference, reversal_reason, refundable) = tx.query_row(
             "SELECT c.name, p.name, i.kind, iv.reference, iv.date, nv.id, nv.date, nv.reference,
                     n.amount, n.reason, rv.date, rv.reference, n.reversal_reason, COALESCE(cash.amount, 0)
@@ -423,7 +423,7 @@ impl Store {
         destination: impl AsRef<Path>,
     ) -> Result<()> {
         let destination = html_destination(destination.as_ref())?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let company = self
             .companies()?
             .into_iter()

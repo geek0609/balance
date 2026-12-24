@@ -3643,7 +3643,7 @@ impl Store {
         // One read transaction keeps the rows consistent and saves a lock for
         // every small query below.
         let _snapshot = if self.conn.is_autocommit() {
-            Some(self.conn.unchecked_transaction()?)
+            Some(crate::sharing::snapshot(&self.conn)?)
         } else {
             None
         };
@@ -4090,7 +4090,7 @@ impl Store {
         let end_text = end.to_string();
         let mut result = Vec::new();
         let _snapshot = if self.conn.is_autocommit() {
-            Some(self.conn.unchecked_transaction()?)
+            Some(crate::sharing::snapshot(&self.conn)?)
         } else {
             None
         };
@@ -4240,7 +4240,7 @@ impl Store {
 
     /// Group as-of open invoices by party without netting receivables and payables.
     pub fn party_outstanding(&self, company: i64, as_of: &str) -> Result<Vec<PartyOutstanding>> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let mut parties = BTreeMap::<i64, PartyOutstanding>::new();
         let mut seen_invoices = HashSet::new();
         for invoice in self.outstanding_invoices(company, as_of)? {

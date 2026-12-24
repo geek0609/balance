@@ -1273,7 +1273,7 @@ impl Store {
         company: i64,
         destination: impl AsRef<Path>,
     ) -> Result<()> {
-        let snapshot = self.conn.unchecked_transaction()?;
+        let snapshot = crate::sharing::snapshot(&self.conn)?;
         let context = [self.report_company_name(company)?];
         let mut csv = writer();
         let columns = [

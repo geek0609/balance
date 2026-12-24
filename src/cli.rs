@@ -467,6 +467,9 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
         };
         store.sign_in(&user, &password)?;
     }
+    let _turn = (command.writes && !globals.dry_run)
+        .then(|| crate::sharing::take_turn(&database))
+        .transpose()?;
     let output = if command.writes && globals.dry_run {
         let mut output = rehearse(&store, |copy| {
             run_command(command, values, copy, &database, globals)

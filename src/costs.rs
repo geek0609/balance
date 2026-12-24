@@ -415,7 +415,7 @@ impl Store {
                 "Report start date must not follow the end date".into(),
             ));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let centres = self.cost_centres(company)?;
         let index: HashMap<_, _> = centres.iter().map(|centre| (centre.id, centre)).collect();
         let mut unallocated = CostTotals::default();

@@ -800,7 +800,7 @@ fn check_order_quantities(
 impl Store {
     /// Stock quantities and open order remainders across all saved dates.
     pub fn order_availability(&self, company: i64) -> Result<Vec<OrderAvailability>> {
-        let snapshot = self.conn.unchecked_transaction()?;
+        let snapshot = crate::sharing::snapshot(&self.conn)?;
         let rows = self.order_availability_in_snapshot(company)?;
         snapshot.commit()?;
         Ok(rows)
@@ -1112,7 +1112,7 @@ impl Store {
     }
 
     pub fn order_detail(&self, company: i64, id: i64) -> Result<OrderDetail> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let summary = order_summary(&tx, company, id)?;
         let lines = order_lines(&tx, id)?;
         let invoices = {

@@ -154,6 +154,8 @@ struct App {
     opening_clear_reason: String,
     lines: Vec<VoucherLine>,
     editing_voucher: Option<i64>,
+    /// How often the document being edited had been altered when it was opened.
+    editing_alterations: i64,
     voucher_reversal_target: Option<i64>,
     voucher_reversal_date: String,
     voucher_reversal_reference: String,
@@ -516,6 +518,7 @@ impl App {
             opening_clear_reason: String::new(),
             lines: vec![VoucherLine::new(true), VoucherLine::new(false)],
             editing_voucher: None,
+            editing_alterations: 0,
             voucher_reversal_target: None,
             voucher_reversal_date: String::new(),
             voucher_reversal_reference: String::new(),
@@ -1793,6 +1796,7 @@ impl App {
                 if save_schedule {
                     self.store.create_monthly_journal_from_draft(company, draft)
                 } else if let Some(id) = self.editing_voucher {
+                    self.check_unaltered(company, id)?;
                     self.store.update_voucher_draft(company, id, draft)?;
                     Ok(id)
                 } else {
@@ -1902,6 +1906,8 @@ impl App {
                             .clicked()
                         {
                             self.editing_voucher = Some(voucher.id);
+                            self.editing_alterations =
+                                self.store.alterations(company, voucher.id).unwrap_or(0);
                             self.voucher_kind = voucher.kind;
                             self.voucher_reference = voucher.reference.clone();
                             self.date = voucher.date.clone();
@@ -3259,9 +3265,33 @@ impl App {
         self.message.clear();
     }
 
+    fn invoice_voucher(&self, company: i64, invoice: i64) -> balance::Result<i64> {
+        self.store
+            .invoice(company, invoice)?
+            .map(|invoice| invoice.voucher_id)
+            .ok_or_else(|| balance::Error::Validation("Invoice not found".into()))
+    }
+
+    /// Refuse to save over a change someone else made while this was open.
+    fn check_unaltered(&self, company: i64, voucher: i64) -> balance::Result<()> {
+        if self.store.alterations(company, voucher)? == self.editing_alterations {
+            return Ok(());
+        }
+        Err(balance::Error::Validation(
+            "Someone else changed this voucher meanwhile. Cancel the edit and open it again".into(),
+        ))
+    }
+
     fn load_invoice_form(&mut self, draft: InvoiceDraft, edit: Option<i64>) {
         self.invoice_source = None;
         self.editing_invoice = edit;
+        self.editing_alterations = edit
+            .zip(self.company)
+            .and_then(|(id, company)| {
+                let voucher = self.invoice_voucher(company, id).ok()?;
+                self.store.alterations(company, voucher).ok()
+            })
+            .unwrap_or(0);
         self.copying_invoice = edit.is_none();
         self.invoice_kind = draft.kind;
         self.invoice_entry_mode = draft.entry_mode;
@@ -4234,6 +4264,8 @@ impl App {
                     adjustments,
                 };
                 if let Some(id) = self.editing_invoice {
+                    let voucher = self.invoice_voucher(company, id)?;
+                    self.check_unaltered(company, voucher)?;
                     self.store.update_invoice(company, id, &draft)?;
                     Ok(id)
                 } else {

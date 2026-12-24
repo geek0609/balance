@@ -180,7 +180,7 @@ impl Store {
         through: &str,
     ) -> Result<Vec<RefundBalance>> {
         let through = parse_date(through)?;
-        let snapshot = self.conn.unchecked_transaction()?;
+        let snapshot = crate::sharing::snapshot(&self.conn)?;
         let balances = {
             let mut stmt = snapshot.prepare_cached(
                 "SELECT n.id, i.id, iv.reference, v.reference, v.date, party.name, i.kind, c.amount, rv.date

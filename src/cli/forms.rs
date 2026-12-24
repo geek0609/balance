@@ -266,6 +266,10 @@ pub fn submit(
     let output = if rehearsal || held {
         rehearse(store, play)
     } else {
+        let _turn = command
+            .writes
+            .then(|| crate::sharing::take_turn(database))
+            .transpose()?;
         play(store)
     }
     .map_err(|failure| plain(failure.message))?;

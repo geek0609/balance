@@ -184,7 +184,7 @@ impl Store {
         as_of: Option<&str>,
     ) -> Result<Vec<ReceiptReconciliationRow>> {
         let as_of = as_of.map(parse_date).transpose()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let report = reconcile(&tx, company, as_of)?;
         tx.commit()?;
         Ok(report)

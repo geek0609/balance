@@ -178,7 +178,7 @@ impl Store {
         date: &str,
     ) -> Result<StockValuation> {
         let date = parse_date(date)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let schedule = rates(&tx, company)?;
         let balances = self.stock_balances(company, Some(&date.format("%Y-%m-%d").to_string()))?;
         let mut report = StockValuation {
@@ -226,7 +226,7 @@ impl Store {
                 "Report start date must not follow the end date".into(),
             ));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::sharing::snapshot(&self.conn)?;
         let schedule = rates(&tx, company)?;
         let mut report = SalesCostReport {
             rows: Vec::new(),
