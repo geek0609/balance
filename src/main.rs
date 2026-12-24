@@ -5040,6 +5040,17 @@ impl App {
     }
 
     fn import_page(&mut self, ui: &mut egui::Ui, company: i64) {
+        crate::theme::section(ui, "Excel and CSV sheets");
+        ui.label("Ledgers, items, prices, vouchers, invoices and other records, one on each row. Nothing is entered if a row is refused.");
+        ui.horizontal(|ui| {
+            if ui.button("Import a sheet").clicked() {
+                self.open_desk(Page::Actions, "sheet import");
+            }
+            if ui.button("Columns to use").clicked() {
+                self.open_desk(Page::Actions, "sheet columns");
+            }
+        });
+        ui.add_space(12.0);
         crate::theme::section(ui, "Import accounting XML");
         ui.label("Preview one XML file or separate masters and transactions exports together. Include each record only once across both files.");
         for (label, path) in [

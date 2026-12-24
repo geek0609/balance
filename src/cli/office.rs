@@ -34,11 +34,11 @@ const EMPLOYEE: Arg = arg("employee", Name, "Employee code or name").must();
 pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "bank import",
-        about: "Import a CSV statement downloaded from a bank and match it with the books",
+        about: "Import a CSV or Excel statement downloaded from a bank and match it with the books",
         writes: true,
         args: &[
             BANK,
-            arg("file", File, "CSV statement").must(),
+            arg("file", File, "CSV or Excel statement").must(),
             arg("no-match", Flag, "Only import"),
         ],
         run: |c| {

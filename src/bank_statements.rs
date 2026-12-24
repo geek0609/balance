@@ -27,7 +27,7 @@ pub struct UnmatchedLine {
 
 /// Dates as Indian banks write them: day first, with a name or a number for
 /// the month and two or four digits for the year.
-fn bank_date(text: &str) -> Option<String> {
+pub(crate) fn bank_date(text: &str) -> Option<String> {
     let text = text.trim();
     // A time may follow the date.
     let text = match text.split_once(' ') {
@@ -168,7 +168,8 @@ fn columns(row: &csv::StringRecord) -> Option<Columns> {
 /// Read a downloaded CSV statement. The heading row is found by its column
 /// names, so title lines above it and totals below it do no harm.
 pub fn read_statement(bytes: &[u8]) -> Result<Vec<StatementRow>> {
-    let text = String::from_utf8_lossy(bytes);
+    let bytes = crate::sheets::as_text(bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
     let delimiter = [b',', b'\t', b';', b'|']
         .into_iter()
         .max_by_key(|d| text.bytes().filter(|b| b == d).count())

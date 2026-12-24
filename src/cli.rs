@@ -17,6 +17,7 @@ mod gst;
 mod lookup;
 mod office;
 mod reporting;
+mod sheet;
 mod stock;
 mod tally;
 mod taxes;
@@ -346,6 +347,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         books::COMMANDS,
         trade::COMMANDS,
         entry::COMMANDS,
+        sheet::COMMANDS,
         vouchers::COMMANDS,
         documents::COMMANDS,
         stock::COMMANDS,
@@ -936,9 +938,22 @@ fn batch(context: &mut Context<'_>) -> Result<Output> {
             .collect::<std::result::Result<_, _>>()
             .map_err(fail)?
     };
+    let results = play_all(context, &entries)?;
+    Ok(Output::Value(json!({
+        "message": format!("{} entries done", results.len()),
+        "results": results,
+    })))
+}
+
+/// Run entries on a copy first, and then all of them for real.
+pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<Vec<Value>> {
+    let label = |index: usize| match entries[index]["row"].as_u64() {
+        Some(row) => format!("Row {row}"),
+        None => format!("Entry {}", index + 1),
+    };
     let mut steps = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        let refuse = |message: String| Error::Validation(format!("Entry {}: {message}", index + 1));
+        let refuse = |message: String| Error::Validation(format!("{}: {message}", label(index)));
         let name = entry["command"].as_str().unwrap_or_default();
         let command = commands()
             .find(|c| c.name == name)
@@ -973,8 +988,8 @@ fn batch(context: &mut Context<'_>) -> Result<Output> {
                 Ok(Output::Page(text) | Output::Text(text)) => results.push(json!(text)),
                 Err(error) => {
                     return Err(Error::Validation(format!(
-                        "Entry {}: {}",
-                        index + 1,
+                        "{}: {}",
+                        label(index),
                         Failure::from(error).message
                     ))
                     .into())
@@ -986,11 +1001,7 @@ fn batch(context: &mut Context<'_>) -> Result<Output> {
     let refused = |failure: Failure| Error::Validation(failure.message);
     rehearse(context.store, play)
         .map_err(|f| Error::Validation(format!("{}. Nothing was changed", f.message)))?;
-    let results = play(context.store).map_err(refused)?;
-    Ok(Output::Value(json!({
-        "message": format!("{} entries done", results.len()),
-        "results": results,
-    })))
+    play(context.store).map_err(refused)
 }
 
 /// Standard answer after creating or changing something.
@@ -1167,6 +1178,54 @@ mod tests {
         }
         let owed = desk.row(&["ledger", "list"], "name", "Asha");
         assert_eq!(owed["balance"], "-17.00");
+    }
+
+    #[test]
+    fn sheets_are_entered_whole_or_not_at_all() {
+        let desk = Desk::new("sheets");
+        desk.traders();
+        let file = std::env::temp_dir().join(format!("balance-sheet-{}.csv", std::process::id()));
+        let enter = |kind: &str, text: &str| {
+            std::fs::write(&file, text).unwrap();
+            desk.call(&["sheet", "import", file.to_str().unwrap(), "--as", kind])
+        };
+        let (code, value) = enter(
+            "ledgers",
+            "My customers\nName,Group,Opening balance,State\nRavi,Sundry Debtors,250,Kerala\nUma,Sundry Debtors,,\n",
+        );
+        assert_eq!((code, &value["entered"]), (0, &json!(2)), "{value}");
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Ravi")["balance"],
+            "250.00"
+        );
+        let invoices = "Kind,Number,Date,Party,Item,Quantity,Rate,No GST\n\
+            sale,A1,05-06-2026,Ravi,Bolt,2,10,yes\n\
+            sale,A1,05-06-2026,Ravi,Bolt,3,20,yes\n\
+            sale,A2,06/06/2026,Uma,Bolt,1,10,yes\n";
+        let (code, value) = enter("invoices", invoices);
+        assert_eq!((code, &value["entered"]), (0, &json!(2)), "{value}");
+        assert_eq!(desk.ok(&["invoice", "show", "A1"])["total"], "80.00");
+        let vouchers = "Type,Date,Narration,Ledger,Debit,Credit\n\
+            payment,07-06-2026,Office,Rent,\"1,200\",\n,,,Bank,,1200\n\
+            payment,08-06-2026,Office,Rent,5,\n,,,Bank,,5\n";
+        let (code, value) = enter("vouchers", vouchers);
+        assert_eq!((code, &value["entered"]), (0, &json!(2)), "{value}");
+        // One bad row leaves the books as they were.
+        let (code, value) = enter("ledgers", "Name,Under\nGood,Sundry Debtors\nBad,Nowhere\n");
+        assert_eq!(code, 1);
+        assert!(
+            value["error"].as_str().unwrap().starts_with("Row 3"),
+            "{value}"
+        );
+        let names = desk.ok(&["ledger", "list"]).to_string();
+        assert!(!names.contains("Good"));
+        let (_, value) = enter("ledgers", "Name,Colour\nX,Red\n");
+        assert!(
+            value["error"].as_str().unwrap().contains("Colour")
+                || value["error"].as_str().unwrap().contains("headings"),
+            "{value}"
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

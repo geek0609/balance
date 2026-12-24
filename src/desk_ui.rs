@@ -538,6 +538,14 @@ pub(crate) fn name_box(
 }
 
 impl App {
+    /// Show a screen with one of its commands chosen.
+    pub(crate) fn open_desk(&mut self, page: Page, name: &str) {
+        if let Some(desk) = Desk::open(name, &Map::new()) {
+            self.desks.insert(page, desk);
+            self.navigate(page);
+        }
+    }
+
     pub(crate) fn desk_page(&mut self, ui: &mut egui::Ui, company: i64) {
         let page = self.page;
         let menu = match page {
@@ -773,10 +781,13 @@ impl App {
                                             .desired_width(112.0),
                                     );
                                     if ui.button("Browse").clicked() {
-                                        let kind = if form.name == "bank import" {
-                                            ("CSV statement", ["csv", "txt"])
+                                        let kind = if matches!(
+                                            form.name,
+                                            "bank import" | "sheet import"
+                                        ) {
+                                            ("Excel or CSV file", ["xlsx", "xls", "csv", "txt"])
                                         } else {
-                                            ("JSON file", ["json", "txt"])
+                                            ("JSON file", ["json", "txt", "json", "txt"])
                                         };
                                         if let Some(path) =
                                             dialogs::open_files("Choose a file", kind.0, &kind.1)

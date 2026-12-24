@@ -68,6 +68,7 @@ pub mod reversals;
 pub mod salaries;
 pub mod settlement_discounts;
 pub mod sharing;
+pub mod sheets;
 pub mod stock_allocation;
 pub mod stock_counts;
 pub mod stock_journals;

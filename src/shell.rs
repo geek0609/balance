@@ -318,10 +318,10 @@ pub(crate) const NAV: &[NavSection] = &[
             nav(
                 Page::Import,
                 "📥",
-                "Import XML",
-                "Import accounting XML",
-                "Bring masters and vouchers in from an accounting XML export",
-                "import xml migrate",
+                "Import",
+                "Import",
+                "Bring records in from Excel, CSV or an accounting XML export",
+                "import xml excel csv sheet migrate",
             ),
             nav(
                 Page::Backup,
