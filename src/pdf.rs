@@ -1,14 +1,29 @@
-//! Bank statements in PDF files. A PDF only says where each letter goes, so
+//! Bank statements in PDF files and scans. A PDF only says where each letter goes, so
 //! lines and columns are found from the places of the headings, and the
 //! running balance shows whether every amount was read right.
 use crate::{
     bank_statements::{bank_amount, bank_date, columns},
+    ocr::{is_numeric, usual_height, Word},
     Error, Result,
 };
 use pdf_extract::{output_doc, Document, LoadOptions, MediaBox, OutputDev, OutputError, Transform};
 
 pub fn is_pdf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"%PDF")
+}
+
+/// A photo or scan in PNG, JPEG or TIFF.
+pub fn is_picture(bytes: &[u8]) -> bool {
+    [&b"\x89PNG"[..], b"\xff\xd8\xff", b"II*\0", b"MM\0*"]
+        .iter()
+        .any(|start| bytes.starts_with(start))
+}
+
+/// The transactions of a statement as CSV text.
+pub struct Transactions {
+    pub csv: Vec<u8>,
+    /// What to look at when the lines were read from a picture.
+    pub scanned: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +193,181 @@ fn lines(mut letters: Vec<Letter>) -> Vec<Line> {
         })
         .filter(|line| !line.words.is_empty())
         .collect()
+}
+
+/// Put digits back that became letters, and the point before the paise that
+/// became a comma.
+fn mend(text: &str) -> String {
+    if !is_numeric(text) {
+        return text.to_owned();
+    }
+    let mended: String = text
+        .chars()
+        .map(|c| match c {
+            'O' | 'o' => '0',
+            'l' | 'I' | '|' => '1',
+            c => c,
+        })
+        .collect();
+    match mended.rsplit_once(',') {
+        Some((whole, paise)) if paise.len() == 2 && !whole.contains('.') => {
+            format!("{whole}.{paise}")
+        }
+        _ => mended,
+    }
+}
+
+/// Lines of scanned pages from the places of their words.
+fn scanned_lines(pages: Vec<Vec<Word>>) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (page, mut words) in (1..).zip(pages) {
+        words.retain(|word| !word.text.trim().is_empty());
+        if words.is_empty() {
+            continue;
+        }
+        let height = usual_height(&words);
+        let middle = |word: &Word| word.top + word.height / 2.0;
+        words.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
+        let mut rows: Vec<Vec<Word>> = Vec::new();
+        for word in words {
+            match rows.last_mut() {
+                Some(row)
+                    if middle(&word) - row.iter().map(middle).sum::<f64>() / (row.len() as f64)
+                        < 0.55 * height =>
+                {
+                    row.push(word);
+                }
+                _ => rows.push(vec![word]),
+            }
+        }
+        for mut row in rows {
+            row.sort_by(|a, b| a.left.total_cmp(&b.left));
+            let y = -row.iter().map(middle).sum::<f64>() / row.len() as f64;
+            let mut pieces: Vec<Piece> = Vec::new();
+            for word in row {
+                let mark = |c: Option<char>| matches!(c, Some(',' | '.' | '/' | '-'));
+                // An amount or date is often taken apart, mostly at a mark.
+                let joins = pieces.last().is_some_and(|last| {
+                    let marked = mark(last.text.chars().last()) || mark(word.text.chars().next());
+                    word.left - last.right < if marked { 0.7 } else { 0.42 } * height
+                        && is_numeric(&last.text)
+                        && is_numeric(&word.text)
+                });
+                let right = word.left + word.width;
+                match pieces.last_mut().filter(|_| joins) {
+                    Some(last) => {
+                        last.text.push_str(&word.text);
+                        last.right = right;
+                    }
+                    None => pieces.push(Piece {
+                        left: word.left,
+                        right,
+                        text: word.text,
+                    }),
+                }
+            }
+            for piece in &mut pieces {
+                piece.text = mend(&piece.text);
+            }
+            lines.push(Line {
+                page,
+                y,
+                // Words are lower than the size of their type.
+                size: 1.3 * height,
+                words: pieces,
+            });
+        }
+    }
+    lines
+}
+
+/// Put right a balance that the amounts on both sides bear out, and an amount
+/// between two balances that are borne out themselves. Gives the dates.
+fn repair(rows: &mut [Row]) -> Vec<String> {
+    let date = |row: &Row| bank_date(&row.date);
+    let newest_first = rows.first().and_then(date) > rows.last().and_then(date);
+    if newest_first {
+        rows.reverse();
+    }
+    let follows = |rows: &[Row], at: usize| {
+        at > 0
+            && at < rows.len()
+            && rows[at - 1].balance.map(|was| was + rows[at].amount) == rows[at].balance
+            && rows[at].balance.is_some()
+    };
+    let mut mended = Vec::new();
+    for at in 1..rows.len() {
+        let Some(was) = rows[at - 1].balance.filter(|_| !follows(rows, at)) else {
+            continue;
+        };
+        let expected = was + rows[at].amount;
+        let next = rows.get(at + 1);
+        if next.is_some_and(|next| {
+            rows[at].amount != 0 && next.amount != 0 && next.balance == Some(expected + next.amount)
+        }) {
+            rows[at].balance = Some(expected);
+        } else if follows(rows, at - 1) && follows(rows, at + 1) {
+            rows[at].amount = rows[at].balance.unwrap_or(was) - was;
+        } else {
+            continue;
+        }
+        mended.push(rows[at].date.clone());
+    }
+    if newest_first {
+        rows.reverse();
+    }
+    mended.dedup();
+    mended
+}
+
+/// Text recognition can take one digit for another, so every amount has to be
+/// borne out by a balance and the dates have to be in order.
+fn check_scan(rows: &[Row], mended: &[String]) -> Result<String> {
+    let trouble = |why: String| {
+        Err(Error::Validation(format!(
+            "{why}, so the scan cannot be trusted. Download the statement from the bank instead, or scan it again more sharply"
+        )))
+    };
+    if let Some(row) = rows.iter().find(|row| row.balance.is_none()) {
+        return trouble(format!("The line of {} has no readable balance", row.date));
+    }
+    let dates: Vec<_> = rows.iter().filter_map(|row| bank_date(&row.date)).collect();
+    let newest_first = dates.first() > dates.last();
+    let mixed = dates.windows(2).find(|pair| {
+        if newest_first {
+            pair[0] < pair[1]
+        } else {
+            pair[0] > pair[1]
+        }
+    });
+    if let Some(pair) = mixed {
+        return trouble(format!(
+            "The dates {} and {} are out of order",
+            pair[0], pair[1]
+        ));
+    }
+    // Nothing comes before the oldest line to check it against.
+    let first = if newest_first {
+        rows.last()
+    } else {
+        rows.first()
+    };
+    let mut note = "Read from a scan. The balances bear out the amounts".to_owned();
+    if let Some(row) = first.filter(|row| row.amount != 0) {
+        note += &format!(
+            ", except the first one, {} on {}. Check it against the paper",
+            crate::format_amount(row.amount.into()),
+            row.date
+        );
+    }
+    if !mended.is_empty() {
+        note += &format!(
+            ". Figures that were not clear were worked out from the balances around them on {}",
+            mended.join(", ")
+        );
+    }
+    note += ". Look over the descriptions, which nothing bears out";
+    Ok(note)
 }
 
 /// Words with ordinary spaces between them, as one piece.
@@ -427,14 +617,38 @@ fn check(rows: &[Row]) -> std::result::Result<(), String> {
     }
 }
 
-/// The transactions of a statement as CSV text.
-pub fn statement(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
-    let lines = lines(letters(bytes, password)?);
-    if lines.is_empty() {
-        return Err(Error::Validation(
-            "The PDF file has no text. A scanned statement cannot be read".into(),
-        ));
+/// Read a statement in a PDF file, a scan or a photo.
+pub fn statement(bytes: &[u8], password: &str) -> Result<Transactions> {
+    let mut lines = if is_pdf(bytes) {
+        lines(letters(bytes, password)?)
+    } else {
+        Vec::new()
+    };
+    let scanned = lines.is_empty();
+    if scanned {
+        lines = scanned_lines(crate::ocr::read(bytes, password)?);
     }
+    if lines.is_empty() {
+        return Err(Error::Validation("The file has no text to read".into()));
+    }
+    let mut rows = read_rows(&lines)?;
+    let mended = if scanned {
+        repair(&mut rows)
+    } else {
+        Vec::new()
+    };
+    check(&rows).map_err(|date| {
+        Error::Validation(format!(
+            "The balances do not follow from the amounts around {date}, so it was not read right. Download the statement as CSV or Excel instead"
+        ))
+    })?;
+    Ok(Transactions {
+        csv: as_csv(&rows)?,
+        scanned: scanned.then(|| check_scan(&rows, &mended)).transpose()?,
+    })
+}
+
+fn read_rows(lines: &[Line]) -> Result<Vec<Row>> {
     let mut rows: Vec<Row> = Vec::new();
     let mut layout: Option<Heading> = None;
     let mut last: Option<(u32, f64)> = None;
@@ -483,20 +697,19 @@ pub fn statement(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     }
     if layout.is_none() {
         return Err(Error::Validation(
-            "No headings found in the PDF file. The statement needs columns for the date, the description and the amount, or withdrawals and deposits".into(),
+            "No headings found in the file. The statement needs columns for the date, the description and the amount, or withdrawals and deposits".into(),
         ));
     }
     if let Some(row) = rows.iter().find(|row| !row.complete) {
         return Err(Error::Validation(format!(
-            "The year of the date {} in the PDF file was not found. Download the statement as CSV or Excel instead",
+            "The year of the date {} was not found. Download the statement as CSV or Excel instead",
             row.date
         )));
     }
-    check(&rows).map_err(|date| {
-        Error::Validation(format!(
-            "The balances in the PDF file do not follow from the amounts around {date}, so it was not read right. Download the statement as CSV or Excel instead"
-        ))
-    })?;
+    Ok(rows)
+}
+
+fn as_csv(rows: &[Row]) -> Result<Vec<u8>> {
     let written = |e: String| Error::Validation(format!("Cannot read the PDF file: {e}"));
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
@@ -575,7 +788,7 @@ mod tests {
             (468, 590, "10,800.00"),
             (40, 500, "This is a computer generated statement"),
         ]);
-        let text = String::from_utf8(statement(&page(&texts), "").unwrap()).unwrap();
+        let text = String::from_utf8(statement(&page(&texts), "").unwrap().csv).unwrap();
         let lines: Vec<_> = text.lines().skip(1).collect();
         assert_eq!(
             lines,
@@ -586,9 +799,129 @@ mod tests {
         );
         // An amount that does not fit the balances is not taken on trust.
         texts[15].2 = "600.00";
-        let error = statement(&page(&texts), "").unwrap_err().to_string();
+        let error = statement(&page(&texts), "").err().unwrap().to_string();
         assert!(error.contains("2026-04-05"), "{error}");
         assert!(statement(&page(&[(40, 700, "Hello")]), "").is_err());
         assert!(statement(b"%PDF-1.4 broken", "").is_err());
+    }
+
+    #[test]
+    fn a_scan_is_only_taken_when_the_balances_agree() {
+        let mut texts = TOP.to_vec();
+        texts.extend([
+            (40, 620, "02/04/2026"),
+            (100, 620, "UPI ASHA TRADERS RENT"),
+            (384, 620, "1,500.00"),
+            (468, 620, "11,500.00"),
+            (40, 590, "05/04/2026"),
+            (100, 590, "CHQ PAID 000123"),
+            (310, 590, "700.00"),
+            (468, 590, "10,800.00"),
+        ]);
+        // The same page read as a picture.
+        let words = match crate::ocr::read(&page(&texts), "") {
+            Ok(words) => words,
+            Err(e) => {
+                assert!(e.to_string().contains("Windows"), "{e}");
+                return;
+            }
+        };
+        let rows = read_rows(&scanned_lines(words)).unwrap();
+        check(&rows).unwrap();
+        let text = String::from_utf8(as_csv(&rows).unwrap()).unwrap();
+        assert!(
+            text.contains("RENT,0.00,1500.00,11500.00") && text.contains(",700.00,0.00,10800.00"),
+            "{text}"
+        );
+        assert!(check_scan(&rows, &[])
+            .unwrap()
+            .contains("1500.00 on 2026-04-02"));
+    }
+
+    #[test]
+    fn words_of_a_scan_are_put_together() {
+        assert_eq!(mend("1,5O0.0O"), "1,500.00");
+        assert_eq!(mend("11,500,00"), "11,500.00");
+        assert_eq!(mend("1,5oo.oo"), "1,500.00");
+        assert_eq!(mend("1,500"), "1,500");
+        assert_eq!(mend("HDFC0001234"), "HDFC0001234");
+        assert_eq!(mend("lOl"), "lOl");
+        let word = |left: f64, top: f64, width: f64, text: &str| Word {
+            text: text.into(),
+            left,
+            top,
+            width,
+            height: 20.0,
+        };
+        let lines = scanned_lines(vec![vec![
+            word(500.0, 101.0, 60.0, "500.00"),
+            word(100.0, 100.0, 40.0, "Rent"),
+            word(480.0, 103.0, 18.0, "1,"),
+            word(100.0, 140.0, 40.0, "Next"),
+        ]]);
+        let texts: Vec<Vec<&str>> = lines
+            .iter()
+            .map(|line| line.words.iter().map(|w| w.text.as_str()).collect())
+            .collect();
+        assert_eq!(texts, [vec!["Rent", "1,500.00"], vec!["Next"]]);
+        let row = |date: &str, amount, balance| Row {
+            date: date.into(),
+            complete: true,
+            amount,
+            balance,
+            ..Row::default()
+        };
+        let trusted = |rows: &[Row]| check_scan(rows, &[]).map_err(|e| e.to_string());
+        assert!(trusted(&[row("2026-04-02", 5, None)])
+            .unwrap_err()
+            .contains("no readable balance"));
+        assert!(trusted(&[
+            row("2026-04-02", 5, Some(5)),
+            row("2026-04-22", 5, Some(10)),
+            row("2026-04-04", 5, Some(15)),
+        ])
+        .unwrap_err()
+        .contains("out of order"));
+        // A wrong balance and a missing amount, among right ones.
+        let right = [
+            (5, 105),
+            (20, 125),
+            (-10, 115),
+            (7, 122),
+            (8, 130),
+            (-30, 100),
+        ];
+        let read = |wrong: &[(usize, i64, Option<i64>)], newest_first: bool| {
+            let mut rows: Vec<Row> = (1..)
+                .zip(right)
+                .map(|(day, (amount, balance))| {
+                    row(&format!("2026-04-0{day}"), amount, Some(balance))
+                })
+                .collect();
+            for (at, amount, balance) in wrong {
+                (rows[*at].amount, rows[*at].balance) = (*amount, *balance);
+            }
+            if newest_first {
+                rows.reverse();
+            }
+            let mended = repair(&mut rows);
+            if newest_first {
+                rows.reverse();
+            }
+            let same = rows.iter().zip(right).all(|(row, (amount, balance))| {
+                row.amount == amount && row.balance == Some(balance)
+            });
+            (same, mended)
+        };
+        for newest_first in [false, true] {
+            let wrong = [(1, 20, Some(925)), (4, 0, Some(130))];
+            let (same, mended) = read(&wrong, newest_first);
+            assert!(same);
+            assert_eq!(mended, ["2026-04-02", "2026-04-05"]);
+            assert_eq!(read(&[], newest_first), (true, Vec::new()));
+            // Nothing bears out what is next to another mistake or at the end.
+            assert!(!read(&[(2, 0, None)], newest_first).0);
+            assert!(!read(&[(5, 30, Some(100))], newest_first).0);
+        }
     }
 }

@@ -8,4 +8,4 @@ replacing Tally for daily work.
 3. Copy job work orders from Tally.
 4. File directly with the e-invoice and e-way bill portals.
 5. Run the quarterly TDS and TCS files through Protean's validation utility, and add Form 144, the last quarter of Form 138 and corrections.
-6. Read scanned bank statements.
+6. Try bank statements, downloaded and scanned, from more real banks.

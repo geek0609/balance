@@ -36,11 +36,11 @@ const EMPLOYEE: Arg = arg("employee", Name, "Employee code or name").must();
 pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "bank import",
-        about: "Import a CSV, Excel or PDF statement downloaded from a bank and match it with the books",
+        about: "Import a CSV, Excel or PDF statement of a bank, or a scan of one, and match it with the books",
         writes: true,
         args: &[
             BANK,
-            arg("file", File, "CSV, Excel or PDF statement").must(),
+            arg("file", File, "CSV, Excel or PDF statement, or a PNG, JPEG or TIFF picture of it").must(),
             arg("pdf-password", Secret, "Password of a PDF statement"),
             arg("no-match", Flag, "Only import"),
         ],
@@ -48,8 +48,10 @@ pub(super) const COMMANDS: &[Command] = &[
             let company = c.company()?;
             let bank = c.ledger(company, "bank")?;
             let mut bytes = read_input(c.text("file"))?;
-            if crate::pdf::is_pdf(&bytes) {
-                bytes = crate::pdf::statement(&bytes, c.given_exactly("pdf-password").unwrap_or_default())?;
+            let mut scanned = None;
+            if crate::pdf::is_pdf(&bytes) || crate::pdf::is_picture(&bytes) {
+                let read = crate::pdf::statement(&bytes, c.given_exactly("pdf-password").unwrap_or_default())?;
+                (bytes, scanned) = (read.csv, read.scanned);
             }
             let result = c.store.import_statement(company, bank, &bytes)?;
             let (matched, left) = if c.flag("no-match") {
@@ -57,13 +59,17 @@ pub(super) const COMMANDS: &[Command] = &[
             } else {
                 c.store.match_statement(company, bank, "9999-12-31")?
             };
-            Ok(Output::Value(json!({
+            let mut answer = json!({
                 "message": format!("{} lines added, {matched} matched", result.added),
                 "added": result.added,
                 "already_there": result.already_there,
                 "matched": matched,
                 "unmatched": left.iter().map(unmatched).collect::<Vec<_>>(),
-            })))
+            });
+            if let Some(note) = scanned {
+                answer["warning"] = note.into();
+            }
+            Ok(Output::Value(answer))
         },
     },
     Command {
