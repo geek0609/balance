@@ -66,7 +66,7 @@ try {
     }
     $targetDirectory = Join-Path $root 'target'
     cargo build --locked --release --target $target --target-dir $targetDirectory --features windows-updater
-    Copy-Item -LiteralPath (Join-Path $targetDirectory "$target\release\balance.exe"), $sparkleDll, (Join-Path $root 'LICENSE') -Destination $payload
+    Copy-Item -LiteralPath (Join-Path $targetDirectory "$target\release\balance.exe"), (Join-Path $targetDirectory "$target\release\balance-cli.exe"), $sparkleDll, (Join-Path $root 'LICENSE') -Destination $payload
 
     python (Join-Path $PSScriptRoot 'collect-notices.py') $payload
     $sparkleNotices = Join-Path $payload 'licenses\WinSparkle-0.9.4'

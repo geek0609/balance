@@ -33,6 +33,7 @@ SetupLogging=yes
 
 [Files]
 Source: "{#PackageDir}\balance.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageDir}\balance-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\WinSparkle.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
