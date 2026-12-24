@@ -369,6 +369,11 @@ pub fn card_title(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
 }
 
 /// Uppercase caption text.
+pub fn caption_label(ui: &mut egui::Ui, text: &str) {
+    let p = ui_palette(ui);
+    ui.label(caption(text, p.text_faint));
+}
+
 pub fn caption(text: &str, color: Color32) -> RichText {
     RichText::new(text.to_uppercase())
         .font(semibold(10.5))
@@ -384,7 +389,9 @@ pub fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
         .corner_radius(CornerRadius::same(CORNER))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(semibold(11.5)).color(fg));
+            // A plain label would stretch to the full height of a tall row.
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(|ui| ui.label(RichText::new(text).font(semibold(11.5)).color(fg)));
         })
         .response
 }

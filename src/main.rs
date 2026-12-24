@@ -29,6 +29,7 @@ mod budget_ui;
 mod cash_flow_ui;
 mod cost_ui;
 mod currency_ui;
+mod desk_ui;
 mod dialogs;
 mod invoice_credit_ui;
 mod invoice_refund_ui;
@@ -97,6 +98,9 @@ enum Page {
     CashFlow,
     Recurring,
     Migration,
+    Gst,
+    BankStatements,
+    Actions,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InvoiceSource {
@@ -106,6 +110,7 @@ enum InvoiceSource {
 
 struct App {
     store: Store,
+    desks: std::collections::HashMap<Page, desk_ui::Desk>,
     shell: shell::Shell,
     opening_bill: opening_bill_ui::OpeningBillForm,
     #[cfg(all(windows, target_arch = "x86_64", feature = "windows-updater"))]
@@ -155,8 +160,6 @@ struct App {
     voucher_reference: String,
     date: String,
     narration: String,
-    report_from: String,
-    report_to: String,
     register_ledger: Option<i64>,
     ledger_statement_path: String,
     register_from: String,
@@ -467,6 +470,7 @@ impl VoucherLine {
 impl App {
     fn new(store: Store, database_path: std::path::PathBuf) -> Self {
         Self {
+            desks: Default::default(),
             store,
             shell: shell::Shell::default(),
             opening_bill: opening_bill_ui::OpeningBillForm::default(),
@@ -517,8 +521,6 @@ impl App {
             voucher_reference: String::new(),
             date: String::new(),
             narration: String::new(),
-            report_from: String::new(),
-            report_to: String::new(),
             register_ledger: None,
             ledger_statement_path: String::new(),
             register_from: String::new(),
@@ -683,6 +685,7 @@ impl App {
         self.narration.clear();
     }
     fn reset_company_forms(&mut self) {
+        self.desks.clear();
         self.opening_bill = opening_bill_ui::OpeningBillForm::default();
         self.company_profile_selection = None;
         self.company_profile = CompanyProfile::default();
@@ -2011,167 +2014,6 @@ impl App {
             }
             Err(e) => self.failure(e),
         }
-    }
-    fn reports_page(&mut self, ui: &mut egui::Ui, company: i64) {
-        crate::theme::section(ui, "Financial reports");
-        self.report_export_path_field(ui);
-        ui.label("Dates are inclusive. Leave a field blank for an open boundary; an empty end date includes future-dated entries.");
-        ui.horizontal(|ui| {
-            ui.label("Profit and loss from");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.report_from)
-                    .hint_text("YYYY-MM-DD")
-                    .desired_width(100.0),
-            );
-            ui.label("To / as of");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.report_to)
-                    .hint_text("YYYY-MM-DD")
-                    .desired_width(100.0),
-            );
-        });
-        let from = if self.report_from.trim().is_empty() {
-            None
-        } else {
-            Some(self.report_from.trim())
-        };
-        let to = if self.report_to.trim().is_empty() {
-            None
-        } else {
-            Some(self.report_to.trim())
-        };
-        let report = match self.store.financial_report(company, from, to) {
-            Ok(v) => v,
-            Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, e.to_string());
-                return;
-            }
-        };
-        crate::theme::section(ui, "Trial balance");
-        ui.label("As of the end date; debit balances are positive, credits negative.");
-        if ui.button("Export trial balance as CSV").clicked() {
-            match self
-                .store
-                .export_trial_balance_csv(company, to, self.report_export_path.trim())
-            {
-                Ok(()) => self.message = "Trial balance exported".into(),
-                Err(e) => self.message = e.to_string(),
-            }
-        }
-        egui::Grid::new("trial_balance")
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("Ledger");
-                ui.strong("Category");
-                ui.strong("Balance");
-                ui.end_row();
-                for b in &report.trial_balance {
-                    ui.label(&b.ledger.name);
-                    ui.label(b.ledger.category.as_str());
-                    ui.label(format_amount(b.amount));
-                    ui.end_row();
-                }
-            });
-        let debit: i128 = report
-            .trial_balance
-            .iter()
-            .map(|balance| i128::from(balance.amount).max(0))
-            .sum();
-        let credit: i128 = report
-            .trial_balance
-            .iter()
-            .map(|balance| (-i128::from(balance.amount)).max(0))
-            .sum();
-        ui.label(format!(
-            "Total debits: {}    Total credits: {}    Difference: {}",
-            money(debit),
-            money(credit),
-            money(debit - credit)
-        ));
-        if debit != credit {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                "Trial balance is out of balance; review the underlying records.",
-            );
-        }
-        crate::theme::section(ui, "Trial balance by account group");
-        ui.small("Each group total includes its descendants. Do not add parent and child rows together. Balances are grouped by each ledger's current group.");
-        if ui.button("Export grouped trial balance as CSV").clicked() {
-            match self.store.export_group_trial_balance_csv(
-                company,
-                to,
-                self.report_export_path.trim(),
-            ) {
-                Ok(()) => self.message = "Grouped trial balance exported".into(),
-                Err(e) => self.message = e.to_string(),
-            }
-        }
-        match self.store.grouped_trial_balance(company, to) {
-            Ok(grouped) => {
-                ui.label(format!(
-                    "Total debit: {}    Total credit: {}",
-                    money(grouped.debit),
-                    money(grouped.credit)
-                ));
-                egui::Grid::new("group-trial-balance")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for label in [
-                            "Group",
-                            "Category",
-                            "Direct debit",
-                            "Direct credit",
-                            "Including subgroups debit",
-                            "Including subgroups credit",
-                        ] {
-                            ui.strong(label);
-                        }
-                        ui.end_row();
-                        for group in grouped
-                            .groups
-                            .iter()
-                            .filter(|g| g.total_debit != 0 || g.total_credit != 0)
-                        {
-                            ui.label(group.path.join(" / "));
-                            ui.label(group.group.category.as_str());
-                            ui.label(money(group.direct_debit));
-                            ui.label(money(group.direct_credit));
-                            ui.label(money(group.total_debit));
-                            ui.label(money(group.total_credit));
-                            ui.end_row();
-                        }
-                    });
-                if !grouped.ungrouped.is_empty() {
-                    ui.label("Ungrouped ledgers:");
-                    for balance in grouped.ungrouped {
-                        ui.label(format!(
-                            "{}: {}",
-                            balance.ledger.name,
-                            format_amount(balance.amount)
-                        ));
-                    }
-                }
-            }
-            Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, e.to_string());
-            }
-        }
-        ui.separator();
-        crate::theme::section(ui, "Profit and loss");
-        ui.label(format!(
-            "Income: {}    Expenses: {}    Net profit: {}",
-            money(report.income),
-            money(report.expenses),
-            money(report.profit)
-        ));
-        crate::theme::section(ui, "Balance sheet");
-        ui.label(format!(
-            "Assets: {}    Liabilities: {}    Equity including profit: {}",
-            money(report.assets),
-            money(report.liabilities),
-            money(report.equity)
-        ));
-        ui.small("The balance sheet includes cumulative profit through the end date and recorded opening balances. Automatic tax and statutory adjustments are not implemented.");
     }
     fn register_page(&mut self, ui: &mut egui::Ui, company: i64) {
         crate::theme::section(ui, "Ledger activity");

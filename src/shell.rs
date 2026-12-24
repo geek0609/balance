@@ -187,7 +187,7 @@ pub(crate) const NAV: &[NavSection] = &[
             ),
             nav(
                 Page::StockJournals,
-                "â‡„",
+                "⇄",
                 "Stock journals",
                 "Stock journals",
                 "Post and review warehouse movements, losses and production",
@@ -222,6 +222,14 @@ pub(crate) const NAV: &[NavSection] = &[
                 "Clear bank entries and match imported statements",
                 "bank reconciliation brs clearance statement csv",
             ),
+            nav(
+                Page::BankStatements,
+                "📄",
+                "Bank statements",
+                "Bank statements",
+                "Import statements from any bank and match them with the books",
+                "bank import statement csv match reconcile hdfc icici sbi",
+            ),
         ],
     },
     NavSection {
@@ -230,10 +238,10 @@ pub(crate) const NAV: &[NavSection] = &[
             nav(
                 Page::Reports,
                 "📈",
-                "Financial statements",
-                "Financial reports",
-                "Trial balance, profit and loss and balance sheet",
-                "trial balance profit loss p&l balance sheet",
+                "Report centre",
+                "Reports",
+                "Statements, books, money owed and stock, with Excel, CSV and print",
+                "financial statements trial balance profit loss p&l balance sheet ratios ageing stock summary exceptions",
             ),
             nav(
                 Page::DayBook,
@@ -286,6 +294,17 @@ pub(crate) const NAV: &[NavSection] = &[
         ],
     },
     NavSection {
+        title: "GST",
+        items: &[nav(
+            Page::Gst,
+            "🧾",
+            "GST returns",
+            "GST",
+            "GSTR-1, GSTR-3B, checks, rates and files for the portals",
+            "gst gstr1 gstr3b gstr2b einvoice irn eway bill hsn rate return",
+        )],
+    },
+    NavSection {
         title: "Data",
         items: &[
             nav(
@@ -311,6 +330,14 @@ pub(crate) const NAV: &[NavSection] = &[
                 "Move from Tally",
                 "Copy companies straight from TallyPrime or from its XML exports and check every balance",
                 "tally migrate import wizard xml connect port 9000",
+            ),
+            nav(
+                Page::Actions,
+                "🧰",
+                "All actions",
+                "All actions",
+                "Everything the command line can do, as forms",
+                "action command cli form other more create list",
             ),
         ],
     },
@@ -547,6 +574,10 @@ impl App {
         }
         if page == Page::Home {
             self.shell.dashboard = None;
+        }
+        // The books may have changed since a report was last shown.
+        if let Some(desk) = self.desks.get_mut(&page) {
+            desk.refresh();
         }
     }
 
@@ -1148,7 +1179,9 @@ impl App {
             Page::Invoice => self.invoice_page(ui, company),
             Page::Orders => self.orders_page(ui, company),
             Page::Import => self.import_page(ui, company),
-            Page::Reports => self.reports_page(ui, company),
+            Page::Reports | Page::Gst | Page::BankStatements | Page::Actions => {
+                self.desk_page(ui, company)
+            }
             Page::CostCentres => self.cost_page(ui, company),
             Page::Budgets => self.budgets_page(ui, company),
             Page::Payroll => self.payroll_page(ui, company),
@@ -2094,7 +2127,7 @@ mod tests {
         pages.sort_by_key(|p| format!("{p:?}"));
         pages.dedup();
         assert_eq!(pages.len(), total);
-        assert_eq!(total, 29);
+        assert_eq!(total, 32);
     }
 
     #[test]

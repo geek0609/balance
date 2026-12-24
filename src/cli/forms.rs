@@ -1,0 +1,295 @@
+//! The commands described as forms, so the desktop app can offer all of them
+//! without a screen written for each.
+use super::{commands, parse_json, rehearse, Command, Context, Kind, Output};
+use crate::{tables::ReportTable, Error, Result, Store};
+use serde_json::{Map, Value};
+use std::path::Path;
+
+/// Where the suggestions for a field come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    Company,
+    Ledger,
+    AccountGroup,
+    StockItem,
+    StockGroup,
+    Unit,
+    Godown,
+    CostCentre,
+    Employee,
+    PayHead,
+    PriceList,
+    Budget,
+    Recipe,
+    Invoice,
+    Order,
+    Quotation,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Text,
+    Date,
+    Amount,
+    Number,
+    Flag,
+    Choice(&'static [&'static str]),
+    File,
+    Name(Source),
+    /// Rows of a name and an amount or quantity.
+    Pairs(Source, &'static str),
+    /// Rows of a name with details, by key.
+    Rows(Source, Vec<&'static str>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: &'static str,
+    pub help: &'static str,
+    pub input: Input,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// Changes the books.
+    pub writes: bool,
+    pub fields: Vec<Field>,
+}
+
+pub enum Answer {
+    Table(ReportTable),
+    Value(Value),
+    /// A page to print.
+    Page(String),
+}
+
+/// Commands about files and databases have their own screens, or make no sense
+/// in a window.
+fn hidden(name: &str) -> bool {
+    let group = name.split(' ').next().unwrap_or_default();
+    matches!(group, "database" | "query" | "batch" | "tally")
+        || matches!(name, "company list" | "company create")
+}
+
+pub fn forms() -> Vec<Form> {
+    commands()
+        .filter(|command| !hidden(command.name))
+        .map(|command| Form {
+            name: command.name,
+            about: command.about,
+            writes: command.writes,
+            fields: command
+                .args
+                .iter()
+                .map(|arg| Field {
+                    name: arg.name,
+                    help: arg.help,
+                    input: input(command, arg),
+                    required: arg.required,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn input(command: &Command, arg: &super::Arg) -> Input {
+    match arg.kind {
+        Kind::Text if arg.many => Input::Pairs(
+            source(command.name, arg.name),
+            if matches!(arg.name, "component" | "line") {
+                "Quantity"
+            } else {
+                "Amount"
+            },
+        ),
+        Kind::Text => Input::Text,
+        Kind::Date => Input::Date,
+        Kind::Amount => Input::Amount,
+        Kind::Number => Input::Number,
+        Kind::Flag => Input::Flag,
+        Kind::Choice(options) => Input::Choice(options),
+        Kind::File => Input::File,
+        Kind::Name => Input::Name(source(command.name, arg.name)),
+        // The help shows an example such as "Item; qty=10; rate=50".
+        Kind::Fields => Input::Rows(
+            source(command.name, arg.name),
+            arg.help
+                .split(';')
+                .skip(1)
+                .filter_map(|part| part.split_once('='))
+                .map(|(key, _)| key.trim())
+                .collect(),
+        ),
+    }
+}
+
+fn source(command: &str, arg: &str) -> Source {
+    let group = command.split(' ').next().unwrap_or_default();
+    match (arg, group) {
+        ("name", "budget") => Source::Budget,
+        ("name", "recipe") => Source::Recipe,
+        ("into", _) => Source::Company,
+        ("item" | "component" | "line", _) => Source::StockItem,
+        ("unit", _) => Source::Unit,
+        ("godown" | "from" | "to", _) | ("under", "godown") => Source::Godown,
+        ("stock-group", _) | ("group", "item") | ("under", "stock-group") => Source::StockGroup,
+        ("centre" | "share", _) | ("under", "centre") => Source::CostCentre,
+        ("group" | "under", _) => Source::AccountGroup,
+        ("employee", _) => Source::Employee,
+        ("pay", _) => Source::PayHead,
+        ("list", _) => Source::PriceList,
+        ("invoice", _) => Source::Invoice,
+        ("order", _) => Source::Order,
+        ("quotation", _) => Source::Quotation,
+        ("note", _) => Source::Note,
+        _ => Source::Ledger,
+    }
+}
+
+/// Names to suggest, with their ids.
+pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i64, String)>> {
+    macro_rules! names {
+        ($list:expr) => {
+            $list?.into_iter().map(|x| (x.id, x.name)).collect()
+        };
+    }
+    macro_rules! references {
+        ($list:expr) => {
+            $list?
+                .into_iter()
+                .rev()
+                .map(|x| (x.id, x.reference))
+                .collect()
+        };
+    }
+    Ok(match source {
+        Source::Company => names!(store.companies()),
+        Source::Ledger => names!(store.ledgers(company)),
+        Source::AccountGroup => names!(store.account_groups(company)),
+        Source::StockItem => names!(store.stock_items(company)),
+        Source::StockGroup => names!(store.stock_groups(company)),
+        Source::Unit => store
+            .stock_units(company)?
+            .into_iter()
+            .map(|u| (u.id, u.symbol))
+            .collect(),
+        Source::Godown => names!(store.stock_locations(company)),
+        Source::CostCentre => names!(store.cost_centres(company)),
+        Source::PriceList => names!(store.price_lists(company)),
+        Source::Employee => store
+            .employees(company)?
+            .into_iter()
+            .map(|e| (e.id, e.details.name))
+            .collect(),
+        Source::PayHead => store
+            .pay_heads(company)?
+            .into_iter()
+            .map(|h| (h.id, h.details.name))
+            .collect(),
+        Source::Budget => store
+            .budget_versions(company)?
+            .into_iter()
+            .filter(|b| b.latest)
+            .map(|b| (b.id, b.name))
+            .collect(),
+        Source::Recipe => store
+            .material_revisions(company)?
+            .into_iter()
+            .filter(|r| r.latest)
+            .map(|r| (r.id, r.name))
+            .collect(),
+        Source::Invoice => references!(store.invoices(company)),
+        Source::Order => references!(store.orders(company)),
+        Source::Quotation => references!(store.quotations(company)),
+        Source::Note => references!(store.stock_notes(company, None)),
+    })
+}
+
+/// Run a command with the values of its form. A rehearsal works on a copy and
+/// leaves the books as they are.
+pub fn submit(
+    store: &mut Store,
+    database: &Path,
+    company: i64,
+    name: &str,
+    values: &Map<String, Value>,
+    rehearsal: bool,
+) -> Result<Answer> {
+    let plain = |message: String| Error::Validation(message.replace("--", ""));
+    let command = commands()
+        .find(|command| command.name == name)
+        .ok_or_else(|| plain(format!("There is no command {name}")))?;
+    let values = parse_json(command, values).map_err(|failure| plain(failure.message))?;
+    let play = |store: &mut Store| {
+        let mut context = Context {
+            store,
+            database,
+            company: Some(format!("#{company}")),
+            values,
+            progress: false,
+        };
+        (command.run)(&mut context).map_err(super::Failure::from)
+    };
+    let output = if rehearsal {
+        rehearse(store, play)
+    } else {
+        play(store)
+    }
+    .map_err(|failure| plain(failure.message))?;
+    Ok(match output {
+        Output::Table(table) => Answer::Table(table),
+        Output::Value(value) => Answer::Value(value),
+        Output::Page(html) => Answer::Page(html),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_form_has_usable_fields() {
+        let mut store = Store::memory().unwrap();
+        let company = store.create_company("Forms").unwrap();
+        for form in forms() {
+            for field in &form.fields {
+                let source = match &field.input {
+                    Input::Name(source) | Input::Pairs(source, _) => *source,
+                    Input::Rows(source, keys) => {
+                        assert!(keys.contains(&"qty"), "{} {}", form.name, field.name);
+                        *source
+                    }
+                    _ => continue,
+                };
+                suggestions(&store, company, source).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_can_be_tried_before_it_is_saved() {
+        let mut store = Store::memory().unwrap();
+        let company = store.create_company("Forms").unwrap();
+        let values = json!({"name": "Rent", "under": "Indirect Expenses"});
+        let mut submit = |values: &Value, rehearsal| {
+            submit(
+                &mut store,
+                Path::new("forms.db"),
+                company,
+                "ledger create",
+                values.as_object().unwrap(),
+                rehearsal,
+            )
+        };
+        assert!(submit(&values, true).is_ok());
+        assert!(submit(&values, false).is_ok());
+        assert!(submit(&values, false).is_err());
+        let error = submit(&json!({"name": "Tea"}), false).err().unwrap();
+        assert!(!error.to_string().contains("--"));
+    }
+}

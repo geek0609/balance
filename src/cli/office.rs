@@ -1,4 +1,4 @@
-//! Bank reconciliation, budgets, cost centres, payroll, period locks and the
+//! Bank reconciliation, budgets, cost centres, payroll and the
 //! other routines of an accounts office.
 use super::{
     amount, arg, done, lookup::pick, pair, read_input, Arg, Command, Context, Kind::*, Output,
@@ -507,21 +507,6 @@ pub(super) const COMMANDS: &[Command] = &[
                 ]);
             }
             Ok(Output::Table(table))
-        },
-    },
-    Command {
-        name: "period lock",
-        about: "Stop changes on or before a day",
-        writes: true,
-        args: &[arg("through", Date, "Last locked day. Leave out to open every period").bare(), REASON],
-        run: |c| {
-            let company = c.company()?;
-            let through = c.date("through")?;
-            let reason = c.text("reason").to_owned();
-            c.store.set_period_lock(company, through.as_deref(), &reason)?;
-            Ok(Output::Value(json!({
-                "message": through.map_or_else(|| "Every period is open".to_owned(), |day| format!("Locked through {day}")),
-            })))
         },
     },
     Command {

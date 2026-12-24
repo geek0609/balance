@@ -10,6 +10,7 @@ use std::{
 
 mod books;
 mod documents;
+pub mod forms;
 mod gst;
 mod lookup;
 mod office;
@@ -1867,7 +1868,7 @@ mod tests {
             days,
             ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]
         );
-        say("period lock 2026-04-30 --reason Filed");
+        say("company lock --through 2026-04-30 --reason Filed");
         desk.refused(
             &[
                 "voucher",
