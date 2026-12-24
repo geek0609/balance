@@ -112,6 +112,17 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "tds challans",
+        about: "Challans that paid a period's tax, with the tax by section, for the quarterly statement",
+        writes: false,
+        args: &[FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(c.store.tds_challans(company, &period.from, &period.to)?))
+        },
+    },
+    Command {
         name: "tds list",
         about: "Tax by party with PAN and challan, for the quarterly statement",
         writes: false,

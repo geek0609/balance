@@ -489,6 +489,78 @@ impl Store {
         Ok((voucher, total))
     }
 
+    /// Challans with the tax they paid, by section, for the quarterly statement.
+    pub fn tds_challans(&self, company: i64, from: &str, to: &str) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            "TDS and TCS challans",
+            &self.company_name(company)?,
+            &format!("{from} to {to}"),
+            &[
+                ("Deposited", Column::Date),
+                ("Branch code", Column::Text),
+                ("Challan", Column::Text),
+                ("Tax", Column::Text),
+                ("Section", Column::Text),
+                ("Code", Column::Text),
+                ("Parties", Column::Count),
+                ("Entries", Column::Count),
+                ("Amount", Column::Money),
+                ("Deposited tax", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT dv.date, d.branch_code, d.challan, s.collected, s.name, e.code,
+                    COUNT(DISTINCT e.party_ledger_id), COUNT(*), SUM(e.taxed_base), SUM(e.tax), d.voucher_id
+             FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id {DEPOSIT}
+             JOIN vouchers dv ON dv.id = d.voucher_id
+             WHERE e.company_id = ?1 AND e.date BETWEEN ?2 AND ?3 AND e.tax > 0 AND {LIVE}
+             GROUP BY d.id, s.id, e.code ORDER BY dv.date, d.id, s.name"
+        ))?;
+        let mut rows = statement.query(params![company, from, to])?;
+        let mut sum = 0_i64;
+        while let Some(r) = rows.next()? {
+            let tax: i64 = r.get(9)?;
+            sum += tax;
+            table.push_styled(
+                vec![
+                    r.get::<_, String>(0)?.into(),
+                    r.get::<_, String>(1)?.into(),
+                    r.get::<_, String>(2)?.into(),
+                    if r.get(3)? { "TCS" } else { "TDS" }.into(),
+                    r.get::<_, String>(4)?.into(),
+                    r.get::<_, String>(5)?.into(),
+                    r.get::<_, i64>(6)?.into(),
+                    r.get::<_, i64>(7)?.into(),
+                    r.get::<_, i64>(8)?.into(),
+                    tax.into(),
+                ],
+                RowStyle::Normal,
+                0,
+                r.get(10)?,
+            );
+        }
+        let mut total = vec!["Total".into()];
+        total.extend((0..8).map(|_| "".into()));
+        total.push(sum.into());
+        table.push_styled(total, RowStyle::Total, 0, None);
+        let waiting: i64 = self.conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(e.tax), 0) FROM tds_entries e {DEPOSIT}
+                 WHERE e.company_id = ?1 AND e.date BETWEEN ?2 AND ?3 AND e.tax > 0 AND d.id IS NULL AND {LIVE}"
+            ),
+            params![company, from, to],
+            |r| r.get(0),
+        )?;
+        if waiting > 0 {
+            table.notes.push(format!(
+                "{} of tax from this period is not deposited yet.",
+                crate::format_amount(waiting)
+            ));
+        }
+        Ok(table)
+    }
+
     /// Each deduction with its challan: what the quarterly statement asks for.
     pub fn tds_table(
         &self,

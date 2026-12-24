@@ -13,7 +13,57 @@ use std::{
     fmt::Write as _,
 };
 
-pub(crate) const TABLES: &[&str] = &["salary_lines", "attendance"];
+pub(crate) const TABLES: &[&str] = &["salary_lines", "attendance", "pay_head_slabs"];
+
+pub(crate) fn migrate_slabs(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pay_head_slabs(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            head_id INTEGER NOT NULL REFERENCES payroll_heads(id),
+            month INTEGER NOT NULL CHECK(month BETWEEN 0 AND 12),
+            above INTEGER NOT NULL CHECK(above >= 0),
+            amount INTEGER NOT NULL CHECK(amount >= 0),
+            UNIQUE(head_id, month, above)
+        );",
+    )?;
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('salary_lines') WHERE name = 'slab')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !known {
+        conn.execute_batch("ALTER TABLE salary_lines ADD COLUMN slab INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
+/// Fixed amounts by the earnings of a month, as for professional tax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slab {
+    /// 1 to 12 for a month with its own amounts, 0 for all others.
+    pub month: u32,
+    pub above: i64,
+    pub amount: i64,
+}
+
+/// Pay heads as the salary needs them.
+struct Heads {
+    kinds: HashMap<i64, PayHeadKind>,
+    slabs: HashMap<i64, Vec<Slab>>,
+}
+
+impl Heads {
+    fn slab(&self, head: i64, earned: i128, month: u32) -> i128 {
+        let all = self.slabs.get(&head).map_or(&[][..], Vec::as_slice);
+        let own = all.iter().any(|slab| slab.month == month);
+        all.iter()
+            .filter(|slab| slab.month == if own { month } else { 0 })
+            .filter(|slab| earned > slab.above.into())
+            .max_by_key(|slab| slab.above)
+            .map_or(0, |slab| slab.amount.into())
+    }
+}
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -85,6 +135,8 @@ pub enum Pay {
     Fixed(i64),
     /// Thousandths of a percent of other heads.
     Percent(i64),
+    /// By the slabs of the pay head.
+    Slab,
 }
 
 #[derive(Debug, Clone)]
@@ -154,12 +206,13 @@ pub fn month_days(month: &str) -> Result<(NaiveDate, NaiveDate)> {
 /// follow the heads they are based on.
 fn work_out(
     lines: &[SalaryLine],
-    kinds: &HashMap<i64, PayHeadKind>,
+    heads: &Heads,
     (paid, of): (i64, i64),
     month: NaiveDate,
     // Heads that stay in although the pay is above their limit by now.
     covered: &HashSet<i64>,
 ) -> Result<Vec<PayAmount>> {
+    let kinds = &heads.kinds;
     let earning = |line: &SalaryLine| kinds.get(&line.head_id) == Some(&PayHeadKind::Earning);
     // Amounts for a full month and for the days paid.
     let mut found: HashMap<i64, (i128, i128)> = HashMap::new();
@@ -177,7 +230,7 @@ fn work_out(
                 };
                 found.insert(line.head_id, (full, part));
             }
-            Pay::Percent(_) => waiting.push(line),
+            Pay::Percent(_) | Pay::Slab => waiting.push(line),
         }
     }
     // Earnings first, since the rest can depend on all of them.
@@ -192,9 +245,6 @@ fn work_out(
             } else {
                 line.base.iter().all(|head| found.contains_key(head))
             } && line.less.is_none_or(|head| found.contains_key(&head));
-            let Pay::Percent(percent) = line.pay else {
-                continue;
-            };
             if !ready {
                 next.push(line);
                 continue;
@@ -212,6 +262,10 @@ fn work_out(
                     .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
             };
             let share = |base: i128| {
+                let percent = match line.pay {
+                    Pay::Percent(percent) => percent,
+                    _ => return heads.slab(line.head_id, base, month.month()),
+                };
                 let base = capped(base, line.ceiling, month);
                 let part = |percent: i64| line.rounding.apply(base * i128::from(percent), 100_000);
                 // The employer's 3.67 percent is what the pension leaves of 12.
@@ -278,9 +332,17 @@ impl Store {
         }
         let kinds = self.head_kinds(company)?;
         for line in lines {
-            if !kinds.contains_key(&line.head_id)
-                || line.base.iter().any(|h| !kinds.contains_key(h))
-                || line.less.is_some_and(|h| !kinds.contains_key(&h))
+            if line.pay == Pay::Slab
+                && (!kinds.slabs.contains_key(&line.head_id)
+                    || kinds.kinds.get(&line.head_id) == Some(&PayHeadKind::Earning))
+            {
+                return Err(Error::Validation(
+                    "Set the slabs of this deduction first, with pay-head slabs".into(),
+                ));
+            }
+            if !kinds.kinds.contains_key(&line.head_id)
+                || line.base.iter().any(|h| !kinds.kinds.contains_key(h))
+                || line.less.is_some_and(|h| !kinds.kinds.contains_key(&h))
             {
                 return Err(Error::Validation("There is no such pay head".into()));
             }
@@ -306,12 +368,13 @@ impl Store {
             let (amount, percent) = match line.pay {
                 Pay::Fixed(amount) => (Some(amount), None),
                 Pay::Percent(percent) => (None, Some(percent)),
+                Pay::Slab => (Some(0), None),
             };
             let base: Vec<String> = line.base.iter().map(i64::to_string).collect();
             tx.execute(
-                "INSERT INTO salary_lines(company_id, employee_id, from_date, position, head_id, amount, percent, base, ceiling, only_to, rounding, less)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![company, employee, from, position as i64, line.head_id, amount, percent, base.join(","), line.ceiling, line.only_to, line.rounding.as_str(), line.less],
+                "INSERT INTO salary_lines(company_id, employee_id, from_date, position, head_id, amount, percent, base, ceiling, only_to, rounding, less, slab)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![company, employee, from, position as i64, line.head_id, amount, percent, base.join(","), line.ceiling, line.only_to, line.rounding.as_str(), line.less, line.pay == Pay::Slab],
             )?;
         }
         tx.commit()?;
@@ -332,7 +395,7 @@ impl Store {
         )?;
         let Some(from) = from else { return Ok(None) };
         let mut statement = self.conn.prepare_cached(
-            "SELECT head_id, amount, percent, base, ceiling, only_to, rounding, less FROM salary_lines
+            "SELECT head_id, amount, percent, base, ceiling, only_to, rounding, less, slab FROM salary_lines
              WHERE company_id = ?1 AND employee_id = ?2 AND from_date = ?3 ORDER BY position",
         )?;
         let mut rows = statement.query(params![company, employee, from])?;
@@ -341,6 +404,7 @@ impl Store {
             lines.push(SalaryLine {
                 head_id: r.get(0)?,
                 pay: match r.get::<_, Option<i64>>(1)? {
+                    _ if r.get(8)? => Pay::Slab,
                     Some(amount) => Pay::Fixed(amount),
                     None => Pay::Percent(r.get(2)?),
                 },
@@ -404,12 +468,59 @@ impl Store {
         }
     }
 
-    fn head_kinds(&self, company: i64) -> Result<HashMap<i64, PayHeadKind>> {
-        Ok(self
-            .pay_heads(company)?
-            .into_iter()
-            .map(|head| (head.id, head.details.kind))
-            .collect())
+    fn head_kinds(&self, company: i64) -> Result<Heads> {
+        let mut slabs = HashMap::<i64, Vec<Slab>>::new();
+        let mut statement = self.conn.prepare_cached(
+            "SELECT head_id, month, above, amount FROM pay_head_slabs WHERE company_id = ?1",
+        )?;
+        let mut rows = statement.query([company])?;
+        while let Some(r) = rows.next()? {
+            slabs.entry(r.get(0)?).or_default().push(Slab {
+                month: r.get(1)?,
+                above: r.get(2)?,
+                amount: r.get(3)?,
+            });
+        }
+        Ok(Heads {
+            kinds: self
+                .pay_heads(company)?
+                .into_iter()
+                .map(|head| (head.id, head.details.kind))
+                .collect(),
+            slabs,
+        })
+    }
+
+    /// Replace a pay head's slabs for one month, or for all months without their own.
+    pub fn set_slabs(
+        &mut self,
+        company: i64,
+        head: i64,
+        month: u32,
+        slabs: &[(i64, i64)],
+    ) -> Result<()> {
+        if month > 12
+            || slabs
+                .iter()
+                .any(|(above, amount)| *above < 0 || *amount < 0)
+        {
+            return Err(Error::Validation(
+                "Give a month from 1 to 12 and amounts that are not negative".into(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM pay_head_slabs WHERE company_id = ?1 AND head_id = ?2 AND month = ?3",
+            params![company, head, month],
+        )?;
+        for (above, amount) in slabs {
+            tx.execute(
+                "INSERT INTO pay_head_slabs(company_id, head_id, month, above, amount) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![company, head, month, above, amount],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Work out a month's salaries for everyone who has a structure and has
@@ -490,7 +601,7 @@ impl Store {
             let total = |kind| -> i128 {
                 amounts
                     .iter()
-                    .filter(|a| kinds.get(&a.head_id) == Some(&kind))
+                    .filter(|a| kinds.kinds.get(&a.head_id) == Some(&kind))
                     .map(|a| i128::from(a.amount))
                     .sum()
             };
@@ -743,14 +854,17 @@ mod tests {
     fn percentages_ceilings_and_days_are_applied() {
         use PayHeadKind::{Deduction, Earning, EmployerContribution};
         // 1 basic, 2 house rent, 3 provident fund, 4 insurance, 5 employer, 6 tax
-        let kinds = HashMap::from([
-            (1, Earning),
-            (2, Earning),
-            (3, Deduction),
-            (4, Deduction),
-            (5, EmployerContribution),
-            (6, Deduction),
-        ]);
+        let kinds = Heads {
+            slabs: HashMap::new(),
+            kinds: HashMap::from([
+                (1, Earning),
+                (2, Earning),
+                (3, Deduction),
+                (4, Deduction),
+                (5, EmployerContribution),
+                (6, Deduction),
+            ]),
+        };
         let salary = |basic: i64| {
             [
                 line(2, Pay::Percent(40_000), &[1]),

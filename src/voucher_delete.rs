@@ -31,6 +31,8 @@ const OWNED: &[(&str, &str)] = &[
     ("gst_blocked", "voucher_id"),
     ("gst_credit_changes", "voucher_id"),
     ("tds_entries", "voucher_id"),
+    ("asset_depreciation", "voucher_id"),
+    ("asset_sales", "voucher_id"),
     // Receipts and payments.
     ("invoice_settlements", "voucher_id"),
     ("bill_split_settlements", "settlement_id"),

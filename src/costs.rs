@@ -40,11 +40,30 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn migrate_categories(conn: &Connection) -> Result<()> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cost_centres') WHERE name = 'category')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !known {
+        conn.execute_batch(
+            "ALTER TABLE cost_centres ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
+    Ok(())
+}
+
+/// The category every centre has until it is put in another. Stored as blank.
+pub const PRIMARY_CATEGORY: &str = "Primary Cost Category";
+
 #[derive(Debug, Clone)]
 pub struct CostCentre {
     pub id: i64,
     pub name: String,
     pub parent_id: Option<i64>,
+    /// Blank for the primary category. Each category shares out an amount on its own.
+    pub category: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +127,10 @@ pub struct CostReportRow {
 #[derive(Debug, Clone)]
 pub struct CostReport {
     pub rows: Vec<CostReportRow>,
+    /// What the primary category leaves out.
     pub unallocated: CostTotals,
+    /// What each other category leaves out.
+    pub others: Vec<(String, CostTotals)>,
     pub total: CostTotals,
 }
 
@@ -119,6 +141,22 @@ const COST_POSTINGS: &str =
      WHERE v.company_id = ?1 AND l.category IN ('Income', 'Expense')
         AND NOT EXISTS(SELECT 1 FROM opening_balances b WHERE b.voucher_id = v.id)
         AND NOT EXISTS(SELECT 1 FROM opening_balance_clears c WHERE v.id IN (c.original_voucher_id, c.clearing_voucher_id))";
+
+/// How a category is saved: blank for the primary one, otherwise as first written.
+pub(crate) fn stored_category(conn: &Connection, company: i64, name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(PRIMARY_CATEGORY) {
+        return Ok(String::new());
+    }
+    Ok(conn
+        .query_row(
+            "SELECT category FROM cost_centres WHERE company_id = ?1 AND lower(category) = ?2 LIMIT 1",
+            params![company, name.to_lowercase()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| name.to_owned()))
+}
 
 fn read_posting(row: &rusqlite::Row<'_>) -> rusqlite::Result<CostPosting> {
     Ok(CostPosting {
@@ -226,26 +264,46 @@ impl Store {
         name: &str,
         parent: Option<i64>,
     ) -> Result<i64> {
+        self.create_cost_centre_in(company, name, parent, None)
+    }
+
+    /// Create a centre in a category. Without one it takes its parent's.
+    pub fn create_cost_centre_in(
+        &mut self,
+        company: i64,
+        name: &str,
+        parent: Option<i64>,
+        category: Option<&str>,
+    ) -> Result<i64> {
         let name = required(name, "Cost centre name")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut wanted = category
+            .map(|name| stored_category(&tx, company, name))
+            .transpose()?;
         if let Some(parent) = parent {
-            let valid: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cost_centres WHERE id = ?1 AND company_id = ?2)",
-                params![parent, company],
-                |row| row.get(0),
-            )?;
-            if !valid {
+            let above: String = tx
+                .query_row(
+                    "SELECT category FROM cost_centres WHERE id = ?1 AND company_id = ?2",
+                    params![parent, company],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    Error::Validation("Parent cost centre not found in this company".into())
+                })?;
+            if wanted.as_ref().is_some_and(|name| *name != above) {
                 return Err(Error::Validation(
-                    "Parent cost centre not found in this company".into(),
+                    "A cost centre must be in the same category as the one it is under".into(),
                 ));
             }
+            wanted = Some(above);
         }
         let wrote = tx.execute(
-            "INSERT INTO cost_centres(company_id, name, name_key, parent_id) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO cost_centres(company_id, name, name_key, parent_id, category) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(company_id, name_key) DO NOTHING",
-            params![company, name, name.to_lowercase(), parent],
+            params![company, name, name.to_lowercase(), parent, wanted.unwrap_or_default()],
         )?;
         if wrote == 0 {
             return Err(Error::Validation("Cost centre name already exists".into()));
@@ -257,13 +315,14 @@ impl Store {
 
     pub fn cost_centres(&self, company: i64) -> Result<Vec<CostCentre>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, name, parent_id FROM cost_centres WHERE company_id = ?1 ORDER BY name, id",
+            "SELECT id, name, parent_id, category FROM cost_centres WHERE company_id = ?1 ORDER BY name, id",
         )?;
         let rows = stmt.query_map([company], |row| {
             Ok(CostCentre {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 parent_id: row.get(2)?,
+                category: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -335,26 +394,27 @@ impl Store {
             ));
         }
         let mut used = HashSet::new();
-        let mut total = 0_i128;
+        let mut totals = HashMap::<String, i128>::new();
         for share in shares {
             if share.amount <= 0 || !used.insert(share.centre_id) {
                 return Err(Error::Validation(
                     "Use a positive amount once per cost centre".into(),
                 ));
             }
-            let valid: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cost_centres WHERE id = ?1 AND company_id = ?2)",
-                params![share.centre_id, company],
-                |row| row.get(0),
-            )?;
-            if !valid {
-                return Err(Error::Validation(
-                    "Cost centre not found in this company".into(),
-                ));
-            }
-            total += i128::from(share.amount);
+            let category: String = tx
+                .query_row(
+                    "SELECT category FROM cost_centres WHERE id = ?1 AND company_id = ?2",
+                    params![share.centre_id, company],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| Error::Validation("Cost centre not found in this company".into()))?;
+            *totals.entry(category).or_default() += i128::from(share.amount);
         }
-        if total > i128::from(current.amount).abs() {
+        if totals
+            .values()
+            .any(|total| *total > i128::from(current.amount).abs())
+        {
             return Err(Error::Validation(
                 "Allocations exceed the posting amount".into(),
             ));
@@ -418,7 +478,11 @@ impl Store {
         let tx = crate::sharing::snapshot(&self.conn)?;
         let centres = self.cost_centres(company)?;
         let index: HashMap<_, _> = centres.iter().map(|centre| (centre.id, centre)).collect();
-        let mut unallocated = CostTotals::default();
+        let mut left_out: BTreeMap<&str, CostTotals> =
+            BTreeMap::from([("", CostTotals::default())]);
+        for centre in &centres {
+            left_out.entry(centre.category.as_str()).or_default();
+        }
         let mut total = CostTotals::default();
         let mut direct = HashMap::<i64, CostTotals>::new();
         {
@@ -432,7 +496,7 @@ impl Store {
             )?;
             let mut rows = stmt.query([company])?;
             let mut last = None;
-            let mut amount_left = 0_i128;
+            let mut amounts_left = HashMap::<&str, i128>::new();
             while let Some(row) = rows.next()? {
                 let date = parse_date(&row.get::<_, String>(1)?)?;
                 if start.is_some_and(|start| date < start) || end.is_some_and(|end| date > end) {
@@ -443,24 +507,31 @@ impl Store {
                 let amount = i128::from(row.get::<_, i64>(3)?);
                 if last != Some(id) {
                     last = Some(id);
-                    amount_left = amount.abs();
-                    unallocated.add_signed(category, amount);
+                    amounts_left.clear();
+                    for totals in left_out.values_mut() {
+                        totals.add_signed(category, amount);
+                    }
                     total.add_signed(category, amount);
                 }
                 if let Some(centre_id) = row.get::<_, Option<i64>>(4)? {
                     let share = i128::from(row.get::<_, i64>(5)?);
-                    if share <= 0 || share > amount_left || !index.contains_key(&centre_id) {
-                        return Err(Error::Validation(
-                            "Saved cost allocations are inconsistent".into(),
-                        ));
+                    let wrong =
+                        || Error::Validation("Saved cost allocations are inconsistent".into());
+                    let group = index.get(&centre_id).ok_or_else(wrong)?.category.as_str();
+                    let amount_left = amounts_left.entry(group).or_insert(amount.abs());
+                    if share <= 0 || share > *amount_left {
+                        return Err(wrong());
                     }
-                    amount_left -= share;
+                    *amount_left -= share;
                     let signed = share * amount.signum();
                     direct
                         .entry(centre_id)
                         .or_default()
                         .add_signed(category, signed);
-                    unallocated.add_signed(category, -signed);
+                    left_out
+                        .entry(group)
+                        .or_default()
+                        .add_signed(category, -signed);
                 }
             }
         }
@@ -485,7 +556,11 @@ impl Store {
                 next = current.parent_id;
             }
             chain.reverse();
-            paths.insert(centre.id, chain.join(" / "));
+            let mut path = chain.join(" / ");
+            if !centre.category.is_empty() {
+                path = format!("{}: {path}", centre.category);
+            }
+            paths.insert(centre.id, path);
         }
         let mut rows = centres
             .iter()
@@ -501,10 +576,16 @@ impl Store {
                 .cmp(&b.path)
                 .then_with(|| a.centre.id.cmp(&b.centre.id))
         });
+        let unallocated = left_out.remove("").unwrap_or_default();
+        let others = left_out
+            .into_iter()
+            .map(|(name, totals)| (name.to_owned(), totals))
+            .collect();
         tx.commit()?;
         Ok(CostReport {
             rows,
             unallocated,
+            others,
             total,
         })
     }

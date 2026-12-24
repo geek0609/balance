@@ -265,12 +265,17 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "centre create",
         about: "Create a cost centre",
         writes: true,
-        args: &[NAME, arg("under", Name, "Parent cost centre")],
+        args: &[
+            NAME,
+            arg("under", Name, "Parent cost centre"),
+            arg("category", Text, "Cost category, such as Projects or Regions. Each category shares out an amount on its own"),
+        ],
         run: |c| {
             let company = c.company()?;
             let parent = c.optional("under").map(|name| centre(c, company, name)).transpose()?;
             let name = c.text("name").to_owned();
-            let id = c.store.create_cost_centre(company, &name, parent)?;
+            let category = c.optional("category").map(str::to_owned);
+            let id = c.store.create_cost_centre_in(company, &name, parent, category.as_deref())?;
             done(id, format!("Cost centre {name} created"))
         },
     },
@@ -290,7 +295,7 @@ pub(super) const COMMANDS: &[Command] = &[
             let ledger = c.ledger(company, "ledger")?;
             let posting = c
                 .store
-                .cost_postings(company, "")?
+                .cost_postings(company, &voucher.to_string())?
                 .into_iter()
                 .find(|p| p.voucher_id == voucher && p.ledger_id == ledger)
                 .ok_or_else(|| Error::Validation("The voucher has no income or expense line on this ledger".into()))?;
@@ -405,7 +410,7 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             EMPLOYEE.bare(),
             arg("from", Date, "First day it applies").must(),
-            arg("line", Fields, "Pay head; amount=20000; percent=12; of=Basic+DA or gross; ceiling=legal for the provident fund limit, or an amount; less=another pay head to take off; only-to=21000; round=nearest, up or exact").must().many(),
+            arg("line", Fields, "Pay head; amount=20000; percent=12; slab=yes for its pay-head slabs; of=Basic+DA or gross; ceiling=legal for the provident fund limit, or an amount; less=another pay head to take off; only-to=21000; round=nearest, up or exact").must().many(),
         ],
         run: salary_set,
     },
@@ -500,6 +505,33 @@ pub(super) const COMMANDS: &[Command] = &[
             let tax = c.amount("tax")?.unwrap_or(0);
             c.store.save_earlier_salary(company, id, year, salary, tax)?;
             done(id, "Earlier salary saved")
+        },
+    },
+    Command {
+        name: "pay-head slabs",
+        about: "Set fixed amounts by monthly earnings, as for professional tax. Your state sets them. Then use slab=yes in salary set",
+        writes: true,
+        args: &[
+            arg("pay-head", Name, "Pay head").must().bare(),
+            arg("slab", Text, "Earnings above=amount, such as 10000=200").must().many(),
+            arg("month", Number, "Only for this month, such as 2 for February"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let heads: Vec<_> = c.store.pay_heads(company)?.into_iter().map(|h| (h.id, h.details.name)).collect();
+            let head = pick("pay head", c.text("pay-head"), &heads)?;
+            let month = match c.number("month")? {
+                None => 0,
+                Some(month @ 1..=12) => month as u32,
+                Some(_) => return Err(Error::Validation("Give a month from 1 to 12".into())),
+            };
+            let mut slabs = Vec::new();
+            for value in c.list("slab") {
+                let (above, tax) = pair(value)?;
+                slabs.push((amount(&above)?, amount(&tax)?));
+            }
+            c.store.set_slabs(company, head, month, &slabs)?;
+            done(head, "Slabs saved")
         },
     },
     Command {
@@ -1225,6 +1257,9 @@ fn centre_report(c: &mut Context<'_>) -> Result<Output> {
         row(r.path, r.including_children, RowStyle::Normal);
     }
     row("Not allocated".into(), report.unallocated, RowStyle::Normal);
+    for (name, totals) in report.others {
+        row(format!("Not allocated: {name}"), totals, RowStyle::Normal);
+    }
     row("Total".into(), report.total, RowStyle::Total);
     Ok(Output::Table(table))
 }
@@ -1245,17 +1280,19 @@ fn salary_set(c: &mut Context<'_>) -> Result<Output> {
             value,
             "head",
             &[
-                "amount", "percent", "of", "ceiling", "less", "only-to", "round",
+                "amount", "percent", "slab", "of", "ceiling", "less", "only-to", "round",
             ],
         )?;
         let money = |key: &str| field(&map, key).map(amount).transpose();
         let name = field(&map, "head").unwrap_or_default();
+        let slab = field(&map, "slab").is_some_and(|text| !text.eq_ignore_ascii_case("no"));
         let pay = match (money("amount")?, field(&map, "percent")) {
+            (None, None) if slab => Pay::Slab,
             (Some(amount), None) => Pay::Fixed(amount),
             (None, Some(percent)) => Pay::Percent(crate::gst::parse_percent(percent)?),
             _ => {
                 return Err(Error::Validation(format!(
-                    "Give {name} either an amount or a percent"
+                    "Give {name} an amount, a percent or slab=yes"
                 )))
             }
         };
@@ -1326,12 +1363,15 @@ fn salary_show(c: &mut Context<'_>) -> Result<Output> {
         let (fixed, percent) = match line.pay {
             Pay::Fixed(amount) => (Some(amount), None),
             Pay::Percent(percent) => (None, Some(percent)),
+            Pay::Slab => (None, None),
         };
         table.push(vec![
             name(&line.head_id).into(),
             fixed.into(),
             percent.into(),
-            if percent.is_none() {
+            if line.pay == Pay::Slab {
+                "Slabs".into()
+            } else if percent.is_none() {
                 Cell::Empty
             } else if line.base.is_empty() {
                 "All earnings".into()

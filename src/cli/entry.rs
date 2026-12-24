@@ -37,7 +37,7 @@ const MONEY: [Arg; 14] = [
     arg(
         "discount",
         Text,
-        "Discount or bank charge ledger=amount, settled without money",
+        "Ledger=amount settled without money: a discount, bank charge or TDS receivable",
     )
     .many(),
     arg(

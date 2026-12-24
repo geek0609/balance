@@ -793,8 +793,14 @@ impl Run<'_, '_> {
         for centre in ordered.iter().chain(&orphans) {
             let parent = self.books.centres.get(&key(&centre.parent)).copied();
             self.conn().execute(
-                "INSERT INTO cost_centres(company_id, name, name_key, parent_id) VALUES (?1, ?2, ?3, ?4)",
-                params![self.books.company, centre.name, centre.name.to_lowercase(), parent],
+                "INSERT INTO cost_centres(company_id, name, name_key, parent_id, category) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    self.books.company,
+                    centre.name,
+                    centre.name.to_lowercase(),
+                    parent,
+                    crate::costs::stored_category(self.conn(), self.books.company, &centre.category)?
+                ],
             )?;
             let id = self.conn().last_insert_rowid();
             self.books.centres.insert(key(&centre.name), id);
@@ -2262,8 +2268,16 @@ impl Run<'_, '_> {
             let Some((posting, posted)) = found else {
                 continue;
             };
-            let shared: i64 = shares.iter().map(|(_, share)| share.abs()).sum();
-            if shared > posted.abs() {
+            let mut shared = HashMap::<String, i64>::new();
+            for (centre, share) in shares {
+                if let Some(centre) = self.books.centres.get(&key(centre)) {
+                    let category: String = conn
+                        .prepare_cached("SELECT category FROM cost_centres WHERE id = ?1")?
+                        .query_row([centre], |r| r.get(0))?;
+                    *shared.entry(category).or_default() += share.abs();
+                }
+            }
+            if shared.values().any(|sum| *sum > posted.abs()) {
                 continue;
             }
             used.insert(posting);

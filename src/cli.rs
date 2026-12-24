@@ -9,11 +9,13 @@ use std::{
 };
 
 mod admin;
+mod assets;
 mod books;
 mod currency;
 mod documents;
 pub mod entry;
 pub mod forms;
+mod goods;
 mod gst;
 mod lookup;
 mod office;
@@ -355,7 +357,9 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         vouchers::COMMANDS,
         documents::COMMANDS,
         stock::COMMANDS,
+        goods::COMMANDS,
         office::COMMANDS,
+        assets::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
         taxes::COMMANDS,
@@ -1620,6 +1624,255 @@ mod tests {
         let page = run("invoice print B1 --format html").to_string();
         assert!(page.contains("not eligible to collect tax"), "{page}");
         assert!(!page.contains("18%"), "{page}");
+    }
+
+    #[test]
+    fn assets_are_written_off_sold_and_blocked_for_tax() {
+        let desk = Desk::new("assets");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger create Machinery --under \"Fixed Assets\"");
+        run("ledger create Depreciation --under \"Indirect Expenses\"");
+        run("ledger create \"Written off\" --under \"Fixed Assets\"");
+        run("ledger create \"Asset profit\" --under \"Indirect Incomes\"");
+        run("voucher post --type payment --number P1 --date 2026-04-01 --debit Machinery=150000 --credit Bank=150000");
+        run("asset block Plant --rate 15 --opening 20000 --date 2026-04-01");
+        run("asset create Lathe --ledger Machinery --cost 100000 --used-from 2026-04-01 --rate 10 --expense Depreciation --accumulated \"Written off\" --block Plant");
+        run("asset create Drill --ledger Machinery --cost 50000 --used-from 2026-12-01 --method slm --life 5 --expense Depreciation --accumulated \"Written off\" --block Plant");
+        // Month by month comes to the same as the year in one go.
+        run("asset depreciate --to 2026-04-30");
+        assert_eq!(
+            desk.row(
+                &["asset", "list", "--as-of", "2026-04-30"],
+                "asset",
+                "Lathe"
+            )["written_off"],
+            "821.92"
+        );
+        run("asset depreciate --to 2026-05-31");
+        run("asset depreciate --to 2027-03-31");
+        let row = |name: &str| {
+            desk.row(&["asset", "list", "--as-of", "2027-03-31"], "asset", name)["written_off"]
+                .clone()
+        };
+        assert_eq!(row("Lathe"), "10000.00");
+        // 121 days of 10,000 a year.
+        assert_eq!(row("Drill"), "3315.07");
+        desk.refused(
+            &["asset", "depreciate", "--to", "2027-03-31"],
+            1,
+            "no depreciation left",
+        );
+        let list = run("asset list --as-of 2027-03-31");
+        assert_eq!(list["notes"].as_array().unwrap().len(), 0, "{list}");
+        // Opening 20,000 and the lathe at 15%, the drill at half of it.
+        let tax = run("report tax-depreciation --date 2027-03-31");
+        assert_eq!(tax["rows"][0]["depreciation"], "21750.00", "{tax}");
+        // The second year starts from what is left: 90,000 for 73 of 366 days at 10%.
+        let sale = run("asset sell Lathe --date 2027-06-12 --price 90000 --account Bank --profit-ledger \"Asset profit\"");
+        assert_eq!(sale["profit"], "1795.08", "{sale}");
+        let schedule = desk.row(
+            &[
+                "report",
+                "depreciation",
+                "--from",
+                "2027-04-01",
+                "--to",
+                "2028-03-31",
+            ],
+            "asset",
+            "Lathe",
+        );
+        assert_eq!(
+            (&schedule["for_the_period"], &schedule["closing_value"]),
+            (&json!("1795.08"), &json!("0.00")),
+            "{schedule}"
+        );
+        assert_eq!(
+            desk.row(
+                &["ledger", "list", "--as-of", "2027-06-30"],
+                "name",
+                "Machinery"
+            )["balance"],
+            "50000.00"
+        );
+        desk.refused(&["asset", "remove", "Lathe"], 1, "vouchers first");
+        // Deleting the sale puts the asset back.
+        let id = sale["id"].to_string();
+        desk.ok(&["voucher", "delete", &id]);
+        assert_eq!(
+            desk.row(
+                &["asset", "list", "--as-of", "2027-06-30"],
+                "asset",
+                "Lathe"
+            )["value"],
+            "90000.00"
+        );
+    }
+
+    #[test]
+    fn professional_tax_follows_its_slabs() {
+        let desk = Desk::new("slabs");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger create Wages --under \"Indirect Expenses\"");
+        run("ledger create \"Wages payable\" --under \"Current Liabilities\"");
+        run("ledger create \"PT payable\" --under \"Current Liabilities\"");
+        run("pay-head create Basic --kind earning --ledger Wages");
+        run("pay-head create PT --kind deduction --ledger \"PT payable\"");
+        run("pay-head slabs PT --slab 7500=175 --slab 10000=200");
+        run("pay-head slabs PT --month 2 --slab 7500=175 --slab 10000=300");
+        run("employee create Ravi --code E1 --payable \"Wages payable\" --joined 2026-04-01");
+        run("salary set Ravi --from 2026-04-01 --line \"Basic;amount=20000\" --line \"PT;slab=yes\"");
+        let tax = |month: &str| {
+            run(&format!("payroll run --month {month}"))["salaries"][0]["deductions"].clone()
+        };
+        assert_eq!(tax("2026-04"), "200.00");
+        assert_eq!(tax("2027-02"), "300.00");
+        run("attendance set Ravi --month 2026-05 --days 14");
+        assert_eq!(tax("2026-05"), "175.00");
+        run("attendance set Ravi --month 2026-06 --days 10");
+        assert_eq!(tax("2026-06"), "0.00");
+        assert!(run("salary show Ravi --as-of 2026-05-01")
+            .to_string()
+            .contains("Slabs"));
+    }
+
+    #[test]
+    fn each_cost_category_shares_the_whole_amount() {
+        let desk = Desk::new("categories");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("centre create Shop");
+        run("centre create Bridge --category Projects");
+        run("centre create Piers --under Bridge");
+        let bill = run(
+            "voucher post --type payment --number P1 --date 2026-06-01 --debit Rent=1000 --credit Bank=1000",
+        );
+        let id = bill["id"].to_string();
+        desk.ok(&[
+            "centre",
+            "allocate",
+            &id,
+            "--ledger",
+            "Rent",
+            "--share",
+            "Shop=600",
+            "--share",
+            "Piers=1000",
+        ]);
+        let row =
+            |name: &str| desk.row(&["centre", "report"], "cost_centre", name)["expenses"].clone();
+        assert_eq!(row("Projects: Bridge"), "1000.00");
+        assert_eq!(row("Not allocated"), "400.00");
+        assert_eq!(row("Not allocated: Projects"), "0.00");
+        desk.refused(
+            &[
+                "centre",
+                "allocate",
+                &id,
+                "--ledger",
+                "Rent",
+                "--share",
+                "Bridge=600",
+                "--share",
+                "Piers=600",
+            ],
+            1,
+            "exceed",
+        );
+        desk.refused(
+            &[
+                "centre",
+                "create",
+                "Gate",
+                "--under",
+                "Bridge",
+                "--category",
+                "Regions",
+            ],
+            1,
+            "same category",
+        );
+    }
+
+    #[test]
+    fn goods_move_through_journals_transit_and_batches() {
+        let desk = Desk::new("goods");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("item create Kit --unit Nos");
+        run("godown create Yard");
+        run("batch create Kit --name K1 --expires 2026-07-01");
+        let made = run(
+            r#"stock journal --out "Bolt;qty=20" --in "Kit;qty=2;batch=K1;amount=200" --date 2026-06-01"#,
+        );
+        assert_eq!(made["balances"][0]["after"], "80.000");
+        let old = run("batch list --as-of 2026-07-02 --expiring 30");
+        assert_eq!(
+            (&old["rows"][0]["quantity"], &old["rows"][0]["status"]),
+            (&json!("2"), &json!("Expired")),
+            "{old}"
+        );
+        let list = run("stock journals --from 2026-06-01 --to 2026-06-30");
+        assert_eq!(list["rows"].as_array().unwrap().len(), 2, "{list}");
+        run("stock reverse-journal 1 --reason Mistake --date 2026-06-02");
+        let main = run("godown list")["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|r| {
+                r["godown"]
+                    .as_str()
+                    .or(r["name"].as_str())
+                    .filter(|n| *n != "Yard")
+            })
+            .unwrap()
+            .to_owned();
+        run(&format!(
+            r#"stock dispatch Bolt --qty 30 --from "{main}" --to Yard --number LR1 --reason Refill --date 2026-06-03"#
+        ));
+        assert_eq!(run("stock in-transit")["rows"][0]["on_the_way"], "30");
+        run("stock arrive LR1 --qty 25 --date 2026-06-04");
+        run("stock arrive LR1 --returned --date 2026-06-05");
+        assert_eq!(run("stock in-transit")["rows"].as_array().unwrap().len(), 0);
+        // Orders change, and part of a line can be given up.
+        run(
+            r#"order create --kind sale --party Asha --number O1 --date 2026-06-01 --line "Bolt;qty=10;rate=50""#,
+        );
+        run(r#"order amend O1 --line "Bolt;qty=12" --reason "Asked for more""#);
+        run("order close-line O1 --item Bolt --qty 2 --reason Short --date 2026-06-02");
+        run("order reopen-line O1 --item Bolt --reason Found --date 2026-06-03");
+        let order = run("order show O1").to_string();
+        assert!(order.contains("12"), "{order}");
+        // The customer keeps back tax and hands over a certificate for it.
+        run(r#"ledger create "TDS receivable" --under "Current Assets""#);
+        run(
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-06-06 --line "Bolt;qty=10;rate=100""#,
+        );
+        run(
+            r#"party receive --party Asha --bank Bank --bill S1=1000 --discount "TDS receivable=20" --date 2026-06-07"#,
+        );
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "TDS receivable")["balance"],
+            "20.00"
+        );
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Asha")["balance"],
+            "0.00"
+        );
     }
 
     #[test]

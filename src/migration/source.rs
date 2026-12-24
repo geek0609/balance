@@ -47,6 +47,8 @@ pub struct CompanyInfo {
 #[derive(Debug, Clone, Default)]
 pub struct NamedRecord {
     pub name: String,
+    /// Only cost centres have one.
+    pub category: String,
     pub parent: String,
     pub guid: String,
 }
@@ -207,7 +209,6 @@ pub struct EntryRecord {
     pub party: bool,
     pub bills: Vec<BillRecord>,
     pub costs: Vec<(String, i64)>,
-    pub more_cost_categories: bool,
     pub instruments: Vec<InstrumentRecord>,
     pub hsn: String,
     /// GST rate stated on this entry, in thousandths of a percent.
@@ -752,22 +753,15 @@ fn item(node: Node<'_, '_>, name: String) -> ItemRecord {
     }
 }
 
-fn cost_shares(node: Node<'_, '_>) -> (Vec<(String, i64)>, bool) {
-    let mut lists = children(node, "CATEGORYALLOCATIONS.LIST")
-        .map(|category| {
-            children(category, "COSTCENTREALLOCATIONS.LIST")
-                .map(|share| (text(share, "NAME"), -money(&text(share, "AMOUNT"))))
-                .filter(|(name, amount)| !name.is_empty() && *amount != 0)
-                .collect::<Vec<_>>()
-        })
-        .filter(|shares| !shares.is_empty());
-    let shares = lists.next().unwrap_or_default();
-    let more = lists.next().is_some();
-    (shares, more)
+fn cost_shares(node: Node<'_, '_>) -> Vec<(String, i64)> {
+    children(node, "CATEGORYALLOCATIONS.LIST")
+        .flat_map(|category| children(category, "COSTCENTREALLOCATIONS.LIST"))
+        .map(|share| (text(share, "NAME"), -money(&text(share, "AMOUNT"))))
+        .filter(|(name, amount)| !name.is_empty() && *amount != 0)
+        .collect()
 }
 
 fn entry(node: Node<'_, '_>) -> EntryRecord {
-    let (costs, more_cost_categories) = cost_shares(node);
     EntryRecord {
         ledger: text(node, "LEDGERNAME"),
         amount: -money(&text(node, "AMOUNT")),
@@ -781,8 +775,7 @@ fn entry(node: Node<'_, '_>) -> EntryRecord {
             })
             .filter(|bill| bill.amount != 0)
             .collect(),
-        costs,
-        more_cost_categories,
+        costs: cost_shares(node),
         instruments: children(node, "BANKALLOCATIONS.LIST")
             .map(|bank| InstrumentRecord {
                 amount: -money(&text(bank, "AMOUNT")),
@@ -824,7 +817,7 @@ fn stock(node: Node<'_, '_>, nested_in: Option<usize>, inward: Option<bool>) -> 
     let mut costs = Vec::new();
     let accounts = children(node, "ACCOUNTINGALLOCATIONS.LIST")
         .map(|account| {
-            costs.extend(cost_shares(account).0);
+            costs.extend(cost_shares(account));
             (
                 text(account, "LEDGERNAME"),
                 -money(&text(account, "AMOUNT")),
@@ -1238,6 +1231,7 @@ impl TallyData {
                 if self.new_master(if godown { "godown" } else { "cost centre" }, &name) {
                     let record = NamedRecord {
                         parent: chosen(text(node, "PARENT")),
+                        category: chosen(text(node, "CATEGORY")),
                         guid: text(node, "GUID"),
                         name,
                     };

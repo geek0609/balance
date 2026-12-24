@@ -45,10 +45,11 @@ pub(crate) fn postings(
         }
         if !matches!(
             ledger_category(conn, company, discount.ledger_id)?,
-            Category::Income | Category::Expense
+            Category::Income | Category::Expense | Category::Asset | Category::Liability
         ) {
             return Err(Error::Validation(
-                "Select an income or expense ledger for the discount".into(),
+                "Select an income or expense ledger for the discount, or the ledger for tax deducted by the customer"
+                    .into(),
             ));
         }
         discounted += i128::from(discount.amount);

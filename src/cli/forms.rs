@@ -26,6 +26,11 @@ pub enum Source {
     Quotation,
     Note,
     VoucherType,
+    Asset,
+    TaxBlock,
+    Batch,
+    StockJournal,
+    Dispatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +154,12 @@ fn source(command: &str, arg: &str) -> Source {
         ("into", _) => Source::Company,
         ("type" | "voucher-type", _) => Source::VoucherType,
         ("line", "salary") => Source::PayHead,
+        ("asset", _) => Source::Asset,
+        ("block", _) => Source::TaxBlock,
+        ("batch", _) => Source::Batch,
+        ("journal", "stock") => Source::StockJournal,
+        ("dispatch", _) => Source::Dispatch,
+        ("out" | "in", "stock") => Source::StockItem,
         ("item" | "component" | "line", _) => Source::StockItem,
         ("unit", _) => Source::Unit,
         ("godown" | "from" | "to", _) | ("under", "godown") => Source::Godown,
@@ -184,6 +195,26 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
     }
     Ok(match source {
         Source::Company => names!(store.companies()),
+        Source::Asset => names!(store.assets(company)),
+        Source::TaxBlock => names!(store.tax_blocks(company)),
+        Source::StockJournal => store
+            .stock_journals(company)?
+            .into_iter()
+            .map(|j| (j.id, j.reference))
+            .collect(),
+        Source::Dispatch => references!(store.stock_dispatches(company, None)),
+        Source::Batch => {
+            let mut batches = Vec::new();
+            for item in store.stock_items(company)? {
+                batches.extend(
+                    store
+                        .stock_batches(company, item.id)?
+                        .into_iter()
+                        .map(|b| (b.id, b.name)),
+                );
+            }
+            batches
+        }
         Source::Ledger => names!(store.ledgers(company)),
         Source::AccountGroup => names!(store.account_groups(company)),
         Source::StockItem => names!(store.stock_items(company)),

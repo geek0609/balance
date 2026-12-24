@@ -550,7 +550,7 @@ fn page(make: impl FnOnce(std::path::PathBuf) -> Result<()>) -> Result<Output> {
         .map_err(|error| Error::Validation(format!("Cannot prepare the page: {error}")))
 }
 
-fn by_number(what: &str, wanted: &str, list: &[(i64, String)]) -> Result<i64> {
+pub(super) fn by_number(what: &str, wanted: &str, list: &[(i64, String)]) -> Result<i64> {
     let same: Vec<i64> = list
         .iter()
         .filter(|(_, number)| number.eq_ignore_ascii_case(wanted.trim()))
