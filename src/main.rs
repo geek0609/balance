@@ -1149,27 +1149,55 @@ impl App {
                 return;
             }
         };
-        {
-            for ledger in &ledgers {
-                let group = groups
-                    .iter()
-                    .find(|g| Some(g.id) == ledger.group_id)
-                    .map(|g| g.name.as_str())
-                    .unwrap_or(ledger.category.as_str());
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}  —  {}", ledger.name, group));
-                    if ui
-                        .add_enabled(
+        let search_id = egui::Id::new("ledger-search");
+        let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Find");
+            crate::theme::text_field(ui, &mut search);
+        });
+        let wanted = search.trim().to_lowercase();
+        let group_of = |ledger: &balance::Ledger| {
+            groups
+                .iter()
+                .find(|g| Some(g.id) == ledger.group_id)
+                .map_or(ledger.category.as_str(), |g| g.name.as_str())
+        };
+        let found: Vec<_> = ledgers
+            .iter()
+            .filter(|l| {
+                l.name.to_lowercase().contains(&wanted)
+                    || group_of(l).to_lowercase().contains(&wanted)
+            })
+            .collect();
+        ui.data_mut(|d| d.insert_temp(search_id, search));
+        ui.small(format!("{} of {} ledgers", found.len(), ledgers.len()));
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .id_salt("ledger-list")
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, height, found.len(), |ui, rows| {
+                for ledger in &found[rows] {
+                    ui.horizontal(|ui| {
+                        let edit = ui.add_enabled(
                             self.editing_ledger.is_none(),
                             egui::Button::new("Edit ledger"),
-                        )
-                        .clicked()
-                    {
-                        self.editing_ledger = Some(ledger.id);
-                        self.ledger_edit_name = ledger.name.clone();
-                        self.ledger_edit_group = ledger.group_id;
-                    }
-                });
+                        );
+                        ui.label(&ledger.name);
+                        ui.weak(group_of(ledger));
+                        if edit.clicked() {
+                            self.editing_ledger = Some(ledger.id);
+                            self.ledger_edit_name = ledger.name.clone();
+                            self.ledger_edit_group = ledger.group_id;
+                        }
+                    });
+                }
+            });
+        if let Some(id) = self.editing_ledger {
+            if let Some(ledger) = ledgers.iter().find(|ledger| ledger.id == id) {
+                ui.separator();
+                crate::theme::section(ui, format!("Edit ledger: {}", ledger.name));
+                ui.small("The group must retain the same accounting category; existing reports use the current ledger name and group.");
                 egui::CollapsingHeader::new("Previous ledger names and groups")
                     .id_salt(("ledger-revisions", ledger.id))
                     .show(ui, |ui| {
@@ -1192,13 +1220,6 @@ impl App {
                             }
                         }
                     });
-            }
-        }
-        if let Some(id) = self.editing_ledger {
-            if let Some(ledger) = ledgers.iter().find(|ledger| ledger.id == id) {
-                ui.separator();
-                crate::theme::section(ui, format!("Edit ledger: {}", ledger.name));
-                ui.small("The group must retain the same accounting category; existing reports use the current ledger name and group.");
                 ui.horizontal(|ui| {
                     ui.label("Name");
                     crate::theme::text_field(ui, &mut self.ledger_edit_name);
@@ -1734,7 +1755,7 @@ impl App {
         });
         let mut remove = None;
         for (index, line) in self.lines.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{}.", index + 1));
                 egui::ComboBox::from_id_salt(("voucher-ledger", index))
                     .selected_text(
@@ -3615,7 +3636,8 @@ impl App {
                 return;
             }
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().combo_width = 100.0;
             ui.add_enabled_ui(!from_note, |ui| {
                 egui::ComboBox::from_label("Type")
                     .selected_text(self.invoice_kind.as_str())
@@ -3626,11 +3648,17 @@ impl App {
                     });
             });
             ui.label("Date");
-            ui.add(egui::TextEdit::singleline(&mut self.invoice_date).hint_text("YYYY-MM-DD"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.invoice_date)
+                    .hint_text("YYYY-MM-DD")
+                    .desired_width(100.0),
+            );
             if self.invoice_bill_splits.is_empty() {
                 ui.label("Due date (optional)");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.invoice_due_date).hint_text("YYYY-MM-DD"),
+                    egui::TextEdit::singleline(&mut self.invoice_due_date)
+                        .hint_text("YYYY-MM-DD")
+                        .desired_width(100.0),
                 );
                 ui.label("or credit days");
                 ui.add(
@@ -3856,7 +3884,8 @@ impl App {
         let mut remove = None;
         let document_trade = self.invoice_trade;
         for (index, line) in self.invoice_lines.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().combo_width = 130.0;
                 if let Some((_, reference)) = &line.stock_note_line {
                     ui.label(reference);
                 } else {
