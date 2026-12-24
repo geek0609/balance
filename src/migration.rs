@@ -423,6 +423,7 @@ impl Books<'_> {
                 taxable: item.amount.abs(),
                 taxability: taxability(&item.taxability).into(),
                 rate: item.gst_rate.unwrap_or(0),
+                cess: item.cess_rate.unwrap_or(0),
                 ..Default::default()
             });
         }

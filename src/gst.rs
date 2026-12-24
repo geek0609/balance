@@ -114,12 +114,20 @@ pub fn spread_tax(lines: &mut [GstLine], tax: TaxTotals) {
             line.rate = rate;
         }
     }
-    let weights: Vec<i128> = lines
+    let by_rate: Vec<i128> = lines
         .iter()
         .map(|l| i128::from(l.taxable) * i128::from(l.rate))
         .collect();
-    let total: i128 = weights.iter().sum();
-    let share = |amount: i64| -> Vec<i64> {
+    // Until now the cess of a line holds its rate, when that is known.
+    let mut by_cess: Vec<i128> = lines
+        .iter()
+        .map(|l| i128::from(l.taxable) * i128::from(l.cess))
+        .collect();
+    if by_cess.iter().sum::<i128>() == 0 {
+        by_cess.clone_from(&by_rate);
+    }
+    let share = |amount: i64, weights: &[i128]| -> Vec<i64> {
+        let total: i128 = weights.iter().sum();
         let mut out = vec![0; weights.len()];
         if total == 0 {
             if let Some(slot) = out.first_mut() {
@@ -128,7 +136,7 @@ pub fn spread_tax(lines: &mut [GstLine], tax: TaxTotals) {
             return out;
         }
         let (mut running, mut given) = (0_i128, 0_i64);
-        for (slot, weight) in out.iter_mut().zip(&weights) {
+        for (slot, weight) in out.iter_mut().zip(weights) {
             running += weight;
             let upto = (i128::from(amount) * running * 2 + total) / (total * 2);
             *slot = upto as i64 - given;
@@ -137,10 +145,10 @@ pub fn spread_tax(lines: &mut [GstLine], tax: TaxTotals) {
         out
     };
     let shares = [
-        share(tax.cgst),
-        share(tax.sgst),
-        share(tax.igst),
-        share(tax.cess),
+        share(tax.cgst, &by_rate),
+        share(tax.sgst, &by_rate),
+        share(tax.igst, &by_rate),
+        share(tax.cess, &by_cess),
     ];
     for (index, line) in lines.iter_mut().enumerate() {
         line.cgst = shares[0][index];
@@ -219,5 +227,17 @@ mod tests {
             [mixed[0].igst, mixed[1].igst, mixed[2].igst],
             [500, 0, 1800]
         );
+        // Cess goes to the goods it is charged on.
+        let mut cars = vec![line(10_000, 28_000), line(10_000, 28_000)];
+        cars[1].cess = 22_000;
+        spread_tax(
+            &mut cars,
+            TaxTotals {
+                igst: 5600,
+                cess: 2200,
+                ..Default::default()
+            },
+        );
+        assert_eq!([cars[0].cess, cars[1].cess], [0, 2200]);
     }
 }

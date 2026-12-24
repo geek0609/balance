@@ -159,6 +159,48 @@ pub fn common_sections(ledger_id: i64) -> Vec<Section> {
     ]
 }
 
+/// Common kinds of sales on which the seller collects tax, as published for
+/// sales from 1 April 2026.
+pub fn common_collections(ledger_id: i64) -> Vec<Section> {
+    let section = |name: &str, code: &str, rate, single_limit| Section {
+        id: 0,
+        name: name.into(),
+        collected: true,
+        code_individual: code.into(),
+        code_other: code.into(),
+        rate_individual: rate,
+        rate_other: rate,
+        rate_no_pan: 5_000,
+        single_limit,
+        month_limit: None,
+        year_limit: None,
+        excess_only: false,
+        ledger_id,
+    };
+    let mut all: Vec<Section> = [
+        ("Sale of alcoholic liquor", "1068"),
+        ("Sale of tendu leaves", "1069"),
+        ("Sale of timber under a forest lease", "1070"),
+        ("Sale of other timber", "1071"),
+        ("Sale of other forest produce", "1072"),
+        ("Sale of scrap", "1073"),
+        ("Sale of coal, lignite or iron ore", "1074"),
+        ("Lease of a parking lot", "1090"),
+        ("Lease of a toll plaza", "1091"),
+        ("Lease of a mine or quarry", "1092"),
+    ]
+    .into_iter()
+    .map(|(name, code)| section(name, code, 2_000, None))
+    .collect();
+    all.push(section(
+        "Sale of a motor vehicle",
+        "1075",
+        1_000,
+        Some(100_000_000),
+    ));
+    all
+}
+
 fn valid_pan(pan: &str) -> bool {
     pan.len() == 10
         && pan.bytes().enumerate().all(|(index, b)| match index {
@@ -723,6 +765,18 @@ pub(crate) fn is_tax_ledger(conn: &Connection, company: i64, ledger: i64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tax_on_a_vehicle_starts_above_ten_lakh() {
+        let all = common_collections(1);
+        let car = all.iter().find(|s| s.code_other == "1075").unwrap();
+        assert_eq!(newly_taxed(car, 100_000_000, (0, 0), (0, 0)), 0);
+        assert_eq!(newly_taxed(car, 100_000_100, (0, 0), (0, 0)), 100_000_100);
+        let mut codes: Vec<_> = all.iter().map(|s| &s.code_other).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+    }
 
     #[test]
     fn limits_rates_and_deposits() {

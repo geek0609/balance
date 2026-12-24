@@ -5,7 +5,7 @@ use crate::{
     gst::{format_percent, parse_percent},
     inventory::InvoiceKind,
     tables::{ColumnKind as Column, ReportTable},
-    tds::{common_sections, Deduction, Section},
+    tds::{common_collections, common_sections, Deduction, Section},
     Error, Result, VoucherKind,
 };
 use serde_json::json;
@@ -15,14 +15,20 @@ const LIMIT: &str = "Amount, or none";
 pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "tds setup",
-        about: "Add the common TDS sections for payments from April 2026. Check the rates and limits before using them",
+        about: "Add the common TDS and TCS sections for bills from April 2026. Check the rates and limits before using them",
         writes: true,
-        args: &[arg("ledger", Name, "Liability ledger the tax is owed on, such as TDS Payable").must()],
+        args: &[
+            arg("ledger", Name, "Liability ledger the tax is owed on, such as TDS Payable").must(),
+            arg("tcs-ledger", Name, "Liability ledger for tax collected from customers. Adds the TCS sections too"),
+        ],
         run: |c| {
             let company = c.company()?;
             let ledger = c.ledger(company, "ledger")?;
             let known = c.store.tds_sections(company)?;
             let mut sections = common_sections(ledger);
+            if c.optional("tcs-ledger").is_some() {
+                sections.extend(common_collections(c.ledger(company, "tcs-ledger")?));
+            }
             sections.retain(|s| !known.iter().any(|k| k.name.eq_ignore_ascii_case(&s.name)));
             c.store.save_tds_sections(company, &sections)?;
             Ok(Output::Value(json!({
