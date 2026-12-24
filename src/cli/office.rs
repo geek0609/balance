@@ -35,17 +35,21 @@ const EMPLOYEE: Arg = arg("employee", Name, "Employee code or name").must();
 pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "bank import",
-        about: "Import a CSV or Excel statement downloaded from a bank and match it with the books",
+        about: "Import a CSV, Excel or PDF statement downloaded from a bank and match it with the books",
         writes: true,
         args: &[
             BANK,
-            arg("file", File, "CSV or Excel statement").must(),
+            arg("file", File, "CSV, Excel or PDF statement").must(),
+            arg("pdf-password", Secret, "Password of a PDF statement"),
             arg("no-match", Flag, "Only import"),
         ],
         run: |c| {
             let company = c.company()?;
             let bank = c.ledger(company, "bank")?;
-            let bytes = read_input(c.text("file"))?;
+            let mut bytes = read_input(c.text("file"))?;
+            if crate::pdf::is_pdf(&bytes) {
+                bytes = crate::pdf::statement(&bytes, c.given_exactly("pdf-password").unwrap_or_default())?;
+            }
             let result = c.store.import_statement(company, bank, &bytes)?;
             let (matched, left) = if c.flag("no-match") {
                 (0, Vec::new())

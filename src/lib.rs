@@ -63,6 +63,7 @@ pub mod party_money;
 pub mod payroll;
 pub mod payroll_payments;
 pub mod payroll_returns;
+pub mod pdf;
 pub mod periods;
 pub mod pricing;
 pub mod print_setup;

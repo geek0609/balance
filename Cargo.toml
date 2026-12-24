@@ -26,6 +26,7 @@ argon2 = "0.5"
 getrandom = "0.3"
 qrcodegen = "1.8"
 calamine = { version = "0.40.0", features = ["chrono"] }
+pdf-extract = "0.12.1"
 
 # Dependencies are built once, so optimise them: SQLite, password hashing and
 # XML make the test suite several times slower otherwise.

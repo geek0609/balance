@@ -51,7 +51,7 @@ pub(crate) fn bank_date(text: &str) -> Option<String> {
 }
 
 /// "1,234.50", "1,234.50 Dr", "(1,234.50)" or "-1234.5" in hundredths.
-fn bank_amount(text: &str) -> Option<i64> {
+pub(crate) fn bank_amount(text: &str) -> Option<i64> {
     let lower = text.trim().to_lowercase().replace([',', '₹', ' '], "");
     if lower.is_empty() || lower == "-" {
         return Some(0);
@@ -72,18 +72,18 @@ fn bank_amount(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-struct Columns {
-    date: usize,
-    text: usize,
-    reference: Option<usize>,
-    amount: Option<usize>,
-    side: Option<usize>,
-    out: Option<usize>,
-    into: Option<usize>,
-    balance: Option<usize>,
+pub(crate) struct Columns {
+    pub date: usize,
+    pub text: usize,
+    pub reference: Option<usize>,
+    pub amount: Option<usize>,
+    pub side: Option<usize>,
+    pub out: Option<usize>,
+    pub into: Option<usize>,
+    pub balance: Option<usize>,
 }
 
-fn columns(row: &csv::StringRecord) -> Option<Columns> {
+pub(crate) fn columns(row: &csv::StringRecord) -> Option<Columns> {
     let names: Vec<String> = row
         .iter()
         .map(|name| {
