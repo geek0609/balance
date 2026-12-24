@@ -1457,6 +1457,10 @@ impl Run<'_, '_> {
         let mut changed = 0;
         for index in order {
             let v = voucher(index);
+            // Attendance is copied with the employees.
+            if !v.attendance.is_empty() && !v.cancelled && !v.optional {
+                continue;
+            }
             let (base, type_id) = self
                 .books
                 .types
@@ -2711,6 +2715,9 @@ mod tests {
         let person = |name: &str, lines: String| {
             format!("<EMPLOYEEENTRIES.LIST><EMPLOYEENAME>{name}</EMPLOYEENAME>{lines}</EMPLOYEEENTRIES.LIST>")
         };
+        let away = |date: &str, name: &str, kind: &str, days: &str| {
+            format!("<TALLYMESSAGE><VOUCHER VCHTYPE=\"Attendance\"><GUID>away-{date}</GUID><DATE>{date}</DATE><VOUCHERTYPENAME>Attendance</VOUCHERTYPENAME><VOUCHERNUMBER>1</VOUCHERNUMBER><ATTENDANCEENTRIES.LIST><NAME>{name}</NAME><ATTENDANCETYPE>{kind}</ATTENDANCETYPE><ATTDTYPETIMEVALUE>{days}</ATTDTYPETIMEVALUE></ATTENDANCEENTRIES.LIST></VOUCHER></TALLYMESSAGE>")
+        };
         let line = |name: &str, amount: i64| {
             format!(
                 "<NAME>{name}</NAME><ISTRANSACTION>Yes</ISTRANSACTION><AMOUNT>{amount}</AMOUNT>"
@@ -2739,6 +2746,10 @@ mod tests {
                 person("Meera", pay("Basic", -30_000) + &pay("PF", 1_800) + &pay("TDS on Salary", 1_200)),
                 person("Ravi", pay("Basic", -20_000))
             ),
+            "<TALLYMESSAGE><ATTENDANCETYPE NAME=\"Absent\"><ATTENDANCEPRODUCTIONTYPE>Leave without Pay</ATTENDANCEPRODUCTIONTYPE><ATTENDANCEPERIOD>Days</ATTENDANCEPERIOD></ATTENDANCETYPE></TALLYMESSAGE>".to_owned(),
+            away("20260505", "Meera", "Absent", "2 Days"),
+            away("20260520", "Meera", "Absent", "0.5 Days"),
+            away("20260531", "Ravi", "Pieces", "40 Nos"),
             "</DATA></BODY></ENVELOPE>".to_owned(),
         ]
         .concat();
@@ -2821,7 +2832,20 @@ mod tests {
             .into_iter()
             .map(|e| e.name)
             .collect();
-        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert_eq!(refused.len(), 5, "{refused:?}");
+        let days: Vec<(i64, String, i64, i64)> = store
+            .conn
+            .prepare("SELECT employee_id, month, paid_days, of_days FROM attendance")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            days,
+            [(meera.id, "2026-05".into(), 2850, 3100)],
+            "two and a half days of leave without pay"
+        );
         let again = run(&mut store, &data, Target::Existing(company));
         assert!(store
             .migration_counts(again)

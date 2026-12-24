@@ -20,6 +20,8 @@ pub struct TallyData {
     pub items: Vec<ItemRecord>,
     pub vouchers: Vec<VoucherRecord>,
     pub employees: Vec<EmployeeRecord>,
+    /// Attendance types by lower-case name, with their kind and unit.
+    pub attendance_types: std::collections::HashMap<String, (String, String)>,
     pub budgets: Vec<BudgetRecord>,
     /// Closing balances reported by Tally, debit positive, used for checking.
     pub ledger_closings: Vec<(String, i64)>,
@@ -47,6 +49,14 @@ pub struct CompanyInfo {
 }
 
 /// An amount of a pay head, debit positive.
+#[derive(Debug, Clone, Default)]
+pub struct AttendanceRecord {
+    pub employee: String,
+    pub kind: String,
+    /// In hundredths.
+    pub value: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PayRecord {
     pub employee: String,
@@ -172,6 +182,9 @@ pub struct LedgerRecord {
     pub pay_type: String,
     pub pay_statute: String,
     pub pay_period: String,
+    /// The attendance the pay follows, and out of how many days in hundredths.
+    pub pay_attendance: String,
+    pub pay_days: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -322,6 +335,8 @@ pub struct VoucherRecord {
     pub optional: bool,
     /// What a payroll voucher pays each employee.
     pub pays: Vec<PayRecord>,
+    /// What an attendance voucher records.
+    pub attendance: Vec<AttendanceRecord>,
     pub entries: Vec<EntryRecord>,
     pub items: Vec<StockRecord>,
     pub gstin: String,
@@ -756,6 +771,8 @@ fn ledger(node: Node<'_, '_>, name: String) -> LedgerRecord {
         },
         pay_statute: chosen(text(node, "PAYSTATTYPE")),
         pay_period: chosen(text(node, "CALCULATIONPERIOD")),
+        pay_attendance: chosen(text(node, "ATTENDANCETYPE")),
+        pay_days: money(&text(node, "CALCULATIONBASIS")),
         name,
     }
 }
@@ -1174,6 +1191,14 @@ fn voucher(node: Node<'_, '_>) -> Result<VoucherRecord> {
         cancelled: yes(node, "ISCANCELLED"),
         optional: yes(node, "ISOPTIONAL"),
         pays,
+        attendance: children(node, "ATTENDANCEENTRIES.LIST")
+            .filter(|line| !text(*line, "ATTDTYPETIMEVALUE").is_empty())
+            .map(|line| AttendanceRecord {
+                employee: text(line, "NAME"),
+                kind: text(line, "ATTENDANCETYPE"),
+                value: money(&text(line, "ATTDTYPETIMEVALUE")),
+            })
+            .collect(),
         entries,
         items,
         gstin: text(node, "PARTYGSTIN"),
@@ -1419,6 +1444,15 @@ impl TallyData {
                 if self.new_master("budget", &name) {
                     self.budgets.push(budget(node, name));
                 }
+            }
+            "ATTENDANCETYPE" => {
+                self.attendance_types.insert(
+                    name.to_lowercase(),
+                    (
+                        text(node, "ATTENDANCEPRODUCTIONTYPE").to_lowercase(),
+                        text(node, "ATTENDANCEPERIOD").to_lowercase(),
+                    ),
+                );
             }
             "GODOWN" | "COSTCENTRE" => {
                 let godown = tag == "GODOWN";

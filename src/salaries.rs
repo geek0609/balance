@@ -424,7 +424,7 @@ impl Store {
 
     /// Days paid in a month, in hundredths so that half days fit.
     pub fn set_attendance(
-        &mut self,
+        &self,
         company: i64,
         employee: i64,
         month: &str,

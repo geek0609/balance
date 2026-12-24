@@ -347,9 +347,12 @@ fn migrate(c: &mut Context<'_>) -> Result<Output> {
     let checks = c.store.migration_checks(run)?;
     let differ = checks.iter().filter(|x| x.tally != x.books).count();
     let failed: usize = counts.iter().map(|n| n.failed).sum();
+    let listed = c.store.migration_exceptions(run)?.len();
     Ok(Output::Value(json!({
         "id": run,
-        "message": if differ + failed == 0 {
+        "message": if differ + failed == 0 && listed > 0 {
+            format!("Copied and every balance agrees, but {listed} things need a look. See tally exceptions")
+        } else if differ + failed == 0 {
             "Copied. Every record and balance agrees".to_owned()
         } else {
             format!("Copied with {failed} records refused and {differ} balances different. See tally exceptions and tally checks")
@@ -358,6 +361,7 @@ fn migrate(c: &mut Context<'_>) -> Result<Output> {
         "already_here": counts.iter().map(|n| n.present).sum::<usize>(),
         "kept_unposted": counts.iter().map(|n| n.retained).sum::<usize>(),
         "refused": failed,
+        "to_look_at": listed,
         "balances_checked": checks.len(),
         "balances_different": differ,
     })))

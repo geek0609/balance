@@ -1,8 +1,13 @@
 # Roadmap
 
-1. Define accounting workflows and data import requirements using sample data.
-2. Build a Windows accounting foundation: companies, ledgers, balanced vouchers, and basic reports.
-3. Implement import of a verified export format with explicit unsupported-field handling.
-4. Expand iteratively into inventory, invoicing, tax, reporting, and integrations as requirements are verified.
+The README lists what works today. These are the known gaps on the way to
+replacing Tally for daily work.
 
-Use disposable sample data while the project is under development.
+1. Check a move from Tally against the books of real companies, with payroll and several years.
+2. Check the GST, e-invoice, e-way bill, provident fund and ESI files on the government portals.
+3. Copy job work orders from Tally.
+4. File directly with the e-invoice and e-way bill portals.
+5. Make the quarterly TDS and TCS return file.
+6. Read scanned bank statements.
+7. Cancel out amounts between companies in combined reports.
+8. Let several people work in the same books over a network.

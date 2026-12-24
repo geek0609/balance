@@ -9,9 +9,11 @@ use crate::{
     held::Scenario,
     payroll::{write_employee, write_pay_head, EmployeeDraft, PayHeadDraft, PayHeadKind},
     payroll_returns::{EmployeeDetails, HeadUse},
+    salaries::month_days,
     Category, Error, Result,
 };
-use rusqlite::params;
+use chrono::Datelike;
+use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,7 +89,117 @@ impl Run<'_, '_> {
         if self.data.employees.is_empty() {
             return Ok(());
         }
-        self.employees(&heads)
+        self.employees(&heads)?;
+        self.attendance()
+    }
+
+    /// Days paid by month. Leave without pay is taken off the month, and
+    /// otherwise the days present are paid.
+    fn attendance(&mut self) -> Result<()> {
+        let (store, company, data) = (self.store, self.books.company, self.data);
+        let people: HashMap<String, i64> = store
+            .employees(company)?
+            .into_iter()
+            .map(|e| (key(&e.details.name), e.id))
+            .collect();
+        let unpaid = |kind: &str| {
+            let (kind, unit) = data.attendance_types.get(&kind.to_lowercase())?;
+            if !unit.is_empty() && !unit.starts_with("day") {
+                None
+            } else if kind.contains("without pay") {
+                Some(true)
+            } else if kind.contains("with pay") {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        // Pay can follow either kind when both are recorded.
+        let followed: HashSet<bool> = data
+            .ledgers
+            .iter()
+            .filter_map(|ledger| unpaid(&ledger.pay_attendance))
+            .collect();
+        let basis = data.ledgers.iter().map(|l| l.pay_days).max().unwrap_or(0);
+        let mut months: BTreeMap<(String, String), [Option<i64>; 2]> = BTreeMap::new();
+        for voucher in &data.vouchers {
+            if voucher.cancelled || voucher.optional {
+                continue;
+            }
+            let mut left = Vec::new();
+            for line in &voucher.attendance {
+                match unpaid(&line.kind) {
+                    Some(unpaid) => {
+                        let month = voucher.date.chars().take(7).collect();
+                        let days = months.entry((line.employee.clone(), month)).or_default();
+                        *days[usize::from(unpaid)].get_or_insert(0) += line.value;
+                    }
+                    None => left.push(format!("{} of {}", line.kind, line.employee)),
+                }
+            }
+            if !left.is_empty() {
+                self.exceptions.push((
+                    "Not imported",
+                    format!("{} {}", voucher.voucher_type, voucher.number),
+                    Some(voucher.date.clone()),
+                    format!(
+                        "Only days with or without pay are kept: {}",
+                        left.join(", ")
+                    ),
+                    voucher.xml.clone(),
+                ));
+            }
+        }
+        let (mut added, mut failed) = (0, 0);
+        for ((name, month), [present, away]) in &months {
+            let label = format!("Attendance of {name} in {month}");
+            let Some(employee) = people.get(&key(name)).copied() else {
+                failed += 1;
+                self.except("Not imported", label, "There is no such employee", "");
+                continue;
+            };
+            let (_, last) = month_days(month)?;
+            let of = if basis > 0 {
+                basis
+            } else {
+                i64::from(last.day()) * 100
+            };
+            let paid = match (present, away) {
+                (Some(present), away) if away.is_none() || followed == HashSet::from([false]) => {
+                    *present
+                }
+                (_, away) => of - away.unwrap_or(0),
+            };
+            let saved: Option<(i64, i64)> = self
+                .books
+                .conn
+                .query_row(
+                    "SELECT paid_days, of_days FROM attendance WHERE employee_id = ?1 AND month = ?2",
+                    params![employee, month],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some(saved) = saved {
+                if saved != (paid, of) {
+                    self.except(
+                        "Note",
+                        label,
+                        "The attendance in these books differs and was kept",
+                        "",
+                    );
+                }
+                continue;
+            }
+            let result = store.set_attendance(company, employee, month, paid, Some(of));
+            match self.tried(label, result)? {
+                Some(()) => added += 1,
+                None => failed += 1,
+            }
+        }
+        if !months.is_empty() {
+            self.count("Attendance", months.len(), added, failed);
+        }
+        Ok(())
     }
 
     fn pay_heads(&mut self) -> Result<HashMap<String, Head>> {
