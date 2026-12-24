@@ -1003,8 +1003,9 @@ pub(crate) fn check_invoice_references(
                 THEN COALESCE(b.reference, i.bill_reference, v.reference) END
          FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
          LEFT JOIN invoice_bill_splits b ON b.invoice_id = i.id
+         LEFT JOIN opening_bills o ON o.invoice_id = i.id
          WHERE i.company_id = ?1 AND i.kind = ?2 AND i.party_ledger_id = ?3
-               AND (?4 IS NULL OR i.id != ?4) AND v.date BETWEEN ?5 AND ?6",
+               AND (?4 IS NULL OR i.id != ?4) AND COALESCE(o.original_date, v.date) BETWEEN ?5 AND ?6",
     )?;
     let key = reference.to_lowercase();
     let bill_keys: HashSet<_> = bill_references

@@ -662,6 +662,10 @@ pub struct ImportCounts {
 fn normalized(value: &str) -> String {
     value.trim().to_lowercase()
 }
+/// A reference as part of a key that is unique within a financial year.
+fn in_year(reference: &str, year_start: &str) -> String {
+    format!("{}\n{year_start}", normalized(reference))
+}
 fn local_name<'a>(node: Node<'_, 'a>) -> &'a str {
     node.tag_name().name()
 }
@@ -3273,6 +3277,7 @@ fn preview_funding_applications(
     conn: &Connection,
     plan: &mut ImportPlan,
     bill_references: &mut HashSet<ReferenceKey>,
+    year_start: &dyn Fn(&str) -> Result<String>,
 ) -> Result<NamedFundingIndex> {
     let mut advances = read_named_funding(conn, plan.company_id)?;
     if let Some(opening) = plan.opening_date.as_deref() {
@@ -3397,7 +3402,8 @@ fn preview_funding_applications(
         let party = normalized(&invoice.party);
         let mut reference = prefix.clone();
         let mut suffix = 2;
-        while !bill_references.insert((kind.clone(), party.clone(), normalized(&reference))) {
+        let year = year_start(&invoice.date)?;
+        while !bill_references.insert((kind.clone(), party.clone(), in_year(&reference, &year))) {
             reference = format!("{prefix} {suffix}");
             suffix += 1;
         }
@@ -3597,7 +3603,14 @@ fn resolve_imported_bill_allocations(
             .ok_or_else(|| {
                 Error::Validation(format!("Bill {} is missing", allocation.reference))
             })?;
-        let [(target, reference, due_date, original_date)] = candidates.as_slice() else {
+        let mut meant = candidates.iter().filter(|(target, ..)| {
+            allocation
+                .existing_target
+                .is_none_or(|expected| expected == *target)
+        });
+        let (Some((target, reference, due_date, original_date)), None) =
+            (meant.next(), meant.next())
+        else {
             return Err(changed());
         };
         if reference != &allocation.reference
@@ -5347,15 +5360,21 @@ impl Store {
                 (None, Arc::clone(&known_units[&unit_key(&item.unit)])),
             )
         }));
+        // Numbers can start again every financial year.
+        let year_start = |date: &str| -> Result<String> {
+            Ok(crate::reports::year_of(&self.conn, company_id, date)?.from)
+        };
         let mut invoice_references = HashSet::<(String, String, String)>::new();
         let mut bill_references = HashSet::<(String, String, String)>::new();
         {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT i.kind, l.name, v.reference,
                         CASE WHEN EXISTS(SELECT 1 FROM postings p WHERE p.voucher_id = v.id)
-                             THEN COALESCE(b.reference, i.bill_reference, v.reference) END
+                             THEN COALESCE(b.reference, i.bill_reference, v.reference) END,
+                        COALESCE(o.original_date, v.date)
                  FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
                  LEFT JOIN invoice_bill_splits b ON b.invoice_id = i.id
+                 LEFT JOIN opening_bills o ON o.invoice_id = i.id
                  JOIN ledgers l ON l.id = i.party_ledger_id WHERE i.company_id = ?1",
             )?;
             for row in stmt.query_map([company_id], |r| {
@@ -5364,14 +5383,20 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })? {
-                let (kind, party, reference, bill_reference) = row?;
+                let (kind, party, reference, bill_reference, date) = row?;
+                let year = year_start(&date)?;
                 let kind = normalized(&kind);
                 let party = normalized(&party);
-                invoice_references.insert((kind.clone(), party.clone(), normalized(&reference)));
+                invoice_references.insert((
+                    kind.clone(),
+                    party.clone(),
+                    in_year(&reference, &year),
+                ));
                 if let Some(bill_reference) = bill_reference {
-                    bill_references.insert((kind, party, normalized(&bill_reference)));
+                    bill_references.insert((kind, party, in_year(&bill_reference, &year)));
                 }
             }
         }
@@ -5385,7 +5410,7 @@ impl Store {
                 let key = (
                     normalized(bill.kind.as_str()),
                     normalized(&account.name),
-                    normalized(&bill.reference),
+                    in_year(&bill.reference, &year_start(&bill.original_date)?),
                 );
                 let new_document = invoice_references.insert(key.clone());
                 let new_bill = bill_references.insert(key);
@@ -5750,10 +5775,11 @@ impl Store {
                         )) {
                             plan.issues.push(format!("{label}: a voucher with the same type, date and number already exists"));
                         }
+                        let year = year_start(&invoice.date)?;
                         if !invoice_references.insert((
                             normalized(invoice.kind.as_str()),
                             normalized(&invoice.party),
-                            normalized(&invoice.reference),
+                            in_year(&invoice.reference, &year),
                         )) {
                             plan.issues.push(format!("{label}: an invoice with the same type, party and reference already exists"));
                         }
@@ -5761,7 +5787,7 @@ impl Store {
                             if !bill_references.insert((
                                 normalized(invoice.kind.as_str()),
                                 normalized(&invoice.party),
-                                normalized(&bill.reference),
+                                in_year(&bill.reference, &year),
                             )) {
                                 plan.issues.push(format!(
                                     "{label}: bill reference {} already exists for this party and type",
@@ -6001,7 +6027,7 @@ impl Store {
             || plan.note_credit_count() > 0
             || plan.settlement_count() > 0
         {
-            preview_funding_applications(&self.conn, &mut plan, &mut bill_references)?
+            preview_funding_applications(&self.conn, &mut plan, &mut bill_references, &year_start)?
         } else {
             HashMap::new()
         };
@@ -6104,28 +6130,29 @@ impl Store {
                         invoice_key.1.clone(),
                         normalized(&reference),
                     );
-                    if invoice_balances
-                        .insert(
-                            key,
-                            PreviewBill {
-                                target: Some(BillSettlementTarget {
-                                    invoice_id: invoice.id,
-                                    split_id,
-                                }),
-                                invoice_key: invoice_key.clone(),
-                                invoice_date,
-                                original_date,
-                                due_date: due_date.as_deref().map(parse_date).transpose()?,
-                                reference,
-                                outstanding,
-                                latest_reversal,
-                            },
-                        )
-                        .is_some()
-                    {
-                        plan.issues
-                            .push("Existing bill references are ambiguous".into());
+                    // A name used again in a later year means the bill still open.
+                    if invoice_balances.get(&key).is_some_and(|other| {
+                        (other.outstanding == 0, other.original_date)
+                            <= (outstanding == 0, original_date)
+                    }) {
+                        continue;
                     }
+                    invoice_balances.insert(
+                        key,
+                        PreviewBill {
+                            target: Some(BillSettlementTarget {
+                                invoice_id: invoice.id,
+                                split_id,
+                            }),
+                            invoice_key: invoice_key.clone(),
+                            invoice_date,
+                            original_date,
+                            due_date: due_date.as_deref().map(parse_date).transpose()?,
+                            reference,
+                            outstanding,
+                            latest_reversal,
+                        },
+                    );
                 }
             }
             for invoice in &plan.invoices {

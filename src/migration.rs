@@ -28,6 +28,7 @@ use std::{
 mod canonical;
 mod people;
 pub mod source;
+mod years;
 use canonical::Header;
 pub use source::TallyData;
 use source::{LedgerRecord, RateRecord, VoucherRecord};
@@ -1374,7 +1375,7 @@ impl Run<'_, '_> {
             }
         }
         let mut numbers = HashSet::<(&'static str, String, String)>::new();
-        let mut documents = HashSet::<(bool, String, String)>::new();
+        let mut documents = HashSet::<(bool, String, String, String)>::new();
         {
             let mut stmt = self.conn().prepare_cached(
                 "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1",
@@ -1402,7 +1403,8 @@ impl Run<'_, '_> {
                 }
             }
             let mut stmt = self.conn().prepare_cached(
-                "SELECT i.kind, l.name, v.reference FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
+                "SELECT i.kind, l.name, v.reference, COALESCE(o.original_date, v.date) FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
+                 LEFT JOIN opening_bills o ON o.invoice_id = i.id
                  JOIN ledgers l ON l.id = i.party_ledger_id WHERE i.company_id = ?1",
             )?;
             for row in stmt.query_map([company], |r| {
@@ -1410,16 +1412,24 @@ impl Run<'_, '_> {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })? {
-                let (kind, party, number) = row?;
-                documents.insert((kind == "Sale", key(&party), key(&number)));
+                let (kind, party, number, date) = row?;
+                documents.insert((
+                    kind == "Sale",
+                    key(&party),
+                    key(&number),
+                    financial_year(&date),
+                ));
             }
         }
 
         let data = self.data;
         let mut order: Vec<usize> = (0..data.vouchers.len()).collect();
         order.sort_by(|a, b| data.vouchers[*a].date.cmp(&data.vouchers[*b].date));
+        let (copies, years) = self.mark_years(&order, &known)?;
+        let voucher = |index: usize| copies.get(&index).unwrap_or(&data.vouchers[index]);
         let mut plan = Vec::<Planned>::new();
         let mut counts = Vec::<MigrationCount>::new();
         let slot = |counts: &mut Vec<MigrationCount>, base: Base| -> usize {
@@ -1445,7 +1455,7 @@ impl Run<'_, '_> {
         let mut tracked = HashSet::new();
         let mut changed = 0;
         for index in order {
-            let v = &data.vouchers[index];
+            let v = voucher(index);
             let (base, type_id) = self
                 .books
                 .types
@@ -1516,7 +1526,12 @@ impl Run<'_, '_> {
                 loop {
                     let taken = numbers.contains(&(kind, v.date.clone(), key(&number)))
                         || (matches!(base, Base::Sales | Base::Purchase)
-                            && documents.contains(&(sale, party.clone(), key(&number))));
+                            && documents.contains(&(
+                                sale,
+                                party.clone(),
+                                key(&number),
+                                year.clone(),
+                            )));
                     if !taken {
                         break;
                     }
@@ -1531,7 +1546,7 @@ impl Run<'_, '_> {
                 }
                 numbers.insert((kind, v.date.clone(), key(&number)));
                 if matches!(base, Base::Sales | Base::Purchase) {
-                    documents.insert((sale, party, key(&number)));
+                    documents.insert((sale, party, key(&number), year));
                 }
             }
             plan.push(Planned {
@@ -1556,7 +1571,7 @@ impl Run<'_, '_> {
         let total = plan.len();
         let mut detailed = HashMap::<usize, String>::new();
         for (at, row) in plan.iter().enumerate() {
-            let v = &data.vouchers[row.index];
+            let v = voucher(row.index);
             let header = |view| Header {
                 base: row.base.label(),
                 number: &row.number,
@@ -1598,7 +1613,7 @@ impl Run<'_, '_> {
             if at % 200 == 0 {
                 self.step("Vouchers", at, total)?;
             }
-            let v = &data.vouchers[row.index];
+            let v = voucher(row.index);
             if row.base == Base::PhysicalStock {
                 continue;
             }
@@ -1633,7 +1648,7 @@ impl Run<'_, '_> {
         }
         // Counts compare with the book quantity, so they come last, by date.
         for row in plan.iter().filter(|row| row.base == Base::PhysicalStock) {
-            let v = &data.vouchers[row.index];
+            let v = voucher(row.index);
             let conn = self.books.conn;
             match attempt(conn, || self.count_stock(v)) {
                 Ok(()) => counts[row.count].added += 1,
@@ -1650,6 +1665,7 @@ impl Run<'_, '_> {
                 Err(other) => return Err(other),
             }
         }
+        self.unmark_years(&years)?;
         self.counts.extend(counts);
         Ok(())
     }
@@ -2929,6 +2945,74 @@ mod tests {
             ),
             4
         );
+    }
+
+    #[test]
+    fn numbers_and_bills_start_again_every_year() {
+        let receipt = |n: usize, date: &str, amount: i64| {
+            format!(
+                "<TALLYMESSAGE><VOUCHER REMOTEID=\"r-{n}\"><DATE>{date}</DATE><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME><VOUCHERNUMBER>R{n}</VOUCHERNUMBER><PARTYLEDGERNAME>Asha</PARTYLEDGERNAME>
+                 <ALLLEDGERENTRIES.LIST><LEDGERNAME>Asha</LEDGERNAME><ISPARTYLEDGER>Yes</ISPARTYLEDGER><AMOUNT>{credit}</AMOUNT><BILLALLOCATIONS.LIST><NAME>B2</NAME><BILLTYPE>Agst Ref</BILLTYPE><AMOUNT>{credit}</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+                 <ALLLEDGERENTRIES.LIST><LEDGERNAME>Cash</LEDGERNAME><AMOUNT>{debit}</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></TALLYMESSAGE>",
+                credit = canonical::tally_amount(-amount),
+                debit = canonical::tally_amount(amount)
+            )
+        };
+        let again = |year: &str, guid: &str| {
+            sale(2, "Asha", true, 1, "100.00", 10_000)
+                .replace("g-2", guid)
+                .replace("20260403", year)
+        };
+        let read = |parts: &[String]| {
+            let mut data = TallyData::default();
+            let xml = format!("<ENVELOPE>{}{}</ENVELOPE>", masters(), parts.concat());
+            data.read(xml.as_bytes()).unwrap();
+            data
+        };
+        let mut store = Store::memory().unwrap();
+        let first = read(&[
+            again("20260403", "g-2"),
+            receipt(1, "20260501", 11_800),
+            again("20270403", "g-4"),
+            receipt(2, "20270501", 5_000),
+        ]);
+        run(&mut store, &first, Target::New("Shop".into()));
+        let company = store.companies().unwrap()[0].id;
+        let state = |store: &Store| {
+            let mut rows: Vec<_> = store
+                .invoices(company)
+                .unwrap()
+                .into_iter()
+                .map(|i| (i.date, i.reference, i.bill_reference, i.outstanding))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let row = |date: &str, left: i128| (date.to_owned(), "2".to_owned(), "B2".to_owned(), left);
+        assert_eq!(
+            state(&store),
+            [row("2026-04-03", 0), row("2027-04-03", 6_800)]
+        );
+        // A later copy finds the bill that is still open.
+        let later = read(&[receipt(3, "20280401", 6_800), again("20280403", "g-5")]);
+        run(&mut store, &later, Target::Existing(company));
+        assert_eq!(
+            state(&store),
+            [
+                row("2026-04-03", 0),
+                row("2027-04-03", 0),
+                row("2028-04-03", 11_800)
+            ]
+        );
+        let marks: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM vouchers WHERE instr(reference || narration, '\u{27e6}')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marks, 0);
     }
 
     #[test]
