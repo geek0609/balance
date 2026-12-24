@@ -18,6 +18,7 @@ use crate::{
     salaries::{parse_days, Pay, Rounding, SalaryLine, LEGAL_CEILING},
     stock_counts::{CountLine, StockCountDraft},
     tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
+    tds::Challan,
     terms::LedgerTerms,
     Error, Result, VoucherKind,
 };
@@ -628,6 +629,41 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| {
             let company = c.company()?;
             Ok(Output::Table(c.store.state_insurance_table(company, c.text("month"))?))
+        },
+    },
+    Command {
+        name: "payroll pay-tax",
+        about: "Deposit the income tax deducted from a month's salaries with a challan",
+        writes: true,
+        args: &[
+            MONTH,
+            arg("bank", Name, "Bank ledger").must(),
+            arg("challan", Text, "Challan serial number").must(),
+            arg("branch-code", Text, "BSR code of the bank branch"),
+            arg("interest", Amount, "Interest paid with the same challan"),
+            arg("fee", Amount, "Late filing fee paid with the same challan"),
+            arg("cost-ledger", Name, "Expense ledger for the interest and fee"),
+            DATE,
+            NUMBER,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let date = c.date_or_today("date")?;
+            let number = number(c, company, VoucherKind::Payment, &date)?;
+            let month = c.text("month").to_owned();
+            let (serial, branch) = (c.text("challan").to_owned(), c.text("branch-code").to_owned());
+            let challan = Challan {
+                bank: c.ledger(company, "bank")?,
+                date: &date,
+                number: &number,
+                serial: &serial,
+                branch_code: &branch,
+                interest: c.amount("interest")?.unwrap_or(0),
+                fee: c.amount("fee")?.unwrap_or(0),
+                cost_ledger: c.optional("cost-ledger").map(|_| c.ledger(company, "cost-ledger")).transpose()?,
+            };
+            let (voucher, total) = c.store.deposit_salary_tax(company, &month, &challan)?;
+            done(voucher, format!("{} deposited", format_amount(total)))
         },
     },
     Command {

@@ -3709,6 +3709,219 @@ mod tests {
     }
 
     #[test]
+    fn quarterly_tax_statements_follow_the_layout() {
+        let desk = Desk::new("statements");
+        desk.traders();
+        let call = |line: &str| {
+            let words = words(line);
+            desk.call(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let run = |line: &str| {
+            let (code, value) = call(line);
+            assert_eq!(code, 0, "{line}: {value}");
+            value
+        };
+        for ledger in [
+            "\"TDS Payable\"",
+            "\"TCS Payable\"",
+            "\"Tax on salaries\"",
+            "Payable",
+        ] {
+            run(&format!(
+                "ledger create {ledger} --under \"Duties & Taxes\""
+            ));
+        }
+        run(r#"ledger create Wages --under "Indirect Expenses""#);
+        run(r#"tds setup --ledger "TDS Payable" --tcs-ledger "TCS Payable""#);
+        run("ledger update Metro --pan AAAFM1234K");
+        run("ledger update Asha --pan ABCPA6778G");
+        run(r#"tds deduct --section Contracts --party Metro --amount 40000 --date 2026-05-02"#);
+        run(
+            r#"tds deduct --section "Professional fees" --party Rent --amount 60000 --date 2026-06-02 --tax 3000 --certificate ab12345678"#,
+        );
+        run(
+            r#"tds deduct --section "Sale of scrap" --party Asha --amount 21000 --date 2026-05-02"#,
+        );
+        let file = |form: &str| {
+            call(&format!(
+                "tds return-file --form {form} --quarter Q1 --year 2026"
+            ))
+        };
+        let (code, problems) = file("140");
+        assert_eq!(code, 1);
+        let problems = problems.to_string();
+        for part in ["TAN", "PIN code", "Metro: tax of 800.00", "not deposited"] {
+            assert!(problems.contains(part), "{part}: {problems}");
+        }
+        run(
+            r#"company update --address "12 Long Bazaar Street, Second Floor, Shivaji Nagar" --state Maharashtra --pincode 411005 --email office@traders.example --phone "+91 20 5550 1234""#,
+        );
+        run(
+            r#"tds deductor --tan pnet01234f --pan AABCT1234C --kind company --person "S. Rao" --designation Director --person-pan ABCPR1234K"#,
+        );
+        run(
+            r#"tds deposit --tax tds --up-to 2026-06-30 --bank Bank --challan 32 --branch-code 0510001 --date 2026-07-06 --interest 50 --fee 200 --cost-ledger Rent"#,
+        );
+        run(
+            r#"tds deposit --tax tcs --up-to 2026-06-30 --bank Bank --challan 00033 --branch-code 0510001 --date 2026-07-06"#,
+        );
+        let records = |form: &str| -> Vec<Vec<String>> {
+            let (code, value) = file(form);
+            assert_eq!(code, 0, "{value}");
+            let text = value["text"].as_str().unwrap();
+            assert!(text.ends_with("\r\n"));
+            let records: Vec<Vec<String>> = text
+                .lines()
+                .map(|line| line.split('^').map(str::to_owned).collect())
+                .collect();
+            for (index, record) in records.iter().enumerate() {
+                assert_eq!(record[0], (index + 1).to_string());
+                let fields = match record[1].as_str() {
+                    "FH" => 18,
+                    "BH" => 72,
+                    "CD" => 30,
+                    "DD" => 45,
+                    other => panic!("{other}"),
+                };
+                assert_eq!(record.len(), fields);
+            }
+            records
+        };
+        // Fields are counted from one in the layout.
+        let get = |record: &[String], fields: &[usize]| -> Vec<String> {
+            fields.iter().map(|at| record[at - 1].clone()).collect()
+        };
+        let all = records("140");
+        assert_eq!(all.len(), 5);
+        assert_eq!(
+            get(&all[0], &[3, 4, 7, 8, 9]),
+            ["NS1", "R", "D", "PNET01234F", "1"]
+        );
+        assert_eq!(
+            get(
+                &all[1],
+                &[4, 5, 13, 15, 16, 17, 18, 21, 22, 26, 27, 30, 32, 47, 52]
+            ),
+            [
+                "1",
+                "140",
+                "PNET01234F",
+                "AABCT1234C",
+                "202728",
+                "202627",
+                "Q1",
+                "12 Long Bazaar Street,",
+                "Second Floor, Shivaji",
+                "19",
+                "411005",
+                "2055501234",
+                "K",
+                "4050.00",
+                "N"
+            ]
+        );
+        assert_eq!(
+            get(
+                &all[2],
+                &[5, 6, 8, 9, 10, 11, 12, 13, 15, 17, 19, 21, 22, 23, 24]
+            ),
+            [
+                "2", "N", "3800.00", "50.00", "200.00", "0.00", "4050.00", "C", "0510001", "00032",
+                "06072026", "3800.00", "3800.00", "200", "50.00"
+            ]
+        );
+        assert_eq!(
+            get(
+                &all[3],
+                &[4, 5, 6, 8, 9, 15, 18, 19, 20, 24, 25, 27, 28, 32]
+            ),
+            [
+                "1",
+                "1",
+                "O",
+                "AAAFM1234K",
+                "Metro",
+                "1024",
+                "Y",
+                "02052026",
+                "40000.00",
+                "800.00",
+                "800.00",
+                "02052026",
+                "2.0000",
+                ""
+            ]
+        );
+        assert_eq!(
+            get(&all[4], &[8, 24, 28, 32, 33]),
+            ["PANNOTAVBL", "3000.00", "5.0000", "A", "AB12345678"]
+        );
+        let sold = records("143");
+        assert_eq!(get(&sold[0], &[3]), ["TC1"]);
+        assert_eq!(
+            get(&sold[3], &[8, 11, 12, 14, 15, 20, 24, 28]),
+            [
+                "ABCPA6778G",
+                "N",
+                "2",
+                "N",
+                "1073",
+                "21000.00",
+                "420.00",
+                "2.0000"
+            ]
+        );
+        let check = run("tds return-check --quarter Q1 --year 2026 --last-token 123");
+        assert!(check["notes"].to_string().contains("15 digits"), "{check}");
+
+        run("pay-head create Basic --kind earning --ledger Wages");
+        run(r#"pay-head create Tax --kind deduction --ledger "Tax on salaries""#);
+        run("pay-head use Tax --for income-tax");
+        run("employee create Ravi --code E1 --payable Payable");
+        run("employee details E1 --pan ABCPR9999Q");
+        run(
+            r#"salary set E1 --from 2026-04-01 --line "Basic;amount=200000" --line "Tax;amount=20000""#,
+        );
+        for month in ["2026-04", "2026-05"] {
+            run(&format!("payroll run {month}"));
+        }
+        run("payroll pay-tax 2026-04 --bank Bank --challan 40 --branch-code 0510001 --date 2026-05-06");
+        assert_eq!(
+            call("payroll pay-tax 2026-04 --bank Bank --challan 41 --date 2026-05-06").0,
+            1
+        );
+        assert!(file("138")
+            .1
+            .to_string()
+            .contains("2026-05 is not deposited"));
+        run("payroll pay-tax 2026-05 --bank Bank --challan 41 --branch-code 0510001 --date 2026-06-06");
+        let paid = records("138");
+        assert_eq!(get(&paid[0], &[3]), ["SL1"]);
+        assert_eq!(
+            get(&paid[4], &[8, 12, 17]),
+            ["20000.00", "20000.00", "00041"]
+        );
+        assert_eq!(
+            get(&paid[5], &[4, 5, 8, 9, 15, 20, 24, 28, 29]),
+            [
+                "1",
+                "2",
+                "ABCPR9999Q",
+                "Ravi",
+                "1002",
+                "200000.00",
+                "20000.00",
+                "",
+                "06062026"
+            ]
+        );
+        assert_eq!(
+            call("tds return-file --form 138 --quarter Q4 --year 2026").0,
+            1
+        );
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();

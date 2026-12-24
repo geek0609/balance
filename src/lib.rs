@@ -94,13 +94,14 @@ pub mod tally_link;
 pub mod tax_profiles;
 pub mod taxes;
 pub mod tds;
+pub mod tds_returns;
 pub mod terms;
 pub mod valuation;
 pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 135;
+const SCHEMA_VERSION: i64 = 136;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -616,6 +617,7 @@ impl Store {
         .chain(held::SCENARIO_TABLES)
         .chain(budgets::GROUP_TABLES)
         .chain(group_companies::TABLES)
+        .chain(tds_returns::TABLES)
         {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -1261,6 +1263,7 @@ impl Store {
                 (133, held::migrate_scenarios),
                 (134, budgets::migrate_groups),
                 (135, group_companies::migrate),
+                (136, tds_returns::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

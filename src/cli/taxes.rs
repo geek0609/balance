@@ -1,16 +1,39 @@
 //! Income tax deducted or collected at source.
-use super::{amount, arg, done, lookup::*, trade, Command, Context, Kind::*, Output, FROM, TO};
+use super::{
+    amount, arg, done, lookup::*, trade, Arg, Command, Context, Kind::*, Output, FROM, TO,
+};
 use crate::{
     format_amount,
     gst::{format_percent, parse_percent},
     inventory::InvoiceKind,
     tables::{ColumnKind as Column, ReportTable},
-    tds::{common_collections, common_sections, Deduction, Section},
+    tds::{common_collections, common_sections, Challan, Deduction, Section},
+    tds_returns::{quarter_before, Form, Statement},
     Error, Result, VoucherKind,
 };
 use serde_json::json;
 
 const LIMIT: &str = "Amount, or none";
+const FORM: Arg = arg(
+    "form",
+    Choice(&["140", "143", "138"]),
+    "140 for payments, 143 for tax collected, 138 for salaries. Defaults to 140",
+);
+const QUARTER: Arg = arg(
+    "quarter",
+    Choice(&["Q1", "Q2", "Q3", "Q4"]),
+    "Q1 is April to June. Defaults to the last one that ended",
+);
+const YEAR: Arg = arg(
+    "year",
+    Number,
+    "Year in which the tax year starts, such as 2026",
+);
+const TOKEN: Arg = arg(
+    "last-token",
+    Text,
+    "15-digit token of the last statement filed on this form. Leave out for the first one",
+);
 
 pub(super) const COMMANDS: &[Command] = &[
     Command {
@@ -75,6 +98,8 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("amount", Amount, "Amount before GST. Defaults to the invoice"),
             trade::DATE,
             arg("tax", Amount, "Use this tax instead, such as with a lower rate certificate"),
+            arg("certificate", Text, "Number of the certificate for a lower rate, for the quarterly statement"),
+            arg("reason", Text, "Letter of the quarterly statement for tax at another rate. A for a certificate and C for no PAN are filled in"),
             trade::NUMBER,
             trade::NARRATION,
         ],
@@ -90,6 +115,10 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("challan", Text, "Challan serial number").must(),
             arg("branch-code", Text, "BSR code of the bank branch"),
             arg("section", Text, "One section only"),
+            arg("tax", Choice(&["tds", "tcs"]), "One kind only. The two need a challan each"),
+            arg("interest", Amount, "Interest paid with the same challan"),
+            arg("fee", Amount, "Late filing fee paid with the same challan"),
+            arg("cost-ledger", Name, "Expense ledger for the interest and fee"),
             trade::DATE,
             trade::NUMBER,
         ],
@@ -100,19 +129,26 @@ pub(super) const COMMANDS: &[Command] = &[
                 .map(|name| section(c, company, name))
                 .transpose()?;
             let up_to = c.date_or_today("up-to")?;
-            let bank = c.ledger(company, "bank")?;
+            let collected = c.optional("tax").map(|tax| tax == "tcs");
             let date = c.date_or_today("date")?;
             let number = number(c, company, VoucherKind::Payment, &date)?;
-            let (challan, branch) = (c.text("challan").to_owned(), c.text("branch-code").to_owned());
+            let (serial, branch) = (c.text("challan").to_owned(), c.text("branch-code").to_owned());
+            let challan = Challan {
+                bank: c.ledger(company, "bank")?,
+                date: &date,
+                number: &number,
+                serial: &serial,
+                branch_code: &branch,
+                interest: c.amount("interest")?.unwrap_or(0),
+                fee: c.amount("fee")?.unwrap_or(0),
+                cost_ledger: c.optional("cost-ledger").map(|_| c.ledger(company, "cost-ledger")).transpose()?,
+            };
             let (voucher, total) = c.store.deposit_tds(
                 company,
                 section.map(|s| s.id),
+                collected,
                 &up_to,
-                bank,
-                &date,
-                &number,
                 &challan,
-                &branch,
             )?;
             done(voucher, format!("{} deposited", format_amount(total)))
         },
@@ -127,6 +163,43 @@ pub(super) const COMMANDS: &[Command] = &[
             let period = c.period(company)?;
             Ok(Output::Table(c.store.tds_challans(company, &period.from, &period.to)?))
         },
+    },
+    Command {
+        name: "tds deductor",
+        about: "TAN and the person responsible, for the quarterly statements. Options left out stay as they are",
+        writes: true,
+        args: &[
+            arg("tan", Text, "Tax deduction account number"),
+            arg("pan", Text, "PAN of the company. Defaults to the one in its GSTIN"),
+            arg(
+                "kind",
+                Choice(&["company", "branch", "firm", "individual", "association", "trust", "body-of-individuals", "artificial-person"]),
+                "What the company is",
+            ),
+            arg("person", Text, "Who signs the statements"),
+            arg("designation", Text, "Such as Director"),
+            arg("person-pan", Text, "PAN of that person"),
+            arg("address", Text, "Address of that person. This and the rest default to the company's"),
+            arg("state", Text, "State"),
+            arg("pincode", Text, "PIN code"),
+            arg("email", Text, "Email address"),
+            arg("phone", Text, "Ten-digit phone number"),
+        ],
+        run: deductor,
+    },
+    Command {
+        name: "tds return-check",
+        about: "What goes into a quarterly TDS or TCS statement, and what has to be put right first",
+        writes: false,
+        args: &[FORM, QUARTER, YEAR, TOKEN],
+        run: |c| Ok(Output::Table(statement(c)?.table())),
+    },
+    Command {
+        name: "tds return-file",
+        about: "Quarterly TDS or TCS statement, as the text file that Protean's file validation utility takes",
+        writes: false,
+        args: &[FORM, QUARTER, YEAR, TOKEN],
+        run: |c| Ok(Output::Text(statement(c)?.file(&super::today())?)),
     },
     Command {
         name: "tds list",
@@ -153,6 +226,61 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
 ];
+
+fn statement(c: &Context<'_>) -> Result<Statement> {
+    let company = c.company()?;
+    let (year, quarter) = quarter_before(&super::today())?;
+    let year = match c.number("year")? {
+        Some(year) => i32::try_from(year)
+            .map_err(|_| Error::Validation("Write the year such as 2026".into()))?,
+        None => year,
+    };
+    let quarter = match c.optional("quarter") {
+        Some(text) => text.trim_start_matches('Q').parse().unwrap_or(0),
+        None => quarter,
+    };
+    let form = Form::parse(c.optional("form").unwrap_or("140"))?;
+    c.store
+        .tax_statement(company, form, year, quarter, c.optional("last-token"))
+}
+
+fn deductor(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let mut d = c.store.tax_deductor(company)?;
+    for (key, field) in [
+        ("tan", &mut d.tan),
+        ("pan", &mut d.pan),
+        ("kind", &mut d.kind),
+        ("person", &mut d.person),
+        ("designation", &mut d.designation),
+        ("person-pan", &mut d.person_pan),
+        ("address", &mut d.person_address),
+        ("state", &mut d.person_state),
+        ("pincode", &mut d.person_pincode),
+        ("email", &mut d.person_email),
+        ("phone", &mut d.person_phone),
+    ] {
+        if let Some(text) = c.optional(key) {
+            text.clone_into(field);
+        }
+    }
+    c.store.save_tax_deductor(company, &d)?;
+    let d = c.store.tax_deductor(company)?;
+    Ok(Output::Value(json!({
+        "message": "Deductor saved",
+        "tan": d.tan,
+        "pan": d.pan,
+        "kind": d.kind,
+        "person": d.person,
+        "designation": d.designation,
+        "person_pan": d.person_pan,
+        "address": d.person_address,
+        "state": d.person_state,
+        "pincode": d.person_pincode,
+        "email": d.person_email,
+        "phone": d.person_phone,
+    })))
+}
 
 fn section(c: &Context<'_>, company: i64, name: &str) -> Result<Section> {
     let mut all = c.store.tds_sections(company)?;
@@ -370,6 +498,8 @@ fn deduct(c: &mut Context<'_>) -> Result<Output> {
         },
         str::to_owned,
     );
+    let certificate = c.text("certificate").to_owned();
+    let reason = c.text("reason").to_uppercase();
     let (working, voucher) = c.store.deduct_tds(
         company,
         &Deduction {
@@ -379,6 +509,8 @@ fn deduct(c: &mut Context<'_>) -> Result<Output> {
             date: &date,
             invoice: invoice.as_ref(),
             tax,
+            reason: &reason,
+            certificate: &certificate,
             number: &number,
             narration: &narration,
         },

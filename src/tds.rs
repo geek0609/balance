@@ -62,6 +62,97 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// What the quarterly returns need beyond the tax itself.
+pub(crate) fn migrate_returns(conn: &Connection) -> Result<()> {
+    for (table, column, kind) in [
+        ("tds_deposits", "interest", "INTEGER NOT NULL DEFAULT 0"),
+        ("tds_deposits", "fee", "INTEGER NOT NULL DEFAULT 0"),
+        // The month, such as 2026-04, of a deposit of tax on salaries.
+        ("tds_deposits", "salary_month", "TEXT"),
+        ("tds_entries", "reason", "TEXT NOT NULL DEFAULT ''"),
+        ("tds_entries", "certificate", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let known: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !known {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+        }
+    }
+    Ok(())
+}
+
+/// A payment of tax to the government.
+#[derive(Debug, Clone, Default)]
+pub struct Challan<'a> {
+    pub bank: i64,
+    pub date: &'a str,
+    /// Number of the payment voucher.
+    pub number: &'a str,
+    pub serial: &'a str,
+    pub branch_code: &'a str,
+    pub interest: i64,
+    pub fee: i64,
+    /// Expense ledger for the interest and the fee.
+    pub cost_ledger: Option<i64>,
+}
+
+/// Post the payment of a challan. The postings hold the tax by ledger.
+fn insert_challan(
+    conn: &Connection,
+    company: i64,
+    challan: &Challan<'_>,
+    mut postings: Vec<Posting>,
+    salary_month: Option<&str>,
+) -> Result<(i64, i64)> {
+    let serial = required(challan.serial, "Challan number")?;
+    if challan.interest < 0 || challan.fee < 0 {
+        return Err(Error::Validation(
+            "Interest and fee cannot be negative".into(),
+        ));
+    }
+    let costs = challan.interest + challan.fee;
+    if costs > 0 {
+        let ledger_id = challan.cost_ledger.ok_or_else(|| {
+            Error::Validation("Choose the expense ledger for the interest and fee".into())
+        })?;
+        if ledger_category(conn, company, ledger_id)? != Category::Expense {
+            return Err(Error::Validation(
+                "Interest and fee need an expense ledger".into(),
+            ));
+        }
+        postings.push(Posting {
+            ledger_id,
+            amount: costs,
+        });
+    }
+    let total: i64 = postings.iter().map(|p| p.amount).sum();
+    postings.push(Posting {
+        ledger_id: challan.bank,
+        amount: -total,
+    });
+    let voucher = insert_voucher_draft(
+        conn,
+        company,
+        VoucherDraft {
+            kind: VoucherKind::Payment,
+            reference: challan.number,
+            date: challan.date,
+            narration: &format!("Tax deposited, challan {serial}"),
+            postings: &postings,
+            party_lines: &[],
+        },
+    )?;
+    conn.execute(
+        "INSERT INTO tds_deposits(company_id, voucher_id, challan, branch_code, interest, fee, salary_month)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![company, voucher, serial, challan.branch_code.trim(), challan.interest, challan.fee, salary_month],
+    )?;
+    Ok((voucher, total))
+}
+
 /// Entries whose deduction, and the invoice behind it, still stand.
 pub(crate) const LIVE: &str = "NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = e.voucher_id)
     AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.settlement_voucher_id = e.voucher_id)
@@ -108,6 +199,9 @@ pub struct Deduction<'a> {
     pub invoice: Option<&'a InvoiceSummary>,
     /// Replaces the tax worked out.
     pub tax: Option<i64>,
+    /// Letter and certificate of the return for tax at another rate.
+    pub reason: &'a str,
+    pub certificate: &'a str,
     pub number: &'a str,
     pub narration: &'a str,
 }
@@ -201,7 +295,7 @@ pub fn common_collections(ledger_id: i64) -> Vec<Section> {
     all
 }
 
-fn valid_pan(pan: &str) -> bool {
+pub(crate) fn valid_pan(pan: &str) -> bool {
     pan.len() == 10
         && pan.bytes().enumerate().all(|(index, b)| match index {
             5..=8 => b.is_ascii_digit(),
@@ -388,6 +482,19 @@ impl Store {
         if working.tax == 0 {
             working.taxed_base = 0;
         }
+        let certificate = d.certificate.trim().to_uppercase();
+        let reason = match d.reason.trim() {
+            "" if !certificate.is_empty() => "A",
+            reason => reason,
+        };
+        if reason == "A"
+            && !(matches!(certificate.len(), 10 | 15)
+                && certificate.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(Error::Validation(
+                "A certificate for a lower rate has 10 or 15 letters and digits".into(),
+            ));
+        }
         let tx = self.conn.transaction()?;
         if let Some(invoice) = d.invoice {
             let known: bool = tx.query_row(
@@ -450,9 +557,9 @@ impl Store {
             )?)
         };
         tx.execute(
-            "INSERT INTO tds_entries(company_id, section_id, party_ledger_id, invoice_id, voucher_id, date, base, taxed_base, rate, tax, code, pan)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![company, d.section.id, d.party, d.invoice.map(|i| i.id), voucher, date, d.base, working.taxed_base, working.rate, working.tax, working.code, working.pan],
+            "INSERT INTO tds_entries(company_id, section_id, party_ledger_id, invoice_id, voucher_id, date, base, taxed_base, rate, tax, code, pan, reason, certificate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![company, d.section.id, d.party, d.invoice.map(|i| i.id), voucher, date, d.base, working.taxed_base, working.rate, working.tax, working.code, working.pan, reason, certificate],
         )?;
         tx.commit()?;
         Ok((working, voucher))
@@ -460,27 +567,22 @@ impl Store {
 
     /// Pay the tax recorded up to a day to the government. Returns the voucher
     /// and the amount.
-    #[allow(clippy::too_many_arguments)]
     pub fn deposit_tds(
         &mut self,
         company: i64,
         section: Option<i64>,
+        collected: Option<bool>,
         up_to: &str,
-        bank: i64,
-        date: &str,
-        number: &str,
-        challan: &str,
-        branch_code: &str,
+        challan: &Challan<'_>,
     ) -> Result<(i64, i64)> {
         let up_to = parse_date(up_to)?.to_string();
-        let challan = required(challan, "Challan number")?;
         let tx = self.conn.transaction()?;
         let found: Vec<(i64, i64, i64)> = tx
             .prepare(&format!(
                 "SELECT e.id, s.ledger_id, e.tax FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id {DEPOSIT}
-                 WHERE e.company_id = ?1 AND (?2 IS NULL OR s.id = ?2) AND e.date <= ?3 AND e.tax > 0 AND d.id IS NULL AND {LIVE}"
+                 WHERE e.company_id = ?1 AND (?2 IS NULL OR s.id = ?2) AND e.date <= ?3 AND (?4 IS NULL OR s.collected = ?4) AND e.tax > 0 AND d.id IS NULL AND {LIVE}"
             ))?
-            .query_map(params![company, section, up_to], |r| {
+            .query_map(params![company, section, up_to, collected], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -494,32 +596,12 @@ impl Store {
                 }),
             }
         }
-        let total: i64 = postings.iter().map(|p| p.amount).sum();
-        if total == 0 {
+        if postings.is_empty() {
             return Err(Error::Validation(format!(
                 "No tax recorded up to {up_to} is waiting to be deposited"
             )));
         }
-        postings.push(Posting {
-            ledger_id: bank,
-            amount: -total,
-        });
-        let voucher = insert_voucher_draft(
-            &tx,
-            company,
-            VoucherDraft {
-                kind: VoucherKind::Payment,
-                reference: number,
-                date,
-                narration: &format!("Tax deposited, challan {challan}"),
-                postings: &postings,
-                party_lines: &[],
-            },
-        )?;
-        tx.execute(
-            "INSERT INTO tds_deposits(company_id, voucher_id, challan, branch_code) VALUES (?1, ?2, ?3, ?4)",
-            params![company, voucher, challan, branch_code.trim()],
-        )?;
+        let (voucher, total) = insert_challan(&tx, company, challan, postings, None)?;
         let deposit = tx.last_insert_rowid();
         for (entry, ..) in &found {
             tx.execute(
@@ -529,6 +611,74 @@ impl Store {
         }
         tx.commit()?;
         Ok((voucher, total))
+    }
+
+    /// Pay the income tax deducted from the salaries of a month.
+    pub fn deposit_salary_tax(
+        &mut self,
+        company: i64,
+        month: &str,
+        challan: &Challan<'_>,
+    ) -> Result<(i64, i64)> {
+        let (first, last) = crate::salaries::month_days(month)?;
+        let month = first.format("%Y-%m").to_string();
+        let uses = self.head_uses(company)?;
+        let ledgers: std::collections::HashMap<i64, i64> = self
+            .pay_heads(company)?
+            .into_iter()
+            .map(|h| {
+                (
+                    h.id,
+                    h.details.liability_ledger_id.unwrap_or(h.details.ledger_id),
+                )
+            })
+            .collect();
+        let mut postings: Vec<Posting> = Vec::new();
+        for salary in self.payroll_register(
+            company,
+            Some(&first.to_string()),
+            Some(&last.to_string()),
+            None,
+        )? {
+            if salary.reversal.is_some() {
+                continue;
+            }
+            for line in self.payroll_lines(company, salary.id)? {
+                if uses.get(&line.head_id) != Some(&crate::payroll_returns::HeadUse::IncomeTax)
+                    || line.amount == 0
+                {
+                    continue;
+                }
+                let ledger_id = ledgers[&line.head_id];
+                match postings.iter_mut().find(|p| p.ledger_id == ledger_id) {
+                    Some(posting) => posting.amount += line.amount,
+                    None => postings.push(Posting {
+                        ledger_id,
+                        amount: line.amount,
+                    }),
+                }
+            }
+        }
+        if postings.is_empty() {
+            return Err(Error::Validation(format!(
+                "No income tax is deducted from the salaries of {month}"
+            )));
+        }
+        let tx = self.conn.transaction()?;
+        let paid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tds_deposits d WHERE company_id = ?1 AND salary_month = ?2
+                AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = d.voucher_id))",
+            params![company, month],
+            |r| r.get(0),
+        )?;
+        if paid {
+            return Err(Error::Validation(format!(
+                "The tax on the salaries of {month} is deposited already"
+            )));
+        }
+        let done = insert_challan(&tx, company, challan, postings, Some(&month))?;
+        tx.commit()?;
+        Ok(done)
     }
 
     /// Challans with the tax they paid, by section, for the quarterly statement.
@@ -814,6 +964,8 @@ mod tests {
                         date,
                         invoice: None,
                         tax: None,
+                        reason: "",
+                        certificate: "",
                         number: "J1",
                         narration: "",
                     },
@@ -877,12 +1029,16 @@ mod tests {
             store.deposit_tds(
                 company,
                 None,
+                None,
                 "2026-05-31",
-                bank,
-                "2026-06-07",
-                number,
-                "00012",
-                "0510001",
+                &Challan {
+                    bank,
+                    date: "2026-06-07",
+                    number,
+                    serial: "00012",
+                    branch_code: "0510001",
+                    ..Challan::default()
+                },
             )
         };
         let (voucher, total) = deposit(&mut store, "P1").unwrap();

@@ -102,6 +102,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("tds_sections", "Tax section"),
     ("tds_entries", "Tax deduction"),
     ("tds_deposits", "Tax deposit"),
+    ("tax_deductors", "Tax deductor"),
     ("reverse_charge_postings", "Reverse-charge tax"),
     ("gst_payments", "GST payment"),
     ("gst_advances", "GST on an advance"),
