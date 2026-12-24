@@ -1,21 +1,23 @@
 //! Vouchers, invoices and settlements.
 use super::{
-    amount, arg, done, field, fields, lookup::*, pair, Arg, Command, Context, Kind::*, Output,
-    FROM, TO,
+    amount, arg, done, field, fields, lookup::*, pair, vouchers::entry_type, Arg, Command, Context,
+    Kind::*, Output, FROM, TO,
 };
 use crate::{
+    cheques::Cheque,
     format_amount, format_quantity,
     gst::GstChoices,
     inventory::*,
     parse_quantity,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     taxes::InvoiceTaxLine,
+    voucher_types::VoucherType,
     Category, Error, InvoiceKind, Posting, Result, VoucherDraft,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-const TYPES: &[&str] = &[
+pub(super) const TYPES: &[&str] = &[
     "journal",
     "payment",
     "receipt",
@@ -27,16 +29,22 @@ const TYPES: &[&str] = &[
 ];
 const VOUCHER: Arg = arg("voucher", Number, "Voucher id").must().bare();
 const INVOICE: Arg = arg("invoice", Name, "Invoice id or number").must().bare();
-const DATE: Arg = arg("date", Date, "Defaults to today");
-const NARRATION: Arg = arg("narration", Text, "Narration");
-const DEBIT: Arg = arg("debit", Text, "Ledger=amount to debit").many();
-const CREDIT: Arg = arg("credit", Text, "Ledger=amount to credit").many();
-const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
+pub(super) const TYPE: Arg = arg(
+    "type",
+    Name,
+    "Journal, payment, receipt, contra, sales, purchase, credit note, debit note or your own type",
+)
+.must();
+pub(super) const DATE: Arg = arg("date", Date, "Defaults to today");
+pub(super) const NARRATION: Arg = arg("narration", Text, "Narration");
+pub(super) const DEBIT: Arg = arg("debit", Text, "Ledger=amount to debit").many();
+pub(super) const CREDIT: Arg = arg("credit", Text, "Ledger=amount to credit").many();
+pub(super) const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
 const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
 
 /// Options shared by everything that makes an invoice. The first is a
 /// placeholder for the order or note it is made from.
-pub(super) const INVOICE_ARGS: [Arg; 17] = [
+pub(super) const INVOICE_ARGS: [Arg; 18] = [
     arg("source", Name, "Source").must(),
     arg(
         "ledger",
@@ -81,12 +89,13 @@ pub(super) const INVOICE_ARGS: [Arg; 17] = [
     arg("supplier-number", Text, "The supplier's own invoice number"),
     arg("supplier-date", Date, "The supplier's invoice date"),
     NARRATION,
+    arg("voucher-type", Name, "Your own voucher type"),
 ];
-const INVOICE_CREATE: [Arg; 18] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 18];
+const INVOICE_CREATE: [Arg; 19] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 19];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
-    while index < 18 {
+    while index < 19 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
@@ -127,8 +136,9 @@ pub(super) const COMMANDS: &[Command] = &[
         about: "Post a voucher, such as --type payment --debit \"Rent=12000\" --credit \"HDFC Bank=12000\"",
         writes: true,
         args: &[
-            arg("type", Choice(TYPES), "Voucher type").must(),
-            DATE, DEBIT, CREDIT, NARRATION, NUMBER,
+            TYPE, DATE, DEBIT, CREDIT, NARRATION, NUMBER,
+            arg("cheque", Text, "Cheque number, to print it later"),
+            arg("payee", Text, "Name on the cheque. Defaults to the other ledger"),
         ],
         run: voucher_post,
     },
@@ -238,9 +248,48 @@ fn voucher_id(c: &Context<'_>) -> Result<i64> {
 }
 
 fn number(c: &Context<'_>, company: i64, kind: crate::VoucherKind, date: &str) -> Result<String> {
-    match c.optional("number") {
-        Some(number) => Ok(number.to_owned()),
-        None => c.store.next_voucher_number(company, kind, date),
+    let own = c
+        .optional("voucher-type")
+        .map(|name| own_type(c, company, name, kind))
+        .transpose()?;
+    typed_number(c, company, kind, own.as_ref(), date)
+}
+
+/// The number given, or the next one of the type.
+fn typed_number(
+    c: &Context<'_>,
+    company: i64,
+    kind: crate::VoucherKind,
+    own: Option<&VoucherType>,
+    date: &str,
+) -> Result<String> {
+    match (c.optional("number"), own) {
+        (Some(number), Some(own)) => {
+            c.store.check_type_number(company, own, number, date)?;
+            Ok(number.to_owned())
+        }
+        (Some(number), None) => Ok(number.to_owned()),
+        (None, Some(own)) => c.store.next_type_number(company, own, date),
+        (None, None) => c.store.next_voucher_number(company, kind, date),
+    }
+}
+
+fn own_type(
+    c: &Context<'_>,
+    company: i64,
+    name: &str,
+    kind: crate::VoucherKind,
+) -> Result<VoucherType> {
+    match entry_type(c, company, name)? {
+        (found, Some(own)) if found == kind => Ok(own),
+        (found, None) if found == kind => Err(Error::Validation(format!(
+            "{name} is the standard type. Leave out --voucher-type"
+        ))),
+        (found, _) => Err(Error::Validation(format!(
+            "{name} behaves as {}, not {}",
+            found.as_str(),
+            kind.as_str()
+        ))),
     }
 }
 
@@ -272,7 +321,11 @@ pub(super) fn postings(c: &Context<'_>, company: i64) -> Result<Vec<Posting>> {
 }
 
 /// Customer and supplier lines, which the voucher marks as party entries.
-fn party_lines(c: &Context<'_>, company: i64, postings: &[Posting]) -> Result<Vec<usize>> {
+pub(super) fn party_lines(
+    c: &Context<'_>,
+    company: i64,
+    postings: &[Posting],
+) -> Result<Vec<usize>> {
     let groups = c.store.account_groups(company)?;
     let parents: HashMap<i64, (Option<i64>, &str)> = groups
         .iter()
@@ -307,7 +360,7 @@ fn party_lines(c: &Context<'_>, company: i64, postings: &[Posting]) -> Result<Ve
 
 fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
-    let kind = voucher_kind(c.text("type"))?;
+    let (kind, own) = entry_type(c, company, c.text("type"))?;
     let date = c.date_or_today("date")?;
     let postings = postings(c, company)?;
     if postings.is_empty() {
@@ -315,7 +368,7 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
             "Give at least one --debit and one --credit".into(),
         ));
     }
-    let number = number(c, company, kind, &date)?;
+    let number = typed_number(c, company, kind, own.as_ref(), &date)?;
     let narration = c.text("narration").to_owned();
     let party_lines = party_lines(c, company, &postings)?;
     let id = c.store.post_voucher_draft(
@@ -329,11 +382,31 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
             party_lines: &party_lines,
         },
     )?;
+    let label = match &own {
+        Some(own) => {
+            c.store.set_voucher_type(company, id, own.id)?;
+            own.name.as_str()
+        }
+        None => kind.as_str(),
+    };
+    let mut message = format!("{label} {number} posted");
+    if let Some(cheque) = c.optional("cheque") {
+        let cheque = Cheque {
+            number: cheque.to_owned(),
+            date: None,
+            payee: c.optional("payee").map(str::to_owned),
+            mode: "Cheque".into(),
+        };
+        // The voucher is already saved, so say so instead of failing.
+        if let Err(e) = c.store.save_cheque(company, id, &cheque) {
+            message += &format!(", but the cheque was not recorded: {e}");
+        }
+    }
     Ok(Output::Value(json!({
         "id": id,
         "number": number,
         "date": date,
-        "message": format!("{} {number} posted", kind.as_str()),
+        "message": message,
     })))
 }
 
@@ -735,6 +808,11 @@ pub(super) fn created(c: &Context<'_>, company: i64, id: i64) -> Result<Output> 
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| Error::Validation("The invoice was not saved".into()))?;
+    if let Some(name) = c.optional("voucher-type") {
+        let own = own_type(c, company, name, saved.kind.voucher_kind())?;
+        c.store
+            .set_voucher_type(company, saved.voucher_id, own.id)?;
+    }
     Ok(Output::Value(json!({
         "id": id,
         "voucher": saved.voucher_id,

@@ -1,7 +1,7 @@
 //! The commands described as forms, so the desktop app can offer all of them
 //! without a screen written for each.
-use super::{commands, parse_json, rehearse, Command, Context, Kind, Output};
-use crate::{tables::ReportTable, Error, Result, Store};
+use super::{commands, last_day, parse_json, rehearse, Command, Context, Kind, Output};
+use crate::{tables::ReportTable, voucher_types::base_name, Error, Result, Store, VoucherKind};
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -25,6 +25,7 @@ pub enum Source {
     Order,
     Quotation,
     Note,
+    VoucherType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +77,9 @@ fn hidden(name: &str) -> bool {
         || matches!(name, "company list" | "company create")
 }
 
+/// An option every report has, on top of the arguments of its command.
+const WITH_HELD: &str = "with-held";
+
 pub fn forms() -> Vec<Form> {
     commands()
         .filter(|command| !hidden(command.name))
@@ -92,6 +96,12 @@ pub fn forms() -> Vec<Form> {
                     input: input(command, arg),
                     required: arg.required,
                 })
+                .chain(command.name.starts_with("report ").then_some(Field {
+                    name: WITH_HELD,
+                    help: "Also count held vouchers",
+                    input: Input::Flag,
+                    required: false,
+                }))
                 .collect(),
         })
         .collect()
@@ -135,6 +145,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("name", "budget") => Source::Budget,
         ("name", "recipe") => Source::Recipe,
         ("into", _) => Source::Company,
+        ("type" | "voucher-type", _) => Source::VoucherType,
         ("line", "salary") => Source::PayHead,
         ("item" | "component" | "line", _) => Source::StockItem,
         ("unit", _) => Source::Unit,
@@ -205,6 +216,19 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
             .filter(|r| r.latest)
             .map(|r| (r.id, r.name))
             .collect(),
+        Source::VoucherType => {
+            let own = store.voucher_types(company)?;
+            VoucherKind::ALL
+                .into_iter()
+                .map(|kind| (0, base_name(kind).to_owned()))
+                .chain(
+                    own.into_iter()
+                        .filter(|t| t.active && t.kind().is_some())
+                        .filter(|t| t.name != t.base)
+                        .map(|t| (t.id, t.name)),
+                )
+                .collect()
+        }
         Source::Invoice => references!(store.invoices(company)),
         Source::Order => references!(store.orders(company)),
         Source::Quotation => references!(store.quotations(company)),
@@ -226,18 +250,20 @@ pub fn submit(
     let command = commands()
         .find(|command| command.name == name)
         .ok_or_else(|| plain(format!("There is no command {name}")))?;
-    let values = parse_json(command, values).map_err(|failure| plain(failure.message))?;
+    let mut values = values.clone();
+    let held = values.remove(WITH_HELD) == Some(Value::Bool(true)) && !command.writes;
+    let values = parse_json(command, &values).map_err(|failure| plain(failure.message))?;
     let play = |store: &mut Store| {
-        let mut context = Context {
-            store,
-            database,
-            company: Some(format!("#{company}")),
-            values,
-            progress: false,
-        };
+        let mut context = Context::new(store, database, Some(format!("#{company}")), values);
+        if held {
+            let day = last_day(&context)?;
+            context
+                .store
+                .unrestricted(|copy| copy.include_held(company, &day))?;
+        }
         (command.run)(&mut context).map_err(super::Failure::from)
     };
-    let output = if rehearsal {
+    let output = if rehearsal || held {
         rehearse(store, play)
     } else {
         play(store)

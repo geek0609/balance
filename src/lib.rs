@@ -18,6 +18,7 @@ pub mod bill_splits;
 pub mod budgets;
 pub mod cancelled_vouchers;
 pub mod cash_flow;
+pub mod cheques;
 pub mod cli;
 pub mod company;
 pub mod contacts;
@@ -28,6 +29,7 @@ pub mod documents;
 pub mod exchange;
 pub mod grouped_reports;
 pub mod gst;
+pub mod held;
 pub mod inventory;
 pub mod invoice_credit_allocations;
 pub mod invoice_credits;
@@ -73,8 +75,9 @@ pub mod tax_profiles;
 pub mod taxes;
 pub mod terms;
 pub mod valuation;
+pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 112;
+const SCHEMA_VERSION: i64 = 113;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -565,6 +568,7 @@ impl Store {
         .chain(migration::TABLES)
         .chain(access::TABLES)
         .chain(salaries::TABLES)
+        .chain(held::TABLES)
         {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -1185,6 +1189,7 @@ impl Store {
                 (110, migration::migrate),
                 (111, access::migrate),
                 (112, salaries::migrate),
+                (113, held::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -1493,10 +1493,17 @@ impl Store {
         kind: crate::VoucherKind,
         date: &str,
     ) -> Result<String> {
+        if let Some(own) = self.customised_type(company, kind)? {
+            return self.next_type_number(company, &own, date);
+        }
         let year = self.financial_year(company, date)?;
+        // Monthly journals and types with their own prefix are numbered apart.
         let mut statement = self.conn.prepare_cached(
-            "SELECT reference FROM vouchers
-             WHERE company_id = ?1 AND kind = ?2 AND date BETWEEN ?3 AND ?4",
+            "SELECT v.reference FROM vouchers v
+             LEFT JOIN voucher_details d ON d.voucher_id = v.id
+             LEFT JOIN voucher_types t ON t.id = d.voucher_type_id
+             WHERE v.company_id = ?1 AND v.kind = ?2 AND v.date BETWEEN ?3 AND ?4
+               AND v.reference NOT GLOB 'MJ-[0-9]*' AND COALESCE(t.prefix || t.suffix, '') = ''",
         )?;
         let mut best: Option<(u64, String, usize)> = None;
         let rows = statement

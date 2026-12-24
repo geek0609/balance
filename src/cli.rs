@@ -19,6 +19,7 @@ mod reporting;
 mod stock;
 mod tally;
 mod trade;
+mod vouchers;
 
 pub struct Outcome {
     pub stdout: Vec<u8>,
@@ -131,6 +132,31 @@ pub(crate) struct Context<'a> {
     company: Option<String>,
     values: Map<String, Value>,
     progress: bool,
+}
+
+impl<'a> Context<'a> {
+    fn new(
+        store: &'a mut Store,
+        database: &'a Path,
+        company: Option<String>,
+        values: Map<String, Value>,
+    ) -> Self {
+        Self {
+            store,
+            database,
+            company,
+            values,
+            progress: false,
+        }
+    }
+}
+
+/// The day a report ends on.
+fn last_day(context: &Context<'_>) -> Result<String> {
+    match context.date("to")? {
+        Some(day) => Ok(day),
+        None => context.date_or_today("as-of"),
+    }
 }
 
 impl Context<'_> {
@@ -295,6 +321,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
     [
         books::COMMANDS,
         trade::COMMANDS,
+        vouchers::COMMANDS,
         documents::COMMANDS,
         stock::COMMANDS,
         office::COMMANDS,
@@ -340,6 +367,7 @@ struct Globals {
     format: Option<String>,
     output: Option<PathBuf>,
     dry_run: bool,
+    with_held: bool,
     help: bool,
 }
 
@@ -368,6 +396,11 @@ pub fn run(args: &[String]) -> Outcome {
 }
 
 impl Globals {
+    fn company(&self) -> Option<String> {
+        self.company
+            .clone()
+            .or_else(|| std::env::var("BALANCE_COMPANY").ok())
+    }
     fn format(&self) -> &str {
         match (&self.format, &self.output) {
             (Some(format), _) => format,
@@ -440,6 +473,16 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
             object.insert("dry_run".into(), json!(true));
         }
         output
+    } else if globals.with_held {
+        if command.writes {
+            return Err(usage("--with-held is for reports"));
+        }
+        rehearse(&store, |copy| {
+            let context = Context::new(copy, &database, globals.company(), values.clone());
+            let (company, day) = (context.company()?, last_day(&context)?);
+            copy.unrestricted(|copy| copy.include_held(company, &day))?;
+            run_command(command, values, copy, &database, globals)
+        })?
     } else {
         run_command(command, values, &mut store, &database, globals)?
     };
@@ -453,16 +496,8 @@ fn run_command(
     database: &Path,
     globals: &Globals,
 ) -> std::result::Result<Output, Failure> {
-    let mut context = Context {
-        store,
-        database,
-        company: globals
-            .company
-            .clone()
-            .or_else(|| std::env::var("BALANCE_COMPANY").ok()),
-        values,
-        progress: std::io::stderr().is_terminal(),
-    };
+    let mut context = Context::new(store, database, globals.company(), values);
+    context.progress = std::io::stderr().is_terminal();
     Ok((command.run)(&mut context)?)
 }
 
@@ -538,6 +573,7 @@ fn take_globals(
             }
             "--json" => globals.format = Some("json".into()),
             "--dry-run" => globals.dry_run = true,
+            "--with-held" => globals.with_held = true,
             "--help" | "-h" => globals.help = true,
             _ => rest.push(word.clone()),
         }
@@ -771,6 +807,7 @@ const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
     --format FORMAT    table, json, csv, html or xlsx. Default: table in a terminal, json otherwise\n  \
     --output FILE      Save the result to a new file\n  \
     --dry-run          Try a change on a temporary copy and report the result\n  \
+    --with-held        Show a report as if held vouchers were posted. See held list\n  \
     --help             Show the options of a command\n\n\
     \"balance-cli commands\" lists every command and option as JSON.\n\
     Exit codes: 0 done, 1 refused or failed, 2 wrong usage.\n";
@@ -846,7 +883,7 @@ fn catalogue() -> Value {
                 option
             }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "global_options": ["company", "as-user", "database", "format", "output", "dry-run"],
+        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held"],
     })
 }
 
@@ -1191,7 +1228,11 @@ mod tests {
             1,
             "differ by 1.00",
         );
-        desk.refused(&["voucher", "post", "--type", "gift"], 2, "must be one of");
+        desk.refused(
+            &["voucher", "post", "--type", "gift"],
+            1,
+            "Standard types are",
+        );
         desk.refused(
             &["voucher", "post", "--typ", "payment"],
             2,
@@ -1964,6 +2005,48 @@ mod tests {
     }
 
     #[test]
+    fn held_vouchers_count_only_when_asked_for() {
+        let desk = Desk::new("held");
+        desk.traders();
+        desk.ok(&[
+            "held",
+            "create",
+            "--hold",
+            "reversing",
+            "--type",
+            "journal",
+            "--date",
+            "2026-05-31",
+            "--until",
+            "2026-05-31",
+            "--debit",
+            "Rent=700",
+            "--credit",
+            "Capital=700",
+        ]);
+        let report = |day: &str, held: bool| {
+            let mut args = vec![
+                "report",
+                "ledger",
+                "Rent",
+                "--from",
+                "2026-05-01",
+                "--to",
+                day,
+            ];
+            if held {
+                args.push("--with-held");
+            }
+            desk.ok(&args).to_string().contains("700.00")
+        };
+        assert!(report("2026-05-31", true));
+        assert!(!report("2026-05-31", false));
+        assert!(!report("2026-06-01", true));
+        desk.refused(&["held", "post", "1"], 1, "only counts in reports");
+        desk.refused(&["held", "drop", "1", "--with-held"], 2, "for reports");
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();
@@ -1973,7 +2056,14 @@ mod tests {
         for command in commands() {
             assert!(!command.about.ends_with('.'), "{}", command.name);
             let globals = [
-                "company", "database", "format", "output", "dry-run", "json", "help",
+                "company",
+                "database",
+                "format",
+                "output",
+                "dry-run",
+                "with-held",
+                "json",
+                "help",
             ];
             for option in command.args {
                 assert!(

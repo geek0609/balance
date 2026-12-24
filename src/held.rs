@@ -1,0 +1,376 @@
+//! Vouchers kept out of the books: optional, memorandum, post-dated and
+//! reversing ones. They count only when they are posted, or in a report that
+//! asks for them.
+use crate::{
+    check_ledgers, insert_voucher_draft, opening, parse_date, validate_voucher, Error, Posting,
+    Result, Store, VoucherDraft, VoucherKind,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub(crate) const TABLES: &[&str] = &["held_vouchers", "held_voucher_lines"];
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS held_vouchers(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            hold TEXT NOT NULL CHECK(hold IN ('Optional', 'Memorandum', 'Post-dated', 'Reversing')),
+            kind TEXT NOT NULL,
+            voucher_type_id INTEGER REFERENCES voucher_types(id),
+            date TEXT NOT NULL,
+            until TEXT,
+            narration TEXT NOT NULL,
+            voucher_id INTEGER UNIQUE REFERENCES vouchers(id),
+            dropped INTEGER NOT NULL DEFAULT 0 CHECK(dropped IN (0, 1)),
+            CHECK((hold = 'Reversing') = (until IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS held_vouchers_company ON held_vouchers(company_id, date);
+        CREATE TABLE IF NOT EXISTS held_voucher_lines(
+            id INTEGER PRIMARY KEY,
+            held_id INTEGER NOT NULL REFERENCES held_vouchers(id),
+            ledger_id INTEGER NOT NULL REFERENCES ledgers(id),
+            amount INTEGER NOT NULL CHECK(amount != 0),
+            is_party INTEGER NOT NULL CHECK(is_party IN (0, 1))
+        );
+        CREATE INDEX IF NOT EXISTS held_voucher_lines_held ON held_voucher_lines(held_id);",
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Waiting for a decision.
+    Optional,
+    /// A note, such as money given out with the bill still to come.
+    Memorandum,
+    /// Posted once its date comes.
+    PostDated,
+    /// Only for reports up to a day, such as accruals at a month end.
+    Reversing,
+}
+impl Hold {
+    pub const ALL: [Self; 4] = [
+        Self::Optional,
+        Self::Memorandum,
+        Self::PostDated,
+        Self::Reversing,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Optional => "Optional",
+            Self::Memorandum => "Memorandum",
+            Self::PostDated => "Post-dated",
+            Self::Reversing => "Reversing",
+        }
+    }
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|hold| hold.as_str().eq_ignore_ascii_case(text))
+            .ok_or_else(|| Error::Validation(format!("Unknown kind of held voucher \"{text}\"")))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HeldVoucher {
+    pub id: i64,
+    pub hold: Hold,
+    pub kind: VoucherKind,
+    pub voucher_type_id: Option<i64>,
+    pub date: String,
+    /// Last day a reversing journal counts.
+    pub until: Option<String>,
+    pub narration: String,
+    pub postings: Vec<Posting>,
+    pub party_lines: Vec<usize>,
+    /// The voucher it became.
+    pub voucher_id: Option<i64>,
+    pub dropped: bool,
+}
+impl HeldVoucher {
+    pub fn open(&self) -> bool {
+        self.voucher_id.is_none() && !self.dropped
+    }
+}
+
+impl Store {
+    /// Keep a voucher out of the books. The id and outcome are ignored.
+    pub fn hold_voucher(&mut self, company: i64, draft: &HeldVoucher) -> Result<i64> {
+        let date = validate_voucher(&draft.date, &draft.postings)?;
+        check_ledgers(&self.conn, company, &draft.postings)?;
+        opening::check_no_control_postings(&self.conn, company, &draft.postings)?;
+        let until = draft.until.as_deref().map(parse_date).transpose()?;
+        if (draft.hold == Hold::Reversing) != until.is_some() {
+            return Err(Error::Validation(
+                "A reversing journal needs the last day it counts, and other vouchers have none"
+                    .into(),
+            ));
+        }
+        if until.is_some_and(|until| until < date) {
+            return Err(Error::Validation(
+                "The last day cannot be before the voucher date".into(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO held_vouchers(company_id, hold, kind, voucher_type_id, date, until, narration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![company, draft.hold.as_str(), draft.kind.as_str(), draft.voucher_type_id, date.to_string(), until.map(|d| d.to_string()), draft.narration.trim()],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (index, posting) in draft.postings.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO held_voucher_lines(held_id, ledger_id, amount, is_party) VALUES (?1, ?2, ?3, ?4)",
+                params![id, posting.ledger_id, posting.amount, draft.party_lines.contains(&index)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn held_vouchers(&self, company: i64) -> Result<Vec<HeldVoucher>> {
+        let mut lines = self.conn.prepare_cached(
+            "SELECT ledger_id, amount, is_party FROM held_voucher_lines WHERE held_id = ?1 ORDER BY id",
+        )?;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, hold, kind, voucher_type_id, date, until, narration, voucher_id, dropped
+             FROM held_vouchers WHERE company_id = ?1 ORDER BY date, id",
+        )?;
+        let mut rows = statement.query([company])?;
+        let mut found = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id = r.get(0)?;
+            let (postings, party_lines) = crate::read_voucher_postings(&mut lines.query([id])?)?;
+            found.push(HeldVoucher {
+                id,
+                hold: Hold::parse(&r.get::<_, String>(1)?)?,
+                kind: VoucherKind::parse(&r.get::<_, String>(2)?)?,
+                voucher_type_id: r.get(3)?,
+                date: r.get(4)?,
+                until: r.get(5)?,
+                narration: r.get(6)?,
+                voucher_id: r.get(7)?,
+                dropped: r.get(8)?,
+                postings,
+                party_lines,
+            });
+        }
+        Ok(found)
+    }
+
+    fn open_held(&self, company: i64, id: i64) -> Result<HeldVoucher> {
+        let held = self
+            .held_vouchers(company)?
+            .into_iter()
+            .find(|held| held.id == id)
+            .ok_or_else(|| Error::Validation(format!("There is no held voucher {id}")))?;
+        if !held.open() {
+            return Err(Error::Validation(format!(
+                "Held voucher {id} was already {}",
+                if held.dropped { "dropped" } else { "posted" }
+            )));
+        }
+        Ok(held)
+    }
+
+    /// Bring a held voucher into the books. Returns the voucher id.
+    pub fn post_held(
+        &mut self,
+        company: i64,
+        id: i64,
+        date: Option<&str>,
+        number: Option<&str>,
+    ) -> Result<i64> {
+        let held = self.open_held(company, id)?;
+        if held.hold == Hold::Reversing {
+            return Err(Error::Validation(
+                "A reversing journal only counts in reports. Post an ordinary journal instead"
+                    .into(),
+            ));
+        }
+        self.enter_held(company, &held, date, number)
+    }
+
+    fn enter_held(
+        &mut self,
+        company: i64,
+        held: &HeldVoucher,
+        date: Option<&str>,
+        number: Option<&str>,
+    ) -> Result<i64> {
+        let date = date.unwrap_or(&held.date);
+        let entered_as = match held.voucher_type_id {
+            Some(id) => self
+                .voucher_types(company)?
+                .into_iter()
+                .find(|t| t.id == id),
+            None => None,
+        };
+        let number = match (number, &entered_as) {
+            (Some(number), Some(kind)) => {
+                self.check_type_number(company, kind, number, date)?;
+                number.to_owned()
+            }
+            (Some(number), None) => number.to_owned(),
+            (None, Some(kind)) => self.next_type_number(company, kind, date)?,
+            (None, None) => self.next_voucher_number(company, held.kind, date)?,
+        };
+        let tx = self.conn.transaction()?;
+        let voucher = insert_voucher_draft(
+            &tx,
+            company,
+            VoucherDraft {
+                kind: held.kind,
+                reference: &number,
+                date,
+                narration: &held.narration,
+                postings: &held.postings,
+                party_lines: &held.party_lines,
+            },
+        )?;
+        let updated = tx.execute(
+            "UPDATE held_vouchers SET voucher_id = ?2 WHERE id = ?1 AND voucher_id IS NULL AND dropped = 0",
+            params![held.id, voucher],
+        )?;
+        if updated == 0 {
+            return Err(Error::Validation(
+                "It was posted or dropped meanwhile".into(),
+            ));
+        }
+        tx.commit()?;
+        if let Some(kind) = entered_as {
+            self.set_voucher_type(company, voucher, kind.id)?;
+        }
+        Ok(voucher)
+    }
+
+    /// Post every post-dated voucher whose day has come. Returns the ids of
+    /// the new vouchers.
+    pub fn post_due_vouchers(&mut self, company: i64, today: &str) -> Result<Vec<i64>> {
+        let today = parse_date(today)?.to_string();
+        let due: Vec<_> = self
+            .held_vouchers(company)?
+            .into_iter()
+            .filter(|held| held.open() && held.hold == Hold::PostDated && held.date <= today)
+            .collect();
+        let mut posted = Vec::new();
+        for held in due {
+            let voucher = self.enter_held(company, &held, None, None).map_err(|e| {
+                Error::Validation(format!(
+                    "Held voucher {}: {e}. {} before it were posted",
+                    held.id,
+                    posted.len()
+                ))
+            })?;
+            posted.push(voucher);
+        }
+        Ok(posted)
+    }
+
+    pub fn drop_held(&mut self, company: i64, id: i64) -> Result<()> {
+        self.open_held(company, id)?;
+        let updated: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE held_vouchers SET dropped = 1 WHERE company_id = ?1 AND id = ?2 AND voucher_id IS NULL RETURNING id",
+                params![company, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        updated
+            .map(|_| ())
+            .ok_or_else(|| Error::Validation("It was posted meanwhile".into()))
+    }
+
+    /// Enter the held vouchers that count on a day. For a temporary copy of
+    /// the books only, to see what a report would show with them.
+    pub(crate) fn include_held(&mut self, company: i64, on: &str) -> Result<usize> {
+        let on = parse_date(on)?.to_string();
+        let counting: Vec<_> = self
+            .held_vouchers(company)?
+            .into_iter()
+            .filter(|held| {
+                held.open() && held.date <= on && held.until.as_ref().is_none_or(|u| *u >= on)
+            })
+            .collect();
+        for held in &counting {
+            // The number does not matter here, and a type may ask for one.
+            self.enter_held(company, held, None, Some(&format!("Held {}", held.id)))?;
+        }
+        Ok(counting.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Category;
+
+    #[test]
+    fn held_vouchers_wait_for_their_day_or_a_decision() {
+        let mut store = Store::memory().unwrap();
+        let company = store.create_company("Held").unwrap();
+        let bank = store
+            .create_ledger(company, "Current", Category::Asset)
+            .unwrap();
+        let rent = store
+            .create_ledger(company, "Premises", Category::Expense)
+            .unwrap();
+        let draft = |hold, date: &str, until: Option<&str>| HeldVoucher {
+            id: 0,
+            hold,
+            kind: VoucherKind::Payment,
+            voucher_type_id: None,
+            date: date.into(),
+            until: until.map(str::to_owned),
+            narration: "Rent".into(),
+            postings: vec![
+                Posting {
+                    ledger_id: rent,
+                    amount: 500,
+                },
+                Posting {
+                    ledger_id: bank,
+                    amount: -500,
+                },
+            ],
+            party_lines: Vec::new(),
+            voucher_id: None,
+            dropped: false,
+        };
+        let mut hold = |hold, date, until| store.hold_voucher(company, &draft(hold, date, until));
+        let later = hold(Hold::PostDated, "2026-06-10", None).unwrap();
+        let maybe = hold(Hold::Optional, "2026-05-01", None).unwrap();
+        let accrual = hold(Hold::Reversing, "2026-05-31", Some("2026-05-31")).unwrap();
+        assert!(hold(Hold::Reversing, "2026-05-31", None).is_err());
+        assert!(hold(Hold::Optional, "2026-05-31", Some("2026-06-01")).is_err());
+        assert!(store.vouchers(company).unwrap().is_empty());
+
+        assert!(store
+            .post_due_vouchers(company, "2026-06-09")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .post_due_vouchers(company, "2026-06-10")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .post_due_vouchers(company, "2026-06-11")
+            .unwrap()
+            .is_empty());
+        assert!(store.post_held(company, later, None, None).is_err());
+        assert!(store.post_held(company, accrual, None, None).is_err());
+        let voucher = store
+            .post_held(company, maybe, Some("2026-05-02"), None)
+            .unwrap();
+        assert_eq!(
+            store.voucher(company, voucher).unwrap().unwrap().date,
+            "2026-05-02"
+        );
+        // The accrual counts on its last day and not afterwards.
+        assert_eq!(store.include_held(company, "2026-06-01").unwrap(), 0);
+        assert_eq!(store.include_held(company, "2026-05-31").unwrap(), 1);
+    }
+}

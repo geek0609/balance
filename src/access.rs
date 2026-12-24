@@ -92,6 +92,9 @@ const RECORDED: &[(&str, &str)] = &[
     ("stock_transfers", "Stock transfer"),
     ("stock_prices", "Price"),
     ("bank_clearances", "Bank clearance"),
+    ("voucher_types", "Voucher type"),
+    ("held_vouchers", "Held voucher"),
+    ("held_voucher_lines", "Held voucher line"),
     ("payroll_employees", "Employee"),
     ("payroll_accruals", "Salary"),
     ("salary_lines", "Salary structure"),
@@ -429,6 +432,20 @@ impl Store {
         let guarded = self.signed_in().is_some();
         self.unguard();
         let result = work(&self.conn);
+        if guarded {
+            self.guard();
+        }
+        result
+    }
+
+    /// Do work the role may not do itself, on a temporary copy.
+    pub(crate) fn unrestricted<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let guarded = self.signed_in().is_some();
+        self.unguard();
+        let result = work(self);
         if guarded {
             self.guard();
         }

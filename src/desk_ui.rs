@@ -30,6 +30,7 @@ const REPORTS: Menu = &[
             ("report ledger", "Ledger statement"),
             ("ledger list", "Ledger balances"),
             ("report exceptions", "Exceptions"),
+            ("held list", "Held vouchers"),
         ],
     ),
     (
@@ -92,18 +93,28 @@ const GST: Menu = &[
     ),
 ];
 
-const BANK: Menu = &[(
-    "Statements",
-    &[
-        ("bank import", "Import a statement"),
-        ("bank lines", "Statement lines"),
-        ("bank match", "Match"),
-        ("bank enter", "Enter a missing voucher"),
-        ("bank reconcile", "Reconciliation"),
-        ("bank clear", "Set a clearing date"),
-        ("bank unmatch", "Undo a match"),
-    ],
-)];
+const BANK: Menu = &[
+    (
+        "Statements",
+        &[
+            ("bank import", "Import a statement"),
+            ("bank lines", "Statement lines"),
+            ("bank match", "Match"),
+            ("bank enter", "Enter a missing voucher"),
+            ("bank reconcile", "Reconciliation"),
+            ("bank clear", "Set a clearing date"),
+            ("bank unmatch", "Undo a match"),
+        ],
+    ),
+    (
+        "Cheques",
+        &[
+            ("cheque list", "Cheques and transfers"),
+            ("cheque set", "Record a cheque"),
+            ("cheque print", "Print a cheque"),
+        ],
+    ),
+];
 
 const ACCESS: Menu = &[
     (
