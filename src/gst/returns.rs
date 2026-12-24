@@ -696,6 +696,9 @@ pub struct Gstr3b {
     pub brought: TaxTotals,
     /// Tax of earlier months' notes that no liability has absorbed yet.
     pub excess_notes: TaxTotals,
+    /// Credit on purchases marked as blocked, which is also in `credit`.
+    pub blocked: TaxTotals,
+    pub changes: super::CreditChanges,
     /// The business may not claim credit for its purchases.
     without_credit: bool,
 }
@@ -711,7 +714,10 @@ fn plus(total: &mut TaxTotals, line: &GstLine, sign: i64) {
 /// IGST credit first, then CGST and SGST credit against their own head and IGST.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Payment {
+    /// Tax met from credit, by the tax.
     pub from_credit: TaxTotals,
+    /// The same, by the credit it came from.
+    pub credit_used: TaxTotals,
     pub cash: TaxTotals,
     pub carried_forward: TaxTotals,
 }
@@ -730,6 +736,7 @@ pub fn set_off(due: TaxTotals, credit: TaxTotals) -> Payment {
         sgst: credit.sgst.max(0),
         cess: credit.cess.max(0),
     };
+    let had = credit;
     let take = |due: &mut i64, credit: &mut i64| {
         let used = (*due).min(*credit);
         *due -= used;
@@ -760,6 +767,12 @@ pub fn set_off(due: TaxTotals, credit: TaxTotals) -> Payment {
             cess: start.cess - left.cess,
         },
         cash: left,
+        credit_used: TaxTotals {
+            igst: had.igst - credit.igst,
+            cgst: had.cgst - credit.cgst,
+            sgst: had.sgst - credit.sgst,
+            cess: had.cess - credit.cess,
+        },
         carried_forward: credit,
     }
 }
@@ -816,6 +829,9 @@ impl Gstr3b {
                     r.inward[0][usize::from(!s.interstate)] += value;
                 } else if !r.without_credit {
                     plus(&mut r.credit, line, s.sign);
+                    if s.blocked {
+                        plus(&mut r.blocked, line, s.sign);
+                    }
                 }
             }
         }
@@ -837,6 +853,40 @@ impl Gstr3b {
         total
     }
 
+    /// Credit after what is blocked or given back.
+    fn net_credit(&self) -> TaxTotals {
+        let (all, back) = (self.all_credit(), self.given_back());
+        let (other, again) = (self.changes.other, self.changes.reclaimed);
+        TaxTotals {
+            igst: all.igst - back.igst - other.igst + again.igst,
+            cgst: all.cgst - back.cgst - other.cgst + again.cgst,
+            sgst: all.sgst - back.sgst - other.sgst + again.sgst,
+            cess: all.cess - back.cess - other.cess + again.cess,
+        }
+    }
+
+    /// Credit that never comes back: blocked, and under rules 42 and 43.
+    fn given_back(&self) -> TaxTotals {
+        let (blocked, rules) = (self.blocked, self.changes.rules);
+        TaxTotals {
+            igst: blocked.igst + rules.igst,
+            cgst: blocked.cgst + rules.cgst,
+            sgst: blocked.sgst + rules.sgst,
+            cess: blocked.cess + rules.cess,
+        }
+    }
+
+    /// Other credit with what is taken again.
+    fn other_credit(&self) -> TaxTotals {
+        let (own, again) = (self.credit, self.changes.reclaimed);
+        TaxTotals {
+            igst: own.igst + again.igst,
+            cgst: own.cgst + again.cgst,
+            sgst: own.sgst + again.sgst,
+            cess: own.cess + again.cess,
+        }
+    }
+
     pub fn payment(&self) -> Payment {
         self.settle().0
     }
@@ -849,7 +899,7 @@ impl Gstr3b {
             self.taxed.tax.sgst - self.excess_notes.sgst,
             self.taxed.tax.cess + self.zero_rated.tax.cess - self.excess_notes.cess,
         ];
-        let (own, brought) = (self.all_credit(), self.brought);
+        let (own, brought) = (self.net_credit(), self.brought);
         let mut credit = [
             own.igst + brought.igst,
             own.cgst + brought.cgst,
@@ -949,8 +999,14 @@ impl Gstr3b {
                 "(A)(3) Inward, liable to reverse charge",
                 self.reverse_credit,
             ),
-            ("(A)(5) All other credit", self.credit),
-            ("(C) Net credit", self.all_credit()),
+            ("(A)(5) All other credit", self.other_credit()),
+            ("(B)(1) Blocked, and reversed for good", self.given_back()),
+            ("(B)(2) Reversed for now", self.changes.other),
+            ("(C) Net credit", self.net_credit()),
+            (
+                "(D)(1) Reclaimed, included in (A)(5)",
+                self.changes.reclaimed,
+            ),
         ] {
             row(&mut table, text, None, Some(tax));
         }
@@ -985,7 +1041,7 @@ impl Gstr3b {
             row(&mut table, text, None, Some(tax));
         }
         table.notes.push(
-            "Credit brought forward starts with the opening balances of the input tax ledgers and follows every month since. Blocked credit and reversals are not known to the books. Check both against the portal's credit ledger and GSTR-2B.".into(),
+            "Credit brought forward starts with the opening balances of the input tax ledgers and follows every month since. Give credit back with gst reverse-credit. Check the credit against the portal's credit ledger and GSTR-2B.".into(),
         );
         table
     }
@@ -1051,11 +1107,11 @@ impl Gstr3b {
                     tax(Some("IMPS"), self.import_services),
                     tax(Some("ISRC"), self.reverse_credit),
                     tax(Some("ISD"), nothing),
-                    tax(Some("OTH"), self.credit),
+                    tax(Some("OTH"), self.other_credit()),
                 ],
-                "itc_rev": [tax(Some("RUL"), nothing), tax(Some("OTH"), nothing)],
-                "itc_net": tax(None, self.all_credit()),
-                "itc_inelg": [tax(Some("RUL"), nothing), tax(Some("OTH"), nothing)],
+                "itc_rev": [tax(Some("RUL"), self.given_back()), tax(Some("OTH"), self.changes.other)],
+                "itc_net": tax(None, self.net_credit()),
+                "itc_inelg": [tax(Some("RUL"), self.changes.reclaimed), tax(Some("OTH"), nothing)],
             },
             "inward_sup": {
                 "isup_details": [
@@ -1110,24 +1166,33 @@ impl Store {
         r.brought = self.opening_tax_credit(company, &period.from)?;
         if let Some(start) = start.filter(|start| *start < period.from) {
             let mut months: BTreeMap<String, Vec<Supply>> = BTreeMap::new();
+            // A month without a bill may still change the credit.
+            let mut day = crate::parse_date(&start)?;
+            while day.to_string() < period.from {
+                months.entry(day.format("%Y-%m").to_string()).or_default();
+                day = day + chrono::Months::new(1);
+            }
             for supply in self.gst_supplies(company, &start, &period.day_before()?)? {
                 months
                     .entry(supply.date[..7].to_owned())
                     .or_default()
                     .push(supply);
             }
-            for supplies in months.values() {
+            for (name, supplies) in &months {
                 let mut month = Gstr3b {
                     brought: r.brought,
                     excess_notes: r.excess_notes,
                     ..Default::default()
                 };
+                month.changes =
+                    self.credit_changes(company, &format!("{name}-01"), &format!("{name}-31"))?;
                 month.add_supplies(supplies);
                 let (payment, excess) = month.settle();
                 r.brought = payment.carried_forward;
                 r.excess_notes = excess;
             }
         }
+        r.changes = self.credit_changes(company, &period.from, &period.to)?;
         r.add_supplies(&self.gst_supplies(company, &period.from, &period.to)?);
         Ok(r)
     }

@@ -45,7 +45,7 @@ const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
 
 /// Options shared by everything that makes an invoice. The first is a
 /// placeholder for the order or note it is made from.
-pub(super) const INVOICE_ARGS: [Arg; 19] = [
+pub(super) const INVOICE_ARGS: [Arg; 20] = [
     arg("source", Name, "Source").must(),
     arg(
         "ledger",
@@ -75,6 +75,11 @@ pub(super) const INVOICE_ARGS: [Arg; 19] = [
         "Charge IGST on an export or a supply to a SEZ",
     ),
     arg(
+        "no-credit",
+        Flag,
+        "The law allows no input credit for this purchase, such as food or a car. Its tax becomes cost",
+    ),
+    arg(
         "round-off",
         Name,
         "Round the total to a rupee with this ledger",
@@ -97,16 +102,16 @@ pub(super) const INVOICE_ARGS: [Arg; 19] = [
         "Allow the customer's credit limit to be exceeded",
     ),
 ];
-const INVOICE_CREATE: [Arg; 22] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 22];
+const INVOICE_CREATE: [Arg; 23] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 23];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
-    while index < 20 {
+    while index < 21 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
-    args[20] = super::currency::CURRENCY;
-    args[21] = super::currency::EXCHANGE_RATE;
+    args[21] = super::currency::CURRENCY;
+    args[22] = super::currency::EXCHANGE_RATE;
     args
 };
 
@@ -910,6 +915,7 @@ pub(super) fn gst_choices(c: &Context<'_>, company: i64) -> Result<Option<GstCho
         place_of_supply: c.optional("place-of-supply").map(str::to_owned),
         reverse_charge: c.flag("reverse-charge"),
         export_with_tax: c.flag("export-with-tax"),
+        no_credit: c.flag("no-credit"),
         round_off: c
             .optional("round-off")
             .map(|name| c.ledger_named(company, name))

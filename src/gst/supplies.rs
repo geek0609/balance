@@ -33,6 +33,8 @@ pub struct Supply {
     pub abroad: bool,
     /// The party has no state, so it counts as local.
     pub stateless: bool,
+    /// Its tax may not be claimed as credit.
+    pub blocked: bool,
     pub reverse_charge: bool,
     pub original_number: String,
     pub original_date: String,
@@ -69,6 +71,8 @@ pub struct GstChoices {
     pub reverse_charge: bool,
     /// Charge IGST on an export or a supply to a SEZ instead of using a bond.
     pub export_with_tax: bool,
+    /// The law allows no credit for this purchase, so its tax is cost.
+    pub no_credit: bool,
     /// Round the total to the nearest rupee using this ledger.
     pub round_off: Option<i64>,
 }
@@ -79,6 +83,7 @@ pub struct TaxedInvoice {
     pub draft: InvoiceDraft,
     lines: Vec<GstLine>,
     details: VoucherDetails,
+    blocked: bool,
 }
 
 struct Party {
@@ -130,6 +135,7 @@ impl Store {
         )?;
         write_voucher_details(&tx, company, voucher, &taxed.details)?;
         write_lines(&tx, company, voucher, &taxed.lines)?;
+        super::payment::mark_blocked(&tx, company, voucher, taxed.blocked)?;
         tx.commit()?;
         Ok(invoice)
     }
@@ -189,6 +195,7 @@ impl Store {
         )?;
         write_voucher_details(&tx, company, voucher, &taxed.details)?;
         write_lines(&tx, company, voucher, &taxed.lines)?;
+        super::payment::mark_blocked(&tx, company, voucher, taxed.blocked)?;
         tx.commit()?;
         Ok(())
     }
@@ -292,10 +299,17 @@ impl Store {
         let due =
             !(party.abroad || sez) || choices.export_with_tax || (choices.reverse_charge && !sale);
         // Without input credit the tax is part of what the goods cost.
+        if choices.no_credit && (sale || choices.reverse_charge) {
+            return Err(Error::Validation(
+                "Only a purchase the supplier charges tax on can go without credit. For reverse charge use gst reverse-credit".into(),
+            ));
+        }
+        let blocked = choices.no_credit;
         let cost = !sale
-            && ["Composition", "Unregistered", "Unregistered/Consumer"]
-                .iter()
-                .any(|kind| business.registration_type.eq_ignore_ascii_case(kind));
+            && (blocked
+                || ["Composition", "Unregistered", "Unregistered/Consumer"]
+                    .iter()
+                    .any(|kind| business.registration_type.eq_ignore_ascii_case(kind)));
         for ((rate, cess), taxable) in by_rate {
             let share = |rate: i64| -> Result<i64> {
                 i64::try_from((taxable * i128::from(rate) * 2 + 100_000) / 200_000)
@@ -364,6 +378,7 @@ impl Store {
         Ok(TaxedInvoice {
             draft,
             lines,
+            blocked,
             details: VoucherDetails {
                 party_name: party.name,
                 party_gstin: party.gstin,
@@ -622,6 +637,7 @@ impl Store {
                 state_code(&supply.pos)
             };
             supply.pos = place.unwrap_or_default().into();
+            supply.blocked = self.is_blocked_credit(source)?;
             supply.stateless = !supply.abroad
                 && party_state.is_none()
                 && party_ledger.is_some_and(|id| !book.is_till(id));

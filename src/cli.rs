@@ -1686,6 +1686,66 @@ mod tests {
         trade("sale", "Asha", 5, 100, "2026-06-06");
         trade("sale", "Asha", 5, 100, "2026-06-07");
         assert_eq!(line("2026-06", "Paid in cash"), pair("35.00", "45.00"));
+        // Paying each month empties the tax ledgers.
+        let pay = |month: &str| {
+            run(&format!(
+                "gst pay --month {month} --bank Bank --challan 77 --date 2026-07-20"
+            ))
+        };
+        assert_eq!(pay("2026-04")["paid"], "0.00");
+        assert_eq!(pay("2026-05")["paid"], "0.00");
+        let june = pay("2026-06");
+        assert_eq!(
+            (&june["from_credit"], &june["paid"]),
+            (&json!("100.00"), &json!("80.00"))
+        );
+        for ledger in ["Input CGST", "Input SGST", "Output CGST", "Output SGST"] {
+            assert_eq!(
+                desk.row(&["ledger", "list"], "name", ledger)["balance"],
+                "0.00",
+                "{ledger}"
+            );
+        }
+        desk.refused(
+            &[
+                "gst",
+                "pay",
+                "--month",
+                "2026-06",
+                "--bank",
+                "Bank",
+                "--challan",
+                "78",
+            ],
+            1,
+            "already pays this period",
+        );
+        // Blocked credit is cost, and given back credit can be taken again.
+        let car = run(
+            r#"invoice create --kind purchase --party Metro --date 2026-07-02 --line "Soap;qty=1;rate=100" --no-credit"#,
+        );
+        assert_eq!(
+            (&car["total"], &car["taxes"]),
+            (&json!("118.00"), &json!([]))
+        );
+        run(
+            r#"invoice create --kind purchase --party Metro --date 2026-07-03 --line "Soap;qty=1;rate=100""#,
+        );
+        assert_eq!(
+            line("2026-07", "(B)(1) Blocked, and reversed for good"),
+            pair("9.00", "9.00")
+        );
+        assert_eq!(line("2026-07", "(C) Net credit"), pair("9.00", "9.00"));
+        run("gst reverse-credit --why other --ledger Rent --cgst 9 --sgst 9 --date 2026-07-31");
+        assert_eq!(
+            line("2026-07", "Credit carried forward"),
+            pair("0.00", "0.00")
+        );
+        run("gst reverse-credit --why reclaimed --ledger Rent --cgst 9 --sgst 9 --date 2026-08-31");
+        assert_eq!(
+            line("2026-09", "Credit brought forward"),
+            pair("9.00", "9.00")
+        );
         // Income starts at nothing in the next year.
         let trial = run("report trial-balance --from 2027-04-01 --to 2027-04-30 --detail ledgers");
         assert_eq!(closing(&trial, "Sales"), None, "{trial}");

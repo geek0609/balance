@@ -52,15 +52,15 @@ const MONEY: [Arg; 13] = [
     super::currency::CURRENCY,
     super::currency::EXCHANGE_RATE,
 ];
-const INVOICE_UPDATE: [Arg; 20] = {
-    let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 20];
+const INVOICE_UPDATE: [Arg; 21] = {
+    let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 21];
     args[1] = arg(
         "party",
         Name,
         "Another customer or supplier, while nothing is settled",
     );
     let mut index = 2;
-    while index < 20 {
+    while index < 21 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
@@ -314,6 +314,7 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
         let kept = c.store.voucher_details(company, saved.voucher_id)?;
         choices.reverse_charge |= kept.reverse_charge;
         choices.export_with_tax |= old.tax_amount != 0;
+        choices.no_credit |= c.store.is_blocked_credit(saved.voucher_id)?;
         if choices.place_of_supply.is_none()
             && c.optional("party").is_none()
             && !kept.place_of_supply.is_empty()

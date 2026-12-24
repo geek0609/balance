@@ -1,7 +1,7 @@
 //! GST rates, returns, e-invoices and e-way bills.
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, FROM, TO};
 use crate::{
-    gst::{parse_percent, Rate, RateOwner, Section, Transport},
+    gst::{parse_percent, GstPayment, Rate, RateOwner, Section, TaxTotals, Transport},
     reports::Period,
     Error, Result, VoucherKind,
 };
@@ -187,6 +187,107 @@ pub(super) const COMMANDS: &[Command] = &[
                     crate::format_amount(tax)
                 ),
             )
+        },
+    },
+    Command {
+        name: "gst pay",
+        about: "Set the month's credit off against its tax and pay the rest from the bank, as GSTR-3B works it out",
+        writes: true,
+        args: &[
+            MONTH,
+            FROM,
+            TO,
+            arg("bank", Name, "Bank ledger").must(),
+            arg("challan", Text, "Challan number (CPIN). Needed when money is paid"),
+            arg("date", Date, "Defaults to today"),
+            arg("round-off", Name, "Pay whole rupees and keep the difference in this ledger"),
+            arg("interest", Amount, "Interest and late fee paid with it"),
+            arg("interest-ledger", Name, "Expense ledger for them"),
+            arg("number", Text, "Voucher number. Defaults to the next one"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            let date = c.date_or_today("date")?;
+            let named = |c: &Context<'_>, name: &str| {
+                c.optional(name)
+                    .map(|text| c.ledger_named(company, text))
+                    .transpose()
+            };
+            let number = match c.optional("number") {
+                Some(number) => number.to_owned(),
+                None => c
+                    .store
+                    .next_voucher_number(company, VoucherKind::Payment, &date)?,
+            };
+            let challan = c.text("challan").to_owned();
+            let payment = GstPayment {
+                period: &period,
+                bank: c.ledger(company, "bank")?,
+                date: &date,
+                number: &number,
+                challan: &challan,
+                extra: c.amount("interest")?.unwrap_or(0),
+                extra_ledger: named(c, "interest-ledger")?,
+                round_off: named(c, "round-off")?,
+            };
+            let paid = c.store.pay_gst(company, &payment)?;
+            Ok(Output::Value(json!({
+                "voucher": paid.voucher,
+                "number": number,
+                "from_credit": crate::format_amount(paid.from_credit),
+                "paid": crate::format_amount(paid.cash),
+                "message": format!(
+                    "GST for {} settled: {} from credit and {} from the bank",
+                    period.label(),
+                    crate::format_amount(paid.from_credit),
+                    crate::format_amount(paid.cash)
+                ),
+            })))
+        },
+    },
+    Command {
+        name: "gst reverse-credit",
+        about: "Give input credit back, or take it again, with a journal against an expense",
+        writes: true,
+        args: &[
+            arg("why", Choice(&["rules", "other", "reclaimed"]), "rules: for good, under rules 42 and 43. other: for now, such as a supplier unpaid for 180 days. reclaimed: taken again").must(),
+            arg("ledger", Name, "Expense ledger that bears it").must(),
+            arg("igst", Amount, "IGST"),
+            arg("cgst", Amount, "CGST"),
+            arg("sgst", Amount, "SGST"),
+            arg("cess", Amount, "Cess"),
+            arg("date", Date, "Defaults to today"),
+            arg("number", Text, "Journal number. Defaults to the next one"),
+            arg("narration", Text, "Narration"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let date = c.date_or_today("date")?;
+            let ledger = c.ledger(company, "ledger")?;
+            let of = |name: &str| c.amount(name).map(Option::unwrap_or_default);
+            let tax = TaxTotals {
+                igst: of("igst")?,
+                cgst: of("cgst")?,
+                sgst: of("sgst")?,
+                cess: of("cess")?,
+            };
+            let number = match c.optional("number") {
+                Some(number) => number.to_owned(),
+                None => c
+                    .store
+                    .next_voucher_number(company, VoucherKind::Journal, &date)?,
+            };
+            let why = c.text("why").to_owned();
+            let narration = match (c.text("narration"), why.as_str()) {
+                ("", "reclaimed") => "GST credit reclaimed".to_owned(),
+                ("", _) => "GST credit reversed".to_owned(),
+                (own, _) => own.to_owned(),
+            };
+            let id = c
+                .store
+                .change_credit(company, &why, tax, ledger, &date, &number, &narration)?;
+            done(id, format!("Journal {number} posted"))
         },
     },
     Command {
