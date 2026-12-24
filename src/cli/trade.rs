@@ -673,7 +673,13 @@ const LINE_FIELDS: &[&str] = &[
     "qty", "rate", "discount", "ledger", "godown", "batch", "free",
 ];
 
-fn invoice_line(c: &Context<'_>, company: i64, value: &Value) -> Result<InvoiceLine> {
+fn invoice_line(
+    c: &Context<'_>,
+    company: i64,
+    party: i64,
+    date: &str,
+    value: &Value,
+) -> Result<InvoiceLine> {
     let map = fields(value, "item", LINE_FIELDS)?;
     let need = |key: &str| {
         field(&map, key)
@@ -697,6 +703,22 @@ fn invoice_line(c: &Context<'_>, company: i64, value: &Value) -> Result<InvoiceL
         }
         None => None,
     };
+    let (rate, discount) = match (field(&map, "rate"), field(&map, "discount")) {
+        (Some(rate), discount) => (amount(rate)?, discount.map(str::to_owned)),
+        (None, discount) => {
+            let level = c
+                .store
+                .party_price(company, party, item, date, billed)?
+                .ok_or_else(|| {
+                    Error::Validation(format!(
+                        "An invoice line needs rate, as the party has no price list with this item: {value}"
+                    ))
+                })?;
+            let listed = (level.discount > 0)
+                .then(|| format!("{}%", format_quantity(level.discount.into())));
+            (level.unit_price, discount.map(str::to_owned).or(listed))
+        }
+    };
     Ok(InvoiceLine {
         item_id: item,
         location_id: c.godown(company, field(&map, "godown"))?,
@@ -707,9 +729,9 @@ fn invoice_line(c: &Context<'_>, company: i64, value: &Value) -> Result<InvoiceL
         extra_allocations: Vec::new(),
         quantity: billed + free,
         billed_quantity: (free != 0).then_some(billed),
-        unit_price: amount(need("rate")?)?,
+        unit_price: rate,
         rate_basis: None,
-        discount: match field(&map, "discount") {
+        discount: match discount.as_deref() {
             None => InvoiceDiscount::None,
             Some(text) => match text.strip_suffix('%') {
                 Some(rate) => InvoiceDiscount::Percent(rate.trim().to_owned()),
@@ -730,7 +752,7 @@ pub(super) fn invoice_draft(
     let lines = c
         .list("line")
         .iter()
-        .map(|value| invoice_line(c, company, value))
+        .map(|value| invoice_line(c, company, party, &date, value))
         .collect::<Result<Vec<_>>>()?;
     let mut taxes = Vec::new();
     for entry in c.list("tax") {

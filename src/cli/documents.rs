@@ -598,6 +598,8 @@ fn find_note(c: &Context<'_>, company: i64) -> Result<crate::stock_notes::StockN
 }
 
 fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDraft> {
+    let party = c.ledger(company, "party")?;
+    let date = c.date_or_today("date")?;
     let lines = c
         .list("line")
         .iter()
@@ -607,18 +609,27 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
                 field(&map, key)
                     .ok_or_else(|| Error::Validation(format!("A line needs {key}: {value}")))
             };
+            let item = c.item_named(company, need("item")?)?;
+            let quantity = parse_quantity(need("qty")?)?;
             Ok(OrderLine {
-                item_id: c.item_named(company, need("item")?)?,
-                quantity: parse_quantity(need("qty")?)?,
-                unit_price: amount(need("rate")?)?,
+                item_id: item,
+                quantity,
+                unit_price: match field(&map, "rate") {
+                    Some(rate) => amount(rate)?,
+                    None => c
+                        .store
+                        .party_price(company, party, item, &date, quantity)?
+                        .map(|level| level.net_price())
+                        .ok_or_else(|| Error::Validation(format!("A line needs rate: {value}")))?,
+                },
             })
         })
         .collect::<Result<_>>()?;
     Ok(OrderDraft {
         kind: invoice_kind(c.text("kind")),
-        party_ledger_id: c.ledger(company, "party")?,
+        party_ledger_id: party,
         reference: c.document_number(company, papers)?,
-        date: c.date_or_today("date")?,
+        date,
         expected_on: c.date("expected")?,
         notes: c.text("notes").to_owned(),
         lines,

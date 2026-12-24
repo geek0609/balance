@@ -13,6 +13,7 @@ use crate::{
     payroll::{EmployeeDraft, PayAmount, PayHeadDraft, PayHeadKind, PayrollDraft},
     payroll_payments::PayrollPaymentDraft,
     payroll_returns::HeadUse,
+    pricing::PriceLevel,
     reorder::ReorderRule,
     salaries::{parse_days, Pay, Rounding, SalaryLine},
     stock_counts::{CountLine, StockCountDraft},
@@ -688,6 +689,8 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("item", Name, "Stock item").must().bare(),
             arg("price", Amount, "Price per unit").must(),
             arg("list", Text, "Price list. Defaults to Standard"),
+            arg("from-quantity", Text, "Only when at least this many are bought"),
+            arg("discount", Text, "Discount in percent"),
             DATE,
             arg("reason", Text, "Reason"),
         ],
@@ -703,7 +706,12 @@ pub(super) const COMMANDS: &[Command] = &[
                 None => c.store.create_price_list(company, &wanted)?,
             };
             let reason = c.optional("reason").unwrap_or("Price set").to_owned();
-            let id = c.store.record_stock_price(company, list, item, &date, price, &reason)?;
+            let level = PriceLevel {
+                unit_price: price,
+                from_quantity: c.optional("from-quantity").map(parse_quantity).transpose()?.unwrap_or(0),
+                discount: c.optional("discount").map(|text| parse_quantity(text.trim_end_matches('%'))).transpose()?.unwrap_or(0),
+            };
+            let id = c.store.record_price_level(company, list, item, &date, level, &reason)?;
             done(id, format!("Price saved in {wanted}"))
         },
     },
@@ -720,7 +728,9 @@ pub(super) const COMMANDS: &[Command] = &[
                 ("Item", Column::Text),
                 ("Unit", Column::Text),
                 ("From", Column::Date),
+                ("From quantity", Column::Quantity),
                 ("Price", Column::Money),
+                ("Discount %", Column::Quantity),
                 ("Reason", Column::Text),
             ])?;
             for p in c.store.stock_price_history(company, list)? {
@@ -728,7 +738,9 @@ pub(super) const COMMANDS: &[Command] = &[
                     p.item.into(),
                     p.unit.into(),
                     p.effective_date.into(),
+                    p.from_quantity.into(),
                     p.unit_price.into(),
+                    p.discount.into(),
                     p.reason.into(),
                 ]);
             }
@@ -743,6 +755,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("ledger", Name, "Ledger").must().bare(),
             arg("credit-days", Number, "Credit period in days"),
             arg("credit-limit", Amount, "Highest amount outstanding"),
+            arg("price-list", Text, "Price list for this party, or none"),
         ],
         run: |c| {
             let company = c.company()?;
@@ -756,6 +769,15 @@ pub(super) const COMMANDS: &[Command] = &[
                 credit_limit: c.amount("credit-limit")?.or(before.credit_limit),
             };
             c.store.save_ledger_terms(company, ledger, &terms)?;
+            if let Some(name) = c.optional("price-list").map(str::to_owned) {
+                let list = if name.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    let lists: Vec<_> = c.store.price_lists(company)?.into_iter().map(|l| (l.id, l.name)).collect();
+                    Some(pick("price list", &name, &lists)?)
+                };
+                c.store.set_party_price_list(company, ledger, list)?;
+            }
             done(ledger, "Terms saved")
         },
     },

@@ -1229,6 +1229,40 @@ mod tests {
     }
 
     #[test]
+    fn a_partys_price_list_fills_the_rate() {
+        let desk = Desk::new("levels");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("price set Bolt --price 50 --list Dealers --date 2026-04-01");
+        run("price set Bolt --price 45 --list Dealers --date 2026-04-01 --from-quantity 10 --discount 10%");
+        let sale = |quantity: &str, party: &str| {
+            format!(
+                r#"invoice create --kind sale --party {party} --date 2026-06-01 --line "Bolt;qty={quantity}" --no-gst"#
+            )
+        };
+        let unlisted = words(&sale("1", "Asha"));
+        desk.refused(
+            &unlisted.iter().map(String::as_str).collect::<Vec<_>>(),
+            1,
+            "no price list",
+        );
+        run("ledger terms Asha --price-list Dealers");
+        for (number, quantity, total) in [("1", "9", "450.00"), ("2", "10", "405.00")] {
+            run(&sale(quantity, "Asha"));
+            assert_eq!(desk.ok(&["invoice", "show", number])["total"], total);
+        }
+        run("ledger terms Asha --price-list none");
+        desk.refused(
+            &unlisted.iter().map(String::as_str).collect::<Vec<_>>(),
+            1,
+            "no price list",
+        );
+    }
+
+    #[test]
     fn salaries_reach_the_fund_the_insurance_and_the_tax_office() {
         let desk = Desk::new("returns");
         desk.traders();

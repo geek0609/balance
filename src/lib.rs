@@ -90,7 +90,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 119;
+const SCHEMA_VERSION: i64 = 120;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -592,6 +592,7 @@ impl Store {
         .chain(auto_backup::TABLES)
         .chain(print_setup::TABLES)
         .chain(payroll_returns::TABLES)
+        .chain(pricing::TABLES)
         .chain(gst::REVERSE_TABLES)
         {
             let exists: bool = store.conn.query_row(
@@ -1222,6 +1223,7 @@ impl Store {
                 (117, auto_backup::migrate),
                 (118, print_setup::migrate),
                 (119, payroll_returns::migrate),
+                (120, pricing::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

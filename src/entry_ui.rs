@@ -72,6 +72,8 @@ struct ItemRow {
     free: String,
     batch: String,
     ledger: String,
+    /// The rate and discount filled in, and the quantity they are for.
+    offered: Option<[String; 3]>,
 }
 
 impl ItemRow {
@@ -1136,17 +1138,6 @@ impl App {
                     if done && index + 1 == count && row.blank() {
                         ended = chain.from == Some(chain.ids.len());
                     }
-                    if done && row.rate.is_empty() {
-                        let item =
-                            entries.id_of(&self.store, company, Source::StockItem, &row.item);
-                        let rate = item.and_then(|item| {
-                            self.store
-                                .last_rate(company, side, party, item)
-                                .ok()
-                                .flatten()
-                        });
-                        row.rate = rate.map(format_amount).unwrap_or_default();
-                    }
                     chain.text(
                         ui,
                         ui.id().with(("quantity", index)),
@@ -1154,6 +1145,22 @@ impl App {
                         80.0,
                         "",
                     );
+                    // An offered rate follows the quantity until it is typed over.
+                    let follows = row.offered.as_ref().is_some_and(|[rate, off, quantity]| {
+                        *rate == row.rate && *off == row.discount && *quantity != row.quantity
+                    });
+                    if (done && row.rate.is_empty()) || follows {
+                        let item =
+                            entries.id_of(&self.store, company, Source::StockItem, &row.item);
+                        if let Some(item) = item {
+                            let (rate, discount) =
+                                self.offered_rate(company, side, party, item, &form.date, row);
+                            row.offered =
+                                Some([rate.clone(), discount.clone(), row.quantity.clone()]);
+                            row.rate = rate;
+                            row.discount = discount;
+                        }
+                    }
                     chain.text(ui, ui.id().with(("rate", index)), &mut row.rate, 90.0, "");
                     chain.text(
                         ui,
@@ -1299,6 +1306,40 @@ impl App {
             ui.checkbox(&mut form.reverse_charge, "Reverse charge");
             ui.checkbox(&mut form.export_with_tax, "Export or SEZ with IGST");
         });
+    }
+
+    /// The rate to offer for an item: the party's price list, or what the item
+    /// last cost. The discount stays as typed when the list has none.
+    fn offered_rate(
+        &self,
+        company: i64,
+        side: InvoiceKind,
+        party: Option<i64>,
+        item: i64,
+        date: &str,
+        row: &ItemRow,
+    ) -> (String, String) {
+        let quantity = balance::parse_quantity(&row.quantity).unwrap_or(0);
+        let listed = party.and_then(|party| {
+            self.store
+                .party_price(company, party, item, date, quantity)
+                .ok()
+                .flatten()
+        });
+        if let Some(level) = listed {
+            let offered = row.offered.as_ref().is_some_and(|o| o[1] == row.discount);
+            let discount = if level.discount > 0 {
+                format!("{}%", balance::format_quantity(level.discount.into()))
+            } else if offered {
+                String::new()
+            } else {
+                row.discount.clone()
+            };
+            return (format_amount(level.unit_price), discount);
+        }
+        let last = self.store.last_rate(company, side, party, item);
+        let rate = last.ok().flatten().map(format_amount).unwrap_or_default();
+        (rate, row.discount.clone())
     }
 
     fn preview_entry(&mut self, company: i64, entries: &Entries, form: &mut EntryForm) {
@@ -2017,6 +2058,7 @@ fn fill_invoice(form: &mut EntryForm, values: &Map<String, Value>) {
                 free: text("free"),
                 batch: text("batch"),
                 ledger: text("ledger"),
+                offered: None,
             }
         })
         .collect();
