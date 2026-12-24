@@ -5,7 +5,7 @@ use super::{
     Kind::*, Output, AS_OF, FROM, TO,
 };
 use crate::{
-    budgets::{BudgetDraft, BudgetTarget},
+    budgets::{BudgetDraft, BudgetTarget, GroupTarget},
     costs::CostShare,
     format_amount, format_quantity,
     manufacturing::{ComponentDraft, MaterialDraft, ProductionDraft, StockBucket},
@@ -225,13 +225,14 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "budget create",
-        about: "Set planned amounts for ledgers. The same name again makes a new version",
+        about: "Set planned amounts for ledgers and groups. The same name again makes a new version",
         writes: true,
         args: &[
             NAME,
             arg("from", Date, "First day").must(),
             arg("to", Date, "Last day").must(),
-            arg("target", Text, "Ledger=amount").must().many(),
+            arg("target", Text, "Ledger=amount").many(),
+            arg("group", Text, "Account group=amount, for everything under it").many(),
             arg("centre", Name, "Cost centre"),
             arg("reason", Text, "Why this version was made"),
         ],
@@ -245,6 +246,20 @@ pub(super) const COMMANDS: &[Command] = &[
                     amount: amount(&value)?,
                 });
             }
+            let known: Vec<_> = c
+                .store
+                .account_groups(company)?
+                .into_iter()
+                .map(|g| (g.id, g.name))
+                .collect();
+            let mut groups = Vec::new();
+            for entry in c.list("group") {
+                let (group, value) = pair(entry)?;
+                groups.push(GroupTarget {
+                    group_id: pick("account group", &group, &known)?,
+                    amount: amount(&value)?,
+                });
+            }
             let draft = BudgetDraft {
                 name: c.text("name").to_owned(),
                 start_date: c.date_or_today("from")?,
@@ -253,6 +268,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 include_children: true,
                 reason: c.optional("reason").unwrap_or("Budget").to_owned(),
                 targets,
+                groups,
             };
             let id = c.store.save_budget_version(company, &draft)?;
             done(id, format!("Budget {} saved", draft.name))
@@ -1266,9 +1282,13 @@ fn budget_report(c: &mut Context<'_>) -> Result<Output> {
                 row.actual.into(),
                 row.planned.map(|_| row.favourable_variance()).into(),
             ],
-            RowStyle::Normal,
+            if row.group {
+                RowStyle::Group
+            } else {
+                RowStyle::Normal
+            },
             0,
-            Some(row.ledger_id),
+            (!row.group).then_some(row.ledger_id),
         );
     }
     table

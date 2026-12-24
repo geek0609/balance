@@ -36,6 +36,27 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const GROUP_TABLES: &[&str] = &["budget_group_targets"];
+
+pub(crate) fn migrate_groups(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS budget_group_targets(
+            version_id INTEGER NOT NULL REFERENCES budget_versions(id),
+            group_id INTEGER NOT NULL REFERENCES account_groups(id),
+            amount INTEGER NOT NULL CHECK(amount >= 0),
+            PRIMARY KEY(version_id, group_id)
+        );",
+    )?;
+    Ok(())
+}
+
+/// A planned amount for a group with everything under it.
+#[derive(Debug, Clone, Copy)]
+pub struct GroupTarget {
+    pub group_id: i64,
+    pub amount: i64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BudgetTarget {
     pub ledger_id: i64,
@@ -51,6 +72,7 @@ pub struct BudgetDraft {
     pub include_children: bool,
     pub reason: String,
     pub targets: Vec<BudgetTarget>,
+    pub groups: Vec<GroupTarget>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,8 +100,10 @@ impl BudgetVersion {
 
 #[derive(Debug, Clone)]
 pub struct BudgetReportRow {
+    /// The group's id on the row of a group.
     pub ledger_id: i64,
     pub ledger: String,
+    pub group: bool,
     pub category: Category,
     pub planned: Option<i64>,
     pub actual: i128,
@@ -203,70 +227,162 @@ fn actual_amounts(
     Ok(amounts)
 }
 
-impl Store {
-    /// Saving a name that already exists creates a new version.
-    pub fn save_budget_version(&mut self, company: i64, draft: &BudgetDraft) -> Result<i64> {
-        let name = required(&draft.name, "Budget name")?;
-        let reason = required(&draft.reason, "Reason for saving the budget")?;
-        let (from, to) = checked_dates(&draft.start_date, &draft.end_date)?;
-        if draft.targets.is_empty() {
-            return Err(Error::Validation("Enter at least one ledger target".into()));
+/// Rows of the budgeted groups, whether each counts in the totals (not when a
+/// group above it is budgeted too), and all groups at or under a budgeted one.
+fn group_rows(
+    conn: &Connection,
+    company: i64,
+    version: i64,
+    actuals: &HashMap<i64, i128>,
+) -> Result<(Vec<(BudgetReportRow, bool)>, HashSet<i64>)> {
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE under(top, id) AS (
+            SELECT group_id, group_id FROM budget_group_targets WHERE version_id = ?2
+            UNION
+            SELECT u.top, g.id FROM account_groups g JOIN under u ON g.parent_id = u.id
+         )
+         SELECT u.top, u.id, l.id FROM under u
+         LEFT JOIN ledgers l ON l.group_id = u.id AND l.company_id = ?1",
+    )?;
+    let mut sums = HashMap::<i64, i128>::new();
+    let (mut covered, mut nested) = (HashSet::new(), HashSet::new());
+    let mut rows = stmt.query(params![company, version])?;
+    while let Some(row) = rows.next()? {
+        let (top, group): (i64, i64) = (row.get(0)?, row.get(1)?);
+        covered.insert(group);
+        if top != group {
+            nested.insert(group);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(centre) = draft.centre_id {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cost_centres WHERE id = ?1 AND company_id = ?2)",
-                params![centre, company],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Err(Error::Validation(
-                    "Cost centre not found in this company".into(),
-                ));
-            }
-        }
-        let mut ledgers = HashSet::new();
-        for target in &draft.targets {
-            if target.amount < 0 || !ledgers.insert(target.ledger_id) {
-                return Err(Error::Validation(
-                    "Enter a non-negative amount once per ledger".into(),
-                ));
-            }
-            if !matches!(
-                ledger_category(&tx, company, target.ledger_id)?,
-                Category::Income | Category::Expense
-            ) {
-                return Err(Error::Validation(
-                    "Budgets require income or expense ledgers".into(),
-                ));
-            }
-        }
-        let key = name.to_lowercase();
-        tx.execute(
-            "INSERT INTO financial_budgets(company_id, name, name_key) VALUES (?1, ?2, ?3)
-             ON CONFLICT(company_id, name_key) DO NOTHING",
-            params![company, name, key],
-        )?;
-        let budget: i64 = tx.query_row(
-            "SELECT id FROM financial_budgets WHERE company_id = ?1 AND name_key = ?2",
-            params![company, key],
+        let ledger: Option<i64> = row.get(2)?;
+        *sums.entry(top).or_default() += ledger.and_then(|id| actuals.get(&id)).unwrap_or(&0);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT g.id, g.name, g.category, t.amount FROM budget_group_targets t
+         JOIN account_groups g ON g.id = t.group_id
+         WHERE t.version_id = ?1 AND g.company_id = ?2 ORDER BY g.name, g.id",
+    )?;
+    let mut rows = stmt.query(params![version, company])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let category = Category::parse(&row.get::<_, String>(2)?)?;
+        let signed = sums.get(&id).copied().unwrap_or(0);
+        found.push((
+            BudgetReportRow {
+                ledger_id: id,
+                ledger: row.get(1)?,
+                group: true,
+                category,
+                planned: row.get(3)?,
+                actual: if category == Category::Income {
+                    -signed
+                } else {
+                    signed
+                },
+            },
+            !nested.contains(&id),
+        ));
+    }
+    Ok((found, covered))
+}
+
+pub(crate) fn write_version(tx: &Connection, company: i64, draft: &BudgetDraft) -> Result<i64> {
+    let name = required(&draft.name, "Budget name")?;
+    let reason = required(&draft.reason, "Reason for saving the budget")?;
+    let (from, to) = checked_dates(&draft.start_date, &draft.end_date)?;
+    if draft.targets.is_empty() && draft.groups.is_empty() {
+        return Err(Error::Validation(
+            "Enter at least one ledger or group target".into(),
+        ));
+    }
+    if let Some(centre) = draft.centre_id {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cost_centres WHERE id = ?1 AND company_id = ?2)",
+            params![centre, company],
             |row| row.get(0),
         )?;
-        tx.execute(
+        if !exists {
+            return Err(Error::Validation(
+                "Cost centre not found in this company".into(),
+            ));
+        }
+    }
+    let mut ledgers = HashSet::new();
+    for target in &draft.targets {
+        if target.amount < 0 || !ledgers.insert(target.ledger_id) {
+            return Err(Error::Validation(
+                "Enter a non-negative amount once per ledger".into(),
+            ));
+        }
+        if !matches!(
+            ledger_category(tx, company, target.ledger_id)?,
+            Category::Income | Category::Expense
+        ) {
+            return Err(Error::Validation(
+                "Budgets require income or expense ledgers".into(),
+            ));
+        }
+    }
+    let mut groups = HashSet::new();
+    for target in &draft.groups {
+        if target.amount < 0 || !groups.insert(target.group_id) {
+            return Err(Error::Validation(
+                "Enter a non-negative amount once per group".into(),
+            ));
+        }
+        let fits: Option<bool> = tx
+                .query_row(
+                    "SELECT category IN ('Income','Expense') FROM account_groups WHERE id = ?1 AND company_id = ?2",
+                    params![target.group_id, company],
+                    |row| row.get(0),
+                )
+                .optional()?;
+        if fits != Some(true) {
+            return Err(Error::Validation(
+                "Budgets require income or expense groups".into(),
+            ));
+        }
+    }
+    let key = name.to_lowercase();
+    tx.execute(
+        "INSERT INTO financial_budgets(company_id, name, name_key) VALUES (?1, ?2, ?3)
+             ON CONFLICT(company_id, name_key) DO NOTHING",
+        params![company, name, key],
+    )?;
+    let budget: i64 = tx.query_row(
+        "SELECT id FROM financial_budgets WHERE company_id = ?1 AND name_key = ?2",
+        params![company, key],
+        |row| row.get(0),
+    )?;
+    tx.execute(
             "INSERT INTO budget_versions(budget_id, start_date, end_date, centre_id, include_children, reason)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![budget, from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string(),
                 draft.centre_id, draft.centre_id.is_some() && draft.include_children, reason],
         )?;
-        let version = tx.last_insert_rowid();
-        for target in &draft.targets {
-            tx.execute(
-                "INSERT INTO budget_targets(version_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
-                params![version, target.ledger_id, target.amount],
-            )?;
-        }
+    let version = tx.last_insert_rowid();
+    for target in &draft.targets {
+        tx.execute(
+            "INSERT INTO budget_targets(version_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
+            params![version, target.ledger_id, target.amount],
+        )?;
+    }
+    for target in &draft.groups {
+        tx.execute(
+            "INSERT INTO budget_group_targets(version_id, group_id, amount) VALUES (?1, ?2, ?3)",
+            params![version, target.group_id, target.amount],
+        )?;
+    }
+    Ok(version)
+}
+
+impl Store {
+    /// Saving a name that already exists creates a new version.
+    pub fn save_budget_version(&mut self, company: i64, draft: &BudgetDraft) -> Result<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = write_version(&tx, company, draft)?;
         tx.commit()?;
         Ok(version)
     }
@@ -293,9 +409,16 @@ impl Store {
         let mut planned = BudgetTotals::default();
         let mut actual = BudgetTotals::default();
         let mut details = Vec::new();
+        let (groups, covered) = group_rows(&tx, company, version.id, &actuals)?;
+        for (row, counts) in groups {
+            if counts {
+                planned.add(row.category, row.planned.unwrap_or(0).into());
+            }
+            details.push(row);
+        }
         {
             let mut stmt = tx.prepare_cached(
-                "SELECT l.id, l.name, l.category, t.amount FROM ledgers l
+                "SELECT l.id, l.name, l.category, t.amount, l.group_id FROM ledgers l
                  LEFT JOIN budget_targets t ON t.ledger_id = l.id AND t.version_id = ?2
                  WHERE l.company_id = ?1 AND l.category IN ('Income','Expense')
                  ORDER BY CASE WHEN l.category = 'Income' THEN 0 ELSE 1 END, l.name, l.id",
@@ -314,10 +437,17 @@ impl Store {
                 } else {
                     signed.unwrap_or(0)
                 };
-                planned.add(category, i128::from(target.unwrap_or(0)));
+                // A group's amount already includes the ledgers under it.
+                if !row
+                    .get::<_, Option<i64>>(4)?
+                    .is_some_and(|group| covered.contains(&group))
+                {
+                    planned.add(category, i128::from(target.unwrap_or(0)));
+                }
                 actual.add(category, value);
                 details.push(BudgetReportRow {
                     ledger_id,
+                    group: false,
                     ledger: row.get(1)?,
                     category,
                     planned: target,
@@ -325,6 +455,7 @@ impl Store {
                 });
             }
         }
+        details.sort_by_key(|row| (row.category != Category::Income, !row.group));
         tx.commit()?;
         Ok(BudgetReport {
             version,

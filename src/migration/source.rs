@@ -19,6 +19,8 @@ pub struct TallyData {
     pub stock_groups: Vec<StockGroupRecord>,
     pub items: Vec<ItemRecord>,
     pub vouchers: Vec<VoucherRecord>,
+    pub employees: Vec<EmployeeRecord>,
+    pub budgets: Vec<BudgetRecord>,
     /// Closing balances reported by Tally, debit positive, used for checking.
     pub ledger_closings: Vec<(String, i64)>,
     /// Closing quantity text and value reported by Tally.
@@ -42,6 +44,55 @@ pub struct CompanyInfo {
     pub phone: String,
     pub books_from: Option<String>,
     pub year_from: Option<String>,
+}
+
+/// An amount of a pay head, debit positive.
+#[derive(Debug, Clone, Default)]
+pub struct PayRecord {
+    pub employee: String,
+    pub head: String,
+    pub amount: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EmployeeRecord {
+    pub name: String,
+    pub number: String,
+    pub group: String,
+    pub designation: String,
+    pub joined: Option<String>,
+    pub left: Option<String>,
+    pub uan: String,
+    pub esi: String,
+    pub pan: String,
+    pub account: String,
+    pub ifsc: String,
+    /// Date a salary starts, with each pay head and its amount if Tally has one.
+    pub salaries: Vec<(String, Vec<(String, i64)>)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BudgetLine {
+    pub from: String,
+    pub to: String,
+    pub centre: String,
+    pub account: String,
+    pub group: bool,
+    /// The movement of the period rather than a balance at its end.
+    pub movement: bool,
+    pub amount: i64,
+}
+
+/// Tally keeps budgets and scenarios as one kind of master.
+#[derive(Debug, Clone, Default)]
+pub struct BudgetRecord {
+    pub name: String,
+    pub scenario: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub lines: Vec<BudgetLine>,
+    /// Amounts for whole cost centres or stock, which have no place here.
+    pub others: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +168,10 @@ pub struct LedgerRecord {
     pub nature_of_payment: String,
     pub supply_type: String,
     pub rates: Vec<RateRecord>,
+    /// Set for pay heads only.
+    pub pay_type: String,
+    pub pay_statute: String,
+    pub pay_period: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -265,6 +320,8 @@ pub struct VoucherRecord {
     pub party: String,
     pub cancelled: bool,
     pub optional: bool,
+    /// What a payroll voucher pays each employee.
+    pub pays: Vec<PayRecord>,
     pub entries: Vec<EntryRecord>,
     pub items: Vec<StockRecord>,
     pub gstin: String,
@@ -692,6 +749,13 @@ fn ledger(node: Node<'_, '_>, name: String) -> LedgerRecord {
         nature_of_payment: chosen(first(node, &["TDSRATENAME", "NATUREOFPAYMENT"])),
         supply_type: chosen(text(node, "GSTTYPEOFSUPPLY")),
         rates: rate_records(node),
+        pay_type: if yes(node, "FORPAYROLL") {
+            chosen(text(node, "PAYTYPE"))
+        } else {
+            String::new()
+        },
+        pay_statute: chosen(text(node, "PAYSTATTYPE")),
+        pay_period: chosen(text(node, "CALCULATIONPERIOD")),
         name,
     }
 }
@@ -751,6 +815,98 @@ fn item(node: Node<'_, '_>, name: String) -> ItemRecord {
         rates: rate_records(node),
         name,
     }
+}
+
+fn employee(node: Node<'_, '_>, name: &str) -> EmployeeRecord {
+    let payment = children(node, "PAYMENTDETAILS.LIST").last();
+    let bank = |own: &str, listed: &str| {
+        let value = text(node, own);
+        match payment {
+            Some(payment) if value.is_empty() => text(payment, listed),
+            _ => value,
+        }
+    };
+    let number = join_lines(node, "MAILINGNAME.LIST", "MAILINGNAME");
+    let number = number.lines().next().unwrap_or_default().trim();
+    EmployeeRecord {
+        name: name.to_owned(),
+        number: if number.eq_ignore_ascii_case(name) {
+            String::new()
+        } else {
+            number.to_owned()
+        },
+        group: chosen(text(node, "PARENT")),
+        designation: text(node, "DESIGNATION"),
+        joined: date(&text(node, "DATEOFJOIN")),
+        left: date(&text(node, "DEACTIVATIONDATE")),
+        uan: text(node, "UANNUMBER"),
+        esi: text(node, "ESINUMBER"),
+        pan: text(node, "PANNUMBER"),
+        account: bank("BANKACCOUNTNUMBER", "ACCOUNTNUMBER"),
+        ifsc: bank("IFSCODE", "IFSCODE"),
+        salaries: children(node, "EMPLOYEEPERIOD.LIST")
+            .filter_map(|period| {
+                let lines = children(period, "EMPLOYEERATE.LIST")
+                    .map(|line| {
+                        let rate = text(line, "EMPRATE");
+                        let amount = rate.split('/').next().unwrap_or_default();
+                        (text(line, "NAME"), money(amount).abs())
+                    })
+                    .filter(|(head, _)| !head.is_empty())
+                    .collect::<Vec<_>>();
+                Some((date(&text(period, "PERIODFROM"))?, lines))
+            })
+            .filter(|(_, lines)| !lines.is_empty())
+            .collect(),
+    }
+}
+
+fn budget(node: Node<'_, '_>, name: String) -> BudgetRecord {
+    let names = |list: &str| {
+        children(node, list)
+            .flat_map(|list| children(list, "NAME"))
+            .filter_map(|name| name.text())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect()
+    };
+    let mut record = BudgetRecord {
+        name,
+        scenario: yes(node, "ISSCENARIO"),
+        include: names("INCLUDELIST.LIST"),
+        exclude: names("EXCLUDELIST.LIST"),
+        ..Default::default()
+    };
+    for period in children(node, "BUDGETPERIODS.LIST") {
+        let (Some(from), Some(to)) = (
+            date(&text(period, "STARTINGFROM")),
+            date(&text(period, "ENDINGAT")),
+        ) else {
+            continue;
+        };
+        for (list, group) in [
+            ("GROUPALLOCATIONS.LIST", true),
+            ("ACCOUNTINGALLOCATIONS.LIST", false),
+        ] {
+            for line in children(period, list).filter(|line| !text(*line, "NAME").is_empty()) {
+                record.lines.push(BudgetLine {
+                    from: from.clone(),
+                    to: to.clone(),
+                    centre: chosen(text(line, "BUDGETCOSTCENTRE")),
+                    account: text(line, "NAME"),
+                    group,
+                    movement: yes(line, "ISTRANSACTION"),
+                    amount: money(&text(line, "AMOUNT")).abs(),
+                });
+            }
+        }
+        record.others += ["COSTCENTREALLOCATIONS.LIST", "INVENTORYALLOCATIONS.LIST"]
+            .into_iter()
+            .flat_map(|list| children(period, list))
+            .filter(|line| !text(*line, "NAME").is_empty())
+            .count();
+    }
+    record
 }
 
 fn cost_shares(node: Node<'_, '_>) -> Vec<(String, i64)> {
@@ -926,6 +1082,38 @@ fn voucher(node: Node<'_, '_>) -> Result<VoucherRecord> {
                 .filter(|row| !row.item.is_empty()),
         );
     }
+    let pays: Vec<PayRecord> = children(node, "CATEGORYENTRY.LIST")
+        .flat_map(|category| children(category, "EMPLOYEEENTRIES.LIST"))
+        .flat_map(|person| {
+            let employee = text(person, "EMPLOYEENAME");
+            children(person, "PAYHEADALLOCATIONS.LIST").map(move |line| PayRecord {
+                employee: employee.clone(),
+                head: text(line, "PAYHEADNAME"),
+                amount: -money(&text(line, "AMOUNT")),
+            })
+        })
+        .filter(|pay| !pay.head.is_empty() && pay.amount != 0)
+        .collect();
+    // The pay heads can be stated by employee only, beside the ledger that
+    // the salary is owed to.
+    let owed: i128 = entries.iter().map(|e| i128::from(e.amount)).sum();
+    if owed != 0 && owed + pays.iter().map(|p| i128::from(p.amount)).sum::<i128>() == 0 {
+        for pay in &pays {
+            let share = (pay.employee.clone(), pay.amount);
+            match entries.iter_mut().find(|e| e.ledger == pay.head) {
+                Some(entry) => {
+                    entry.amount += pay.amount;
+                    entry.costs.push(share);
+                }
+                None => entries.push(EntryRecord {
+                    ledger: pay.head.clone(),
+                    amount: pay.amount,
+                    costs: vec![share],
+                    ..Default::default()
+                }),
+            }
+        }
+    }
     let list = ["ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST"]
         .into_iter()
         .find(|name| children(node, name).any(|e| !text(e, "STOCKITEMNAME").is_empty()));
@@ -985,6 +1173,7 @@ fn voucher(node: Node<'_, '_>) -> Result<VoucherRecord> {
         party: first(node, &["PARTYLEDGERNAME", "PARTYNAME"]),
         cancelled: yes(node, "ISCANCELLED"),
         optional: yes(node, "ISOPTIONAL"),
+        pays,
         entries,
         items,
         gstin: text(node, "PARTYGSTIN"),
@@ -1226,8 +1415,20 @@ impl TallyData {
                     });
                 }
             }
+            "BUDGET" => {
+                if self.new_master("budget", &name) {
+                    self.budgets.push(budget(node, name));
+                }
+            }
             "GODOWN" | "COSTCENTRE" => {
                 let godown = tag == "GODOWN";
+                if !godown
+                    && yes(node, "FORPAYROLL")
+                    && !yes(node, "ISEMPLOYEEGROUP")
+                    && self.new_master("employee", &name)
+                {
+                    self.employees.push(employee(node, &name));
+                }
                 if self.new_master(if godown { "godown" } else { "cost centre" }, &name) {
                     let record = NamedRecord {
                         parent: chosen(text(node, "PARENT")),

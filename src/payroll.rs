@@ -182,38 +182,72 @@ fn supported_amount(amount: i128) -> Result<i64> {
     i64::try_from(amount).map_err(|_| Error::Validation("Payroll amount is too large".into()))
 }
 
-impl Store {
-    pub fn create_employee(&mut self, company: i64, draft: &EmployeeDraft) -> Result<i64> {
-        let code = required(&draft.code, "Employee code")?;
-        let name = required(&draft.name, "Employee name")?;
-        let from = draft.start_date.as_deref().map(parse_date).transpose()?;
-        let to = draft.end_date.as_deref().map(parse_date).transpose()?;
-        if matches!((from, to), (Some(from), Some(to)) if from > to) {
-            return Err(Error::Validation(
-                "Employment end date cannot precede the start".into(),
-            ));
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if ledger_category(&tx, company, draft.payable_ledger_id)? != Category::Liability {
-            return Err(Error::Validation(
-                "Employee payable ledger must be a liability".into(),
-            ));
-        }
-        let wrote = tx.execute(
+pub(crate) fn write_employee(tx: &Connection, company: i64, draft: &EmployeeDraft) -> Result<i64> {
+    let code = required(&draft.code, "Employee code")?;
+    let name = required(&draft.name, "Employee name")?;
+    let from = draft.start_date.as_deref().map(parse_date).transpose()?;
+    let to = draft.end_date.as_deref().map(parse_date).transpose()?;
+    if matches!((from, to), (Some(from), Some(to)) if from > to) {
+        return Err(Error::Validation(
+            "Employment end date cannot precede the start".into(),
+        ));
+    }
+    if ledger_category(tx, company, draft.payable_ledger_id)? != Category::Liability {
+        return Err(Error::Validation(
+            "Employee payable ledger must be a liability".into(),
+        ));
+    }
+    let wrote = tx.execute(
             "INSERT INTO payroll_employees(company_id, code, code_key, name, department, title, start_date, end_date, payable_ledger_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(company_id, code_key) DO NOTHING",
             params![company, code, code.to_lowercase(), name, draft.department.trim(), draft.title.trim(),
                 canonical_date(draft.start_date.as_deref())?, canonical_date(draft.end_date.as_deref())?, draft.payable_ledger_id],
         )?;
-        if wrote != 1 {
-            return Err(Error::Validation(
-                "This employee code already exists".into(),
-            ));
+    if wrote != 1 {
+        return Err(Error::Validation(
+            "This employee code already exists".into(),
+        ));
+    }
+    Ok(tx.last_insert_rowid())
+}
+
+pub(crate) fn write_pay_head(tx: &Connection, company: i64, draft: &PayHeadDraft) -> Result<i64> {
+    let name = required(&draft.name, "Pay head name")?;
+    let category = ledger_category(tx, company, draft.ledger_id)?;
+    let valid = match (draft.kind, draft.liability_ledger_id) {
+        (PayHeadKind::Earning, None) => category == Category::Expense,
+        (PayHeadKind::Deduction, None) => category == Category::Liability,
+        (PayHeadKind::EmployerContribution, Some(id)) => {
+            category == Category::Expense
+                && ledger_category(tx, company, id)? == Category::Liability
         }
-        let id = tx.last_insert_rowid();
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::Validation(
+                "Earnings require an expense ledger, deductions require a liability ledger, and employer contributions require one of each".into(),
+            ));
+    }
+    let wrote = tx.execute(
+            "INSERT INTO payroll_heads(company_id, name, name_key, kind, ledger_id, liability_ledger_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(company_id, name_key) DO NOTHING",
+            params![company, name, name.to_lowercase(), draft.kind.label(), draft.ledger_id, draft.liability_ledger_id],
+        )?;
+    if wrote != 1 {
+        return Err(Error::Validation(
+            "This pay head name already exists".into(),
+        ));
+    }
+    Ok(tx.last_insert_rowid())
+}
+
+impl Store {
+    pub fn create_employee(&mut self, company: i64, draft: &EmployeeDraft) -> Result<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = write_employee(&tx, company, draft)?;
         tx.commit()?;
         Ok(id)
     }
@@ -243,36 +277,10 @@ impl Store {
     }
 
     pub fn create_pay_head(&mut self, company: i64, draft: &PayHeadDraft) -> Result<i64> {
-        let name = required(&draft.name, "Pay head name")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let category = ledger_category(&tx, company, draft.ledger_id)?;
-        let valid = match (draft.kind, draft.liability_ledger_id) {
-            (PayHeadKind::Earning, None) => category == Category::Expense,
-            (PayHeadKind::Deduction, None) => category == Category::Liability,
-            (PayHeadKind::EmployerContribution, Some(id)) => {
-                category == Category::Expense
-                    && ledger_category(&tx, company, id)? == Category::Liability
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(Error::Validation(
-                "Earnings require an expense ledger, deductions require a liability ledger, and employer contributions require one of each".into(),
-            ));
-        }
-        let wrote = tx.execute(
-            "INSERT INTO payroll_heads(company_id, name, name_key, kind, ledger_id, liability_ledger_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(company_id, name_key) DO NOTHING",
-            params![company, name, name.to_lowercase(), draft.kind.label(), draft.ledger_id, draft.liability_ledger_id],
-        )?;
-        if wrote != 1 {
-            return Err(Error::Validation(
-                "This pay head name already exists".into(),
-            ));
-        }
-        let id = tx.last_insert_rowid();
+        let id = write_pay_head(&tx, company, draft)?;
         tx.commit()?;
         Ok(id)
     }

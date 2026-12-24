@@ -26,6 +26,7 @@ use std::{
 };
 
 mod canonical;
+mod people;
 pub mod source;
 use canonical::Header;
 pub use source::TallyData;
@@ -2538,6 +2539,9 @@ impl Store {
         run.units()?;
         run.stock_masters()?;
         run.vouchers()?;
+        run.payroll()?;
+        run.budgets()?;
+        run.scenarios()?;
         run.step("Checking balances", 0, 1)?;
         run.finish(&options.source)
     }
@@ -2667,6 +2671,147 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| e.severity != "Not imported"));
+    }
+
+    #[test]
+    fn payroll_budgets_and_scenarios_arrive() {
+        let ledger = |name: &str, parent: &str, extra: &str| {
+            format!("<TALLYMESSAGE><LEDGER NAME=\"{name}\"><PARENT>{parent}</PARENT>{extra}</LEDGER></TALLYMESSAGE>")
+        };
+        let head = |name: &str, parent: &str, kind: &str, statute: &str| {
+            ledger(
+                name,
+                parent,
+                &format!("<FORPAYROLL>Yes</FORPAYROLL><PAYTYPE>{kind}</PAYTYPE><PAYSTATTYPE>{statute}</PAYSTATTYPE><CALCULATIONPERIOD>Months</CALCULATIONPERIOD>"),
+            )
+        };
+        let employee = |name: &str, number: &str, extra: &str| {
+            format!("<TALLYMESSAGE><COSTCENTRE NAME=\"{name}\"><MAILINGNAME.LIST><MAILINGNAME>{number}</MAILINGNAME></MAILINGNAME.LIST><PARENT>Office Staff</PARENT><FORPAYROLL>Yes</FORPAYROLL><ISEMPLOYEEGROUP>No</ISEMPLOYEEGROUP><DATEOFJOIN>20240601</DATEOFJOIN><DESIGNATION>Accountant</DESIGNATION>{extra}</COSTCENTRE></TALLYMESSAGE>")
+        };
+        let pay = |name: &str, amount: i64| {
+            format!("<PAYHEADALLOCATIONS.LIST><PAYHEADNAME>{name}</PAYHEADNAME><AMOUNT>{amount}</AMOUNT></PAYHEADALLOCATIONS.LIST>")
+        };
+        let person = |name: &str, lines: String| {
+            format!("<EMPLOYEEENTRIES.LIST><EMPLOYEENAME>{name}</EMPLOYEENAME>{lines}</EMPLOYEEENTRIES.LIST>")
+        };
+        let line = |name: &str, amount: i64| {
+            format!(
+                "<NAME>{name}</NAME><ISTRANSACTION>Yes</ISTRANSACTION><AMOUNT>{amount}</AMOUNT>"
+            )
+        };
+        let xml = [
+            "<ENVELOPE><BODY><DATA>".to_owned(),
+            ledger("Salary Payable", "Current Liabilities", ""),
+            ledger("Rent", "Indirect Expenses", ""),
+            "<TALLYMESSAGE><VOUCHERTYPE NAME=\"Memorandum\"><PARENT>Memorandum</PARENT></VOUCHERTYPE></TALLYMESSAGE>".to_owned(),
+            head("Basic", "Indirect Expenses", "Earnings for Employees", ""),
+            head("Employer PF", "Indirect Expenses", "Employer's Statutory Contributions", "PF Account (A/c No. 1)"),
+            head("PF", "Current Liabilities", "Employees' Statutory Deductions", "PF Account (A/c No. 1)"),
+            head("TDS on Salary", "Current Liabilities", "Employees' Statutory Deductions", "Income Tax"),
+            head("Welfare Share", "Indirect Expenses", "Employer's Other Charges", ""),
+            "<TALLYMESSAGE><COSTCENTRE NAME=\"Office Staff\"><FORPAYROLL>Yes</FORPAYROLL><ISEMPLOYEEGROUP>Yes</ISEMPLOYEEGROUP></COSTCENTRE></TALLYMESSAGE>".to_owned(),
+            employee("Meera", "M7", "<UANNUMBER>100200300400</UANNUMBER><PANNUMBER>ABCPN1234F</PANNUMBER><EMPLOYEEPERIOD.LIST><PERIODFROM>20260401</PERIODFROM><EMPLOYEERATE.LIST><NAME>Basic</NAME><EMPRATE>30000.00/Month</EMPRATE></EMPLOYEERATE.LIST><EMPLOYEERATE.LIST><NAME>PF</NAME><EMPRATE/></EMPLOYEERATE.LIST></EMPLOYEEPERIOD.LIST>"),
+            employee("Ravi", "", "<PANNUMBER>wrong</PANNUMBER>"),
+            format!(
+                "<TALLYMESSAGE><BUDGET NAME=\"Year\"><BUDGETPERIODS.LIST><STARTINGFROM>20260401</STARTINGFROM><ENDINGAT>20270331</ENDINGAT><GROUPALLOCATIONS.LIST>{}</GROUPALLOCATIONS.LIST><ACCOUNTINGALLOCATIONS.LIST>{}</ACCOUNTINGALLOCATIONS.LIST><ACCOUNTINGALLOCATIONS.LIST>{}</ACCOUNTINGALLOCATIONS.LIST></BUDGETPERIODS.LIST></BUDGET></TALLYMESSAGE>",
+                line("Indirect Expenses", -500_000), line("Rent", -20_000), line("Salary Payable", -9)
+            ),
+            "<TALLYMESSAGE><BUDGET NAME=\"Outlook\"><ISSCENARIO>Yes</ISSCENARIO><INCLUDELIST.LIST><NAME>Memorandum</NAME></INCLUDELIST.LIST></BUDGET></TALLYMESSAGE>".to_owned(),
+            format!(
+                "<TALLYMESSAGE><VOUCHER VCHTYPE=\"Payroll\"><GUID>pay-1</GUID><DATE>20260430</DATE><VOUCHERTYPENAME>Payroll</VOUCHERTYPENAME><VOUCHERNUMBER>1</VOUCHERNUMBER><CATEGORYENTRY.LIST>{}{}</CATEGORYENTRY.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>Salary Payable</LEDGERNAME><AMOUNT>47000</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></TALLYMESSAGE>",
+                person("Meera", pay("Basic", -30_000) + &pay("PF", 1_800) + &pay("TDS on Salary", 1_200)),
+                person("Ravi", pay("Basic", -20_000))
+            ),
+            "</DATA></BODY></ENVELOPE>".to_owned(),
+        ]
+        .concat();
+        let mut data = TallyData::default();
+        data.read(xml.as_bytes()).unwrap();
+        assert!(data.unreadable.is_empty(), "{:?}", data.unreadable);
+        let mut store = Store::memory().unwrap();
+        let id = run(&mut store, &data, Target::New("People".into()));
+        let company = store.companies().unwrap()[0].id;
+
+        let heads = store.pay_heads(company).unwrap();
+        assert_eq!(heads.len(), 4, "the welfare share is owed to nobody known");
+        let share = heads.iter().find(|h| h.details.name == "Employer PF");
+        assert_eq!(share.unwrap().liability_ledger.as_deref(), Some("PF"));
+
+        let people = store.employees(company).unwrap();
+        let find = |name: &str| people.iter().find(|e| e.details.name == name).unwrap();
+        let (meera, ravi) = (find("Meera"), find("Ravi"));
+        assert_eq!(meera.details.code, "M7");
+        assert_eq!(meera.details.department, "Office Staff");
+        assert_eq!(meera.payable_ledger, "Salary Payable");
+        assert_eq!(
+            store.employee_details(meera.id).unwrap().uan,
+            "100200300400"
+        );
+        let amounts = |employee: i64| {
+            let (from, lines) = store
+                .salary(company, employee, "2026-12-01")
+                .unwrap()
+                .unwrap();
+            let mut pays: Vec<_> = lines.into_iter().map(|line| line.pay).collect();
+            pays.sort_by_key(|pay| format!("{pay:?}"));
+            (from, pays)
+        };
+        use crate::salaries::Pay;
+        assert_eq!(
+            amounts(meera.id),
+            (
+                "2026-04-01".to_owned(),
+                vec![Pay::Fixed(180_000), Pay::Fixed(3_000_000)]
+            ),
+            "PF has no amount of its own and follows the last payroll"
+        );
+        assert_eq!(amounts(ravi.id).1, [Pay::Fixed(2_000_000)]);
+        let earlier: (i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT salary, tax FROM earlier_salaries WHERE employee_id = ?1 AND year = 2026",
+                [meera.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(earlier, (3_000_000, 120_000));
+
+        // The pay heads reach the books although only the employees list them.
+        let basic = store
+            .ledgers(company)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "Basic")
+            .unwrap();
+        let version = store.budget_versions(company).unwrap()[0].id;
+        let report = store.budget_report(company, version).unwrap();
+        assert_eq!(
+            report.planned.expenses, 50_000_000,
+            "rent is part of its group"
+        );
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.ledger_id == basic.id && !r.group);
+        assert_eq!(row.unwrap().actual, 5_000_000);
+        assert_eq!(report.rows[0].ledger, "Indirect Expenses");
+        assert_eq!(report.rows[0].actual, 5_000_000);
+        assert_eq!(store.scenarios(company).unwrap()[0].types, ["Memorandum"]);
+
+        let refused: Vec<_> = store
+            .migration_exceptions(id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        let again = run(&mut store, &data, Target::Existing(company));
+        assert!(store
+            .migration_counts(again)
+            .unwrap()
+            .iter()
+            .all(|c| c.added == 0));
+        assert_eq!(store.employees(company).unwrap().len(), 2);
     }
 
     #[test]

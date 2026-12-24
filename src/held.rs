@@ -308,7 +308,7 @@ impl Store {
             .ok_or_else(|| Error::Validation("It was posted meanwhile".into()))
     }
 
-    pub fn save_scenario(&mut self, company: i64, scenario: &Scenario) -> Result<i64> {
+    pub fn save_scenario(&self, company: i64, scenario: &Scenario) -> Result<i64> {
         let name = crate::required(&scenario.name, "Scenario name")?;
         let known = self.voucher_types(company)?;
         for wanted in &scenario.types {

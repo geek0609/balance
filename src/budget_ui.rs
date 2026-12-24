@@ -1,12 +1,13 @@
-use super::{money, pick_account, App};
-use balance::budgets::{BudgetDraft, BudgetReport, BudgetTarget, BudgetVersion};
+use super::{money, App};
+use balance::budgets::{BudgetDraft, BudgetReport, BudgetTarget, BudgetVersion, GroupTarget};
 use balance::costs::CostCentre;
-use balance::{format_amount, parse_amount, Category, Error, Ledger, Result};
+use balance::{format_amount, parse_amount, Category, Error, Result};
 use eframe::egui;
 
 #[derive(Default)]
 struct TargetForm {
-    ledger: Option<i64>,
+    /// Whether it is a group, and its id.
+    account: Option<(bool, i64)>,
     amount: String,
 }
 
@@ -22,6 +23,19 @@ struct BudgetForm {
 }
 impl BudgetForm {
     fn draft(&self) -> Result<BudgetDraft> {
+        let (mut targets, mut groups) = (Vec::new(), Vec::new());
+        for target in &self.targets {
+            let amount = parse_amount(&target.amount)?;
+            match target.account {
+                Some((true, group_id)) => groups.push(GroupTarget { group_id, amount }),
+                Some((false, ledger_id)) => targets.push(BudgetTarget { ledger_id, amount }),
+                None => {
+                    return Err(Error::Validation(
+                        "Select a ledger or group for each target".into(),
+                    ))
+                }
+            }
+        }
         Ok(BudgetDraft {
             name: self.name.clone(),
             start_date: self.from.clone(),
@@ -29,18 +43,8 @@ impl BudgetForm {
             centre_id: self.centre,
             include_children: self.include_children,
             reason: self.reason.clone(),
-            targets: self
-                .targets
-                .iter()
-                .map(|target| {
-                    Ok(BudgetTarget {
-                        ledger_id: target.ledger.ok_or_else(|| {
-                            Error::Validation("Select a ledger for each target".into())
-                        })?,
-                        amount: parse_amount(&target.amount)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
+            targets,
+            groups,
         })
     }
 
@@ -57,7 +61,7 @@ impl BudgetForm {
                 .iter()
                 .filter_map(|row| {
                     row.planned.map(|amount| TargetForm {
-                        ledger: Some(row.ledger_id),
+                        account: Some((row.group, row.ledger_id)),
                         amount: format_amount(amount),
                     })
                 })
@@ -128,11 +132,23 @@ impl App {
     }
 
     fn budget_form(&mut self, ui: &mut egui::Ui, company: i64) {
-        let ledgers = match self.store.ledgers(company) {
-            Ok(ledgers) => ledgers
+        let planned = |category| matches!(category, Category::Income | Category::Expense);
+        let accounts = match self
+            .store
+            .account_groups(company)
+            .and_then(|groups| Ok((groups, self.store.ledgers(company)?)))
+        {
+            Ok((groups, ledgers)) => groups
                 .into_iter()
-                .filter(|ledger| matches!(ledger.category, Category::Income | Category::Expense))
-                .collect::<Vec<Ledger>>(),
+                .filter(|group| planned(group.category))
+                .map(|group| ((true, group.id), format!("{} (group)", group.name)))
+                .chain(
+                    ledgers
+                        .into_iter()
+                        .filter(|ledger| planned(ledger.category))
+                        .map(|ledger| ((false, ledger.id), ledger.name)),
+                )
+                .collect::<Vec<_>>(),
             Err(error) => {
                 self.failure(error);
                 return;
@@ -162,14 +178,19 @@ impl App {
         let mut remove = None;
         for (index, target) in form.targets.iter_mut().enumerate() {
             ui.horizontal_wrapped(|ui| {
-                pick_account(
-                    ui,
-                    ("budget-target", index),
-                    "Ledger",
-                    &ledgers,
-                    &mut target.ledger,
-                    false,
-                );
+                ui.label("Ledger or group");
+                egui::ComboBox::from_id_salt(("budget-target", index))
+                    .selected_text(
+                        accounts
+                            .iter()
+                            .find(|(id, _)| Some(*id) == target.account)
+                            .map_or("Select", |(_, name)| name.as_str()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &accounts {
+                            ui.selectable_value(&mut target.account, Some(*id), name);
+                        }
+                    });
                 ui.add(
                     egui::TextEdit::singleline(&mut target.amount)
                         .hint_text("Target amount")
@@ -184,7 +205,7 @@ impl App {
             form.targets.remove(index);
         }
         ui.horizontal(|ui| {
-            if ui.button("Add ledger target").clicked() {
+            if ui.button("Add target").clicked() {
                 form.targets.push(TargetForm::default());
             }
             if ui.button("Save budget version").clicked() {
@@ -251,7 +272,7 @@ impl App {
             "{} UTC | {}",
             report.version.recorded_at, report.version.reason
         ));
-        ui.small("Actuals use saved postings and current allocations. Unbudgeted activity has a zero target in the totals.");
+        ui.small("Actuals use saved postings and current allocations. A group's amounts include every ledger under it. Unbudgeted activity has a zero target in the totals.");
         if ui
             .button("Copy this version into the budget form")
             .clicked()
@@ -276,7 +297,11 @@ impl App {
                         }
                         ui.end_row();
                         for row in &report.rows {
-                            ui.label(&row.ledger);
+                            if row.group {
+                                ui.strong(&row.ledger);
+                            } else {
+                                ui.label(&row.ledger);
+                            }
                             ui.label(row.category.as_str());
                             ui.label(
                                 row.planned

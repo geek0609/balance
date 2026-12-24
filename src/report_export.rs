@@ -129,7 +129,7 @@ impl Store {
                 &mut csv,
                 &context,
                 &[
-                    "ledger".into(),
+                    if entry.group { "group" } else { "ledger" }.into(),
                     entry.ledger_id.to_string(),
                     entry.category.as_str().into(),
                     text_cell(&entry.ledger),

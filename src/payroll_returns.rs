@@ -278,7 +278,7 @@ impl Store {
     }
 
     pub fn save_employee_details(
-        &mut self,
+        &self,
         company: i64,
         employee: i64,
         details: &EmployeeDetails,
@@ -331,7 +331,7 @@ impl Store {
     }
 
     /// Say what a pay head is for, so that the returns find it.
-    pub fn set_head_use(&mut self, company: i64, head: i64, used: Option<HeadUse>) -> Result<()> {
+    pub fn set_head_use(&self, company: i64, head: i64, used: Option<HeadUse>) -> Result<()> {
         let kind = self
             .pay_heads(company)?
             .into_iter()
@@ -904,7 +904,7 @@ impl Store {
     /// Record salary and tax of a year that these books do not have: from
     /// before they started, or from another employer. The year is its April's.
     pub fn save_earlier_salary(
-        &mut self,
+        &self,
         company: i64,
         employee: i64,
         year: i32,
