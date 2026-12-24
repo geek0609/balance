@@ -88,7 +88,7 @@ fn notes(conn: &Connection, company: i64, invoice: i64) -> Result<Vec<CreditNote
         "SELECT n.id, v.id, v.date, v.reference, n.amount, n.reason, rv.id, rv.date, n.reversal_reason,
                 COALESCE(c.amount, 0)
          FROM invoice_credit_notes n
-         JOIN vouchers v ON v.id = n.voucher_id AND v.company_id = n.company_id
+         CROSS JOIN vouchers v ON v.id = n.voucher_id AND v.company_id = n.company_id
          LEFT JOIN vouchers rv ON rv.id = n.reversal_voucher_id AND rv.company_id = n.company_id
          LEFT JOIN invoice_refund_credits c ON c.note_id = n.id
          WHERE n.company_id = ?1 AND n.invoice_id = ?2 ORDER BY v.date, v.id",

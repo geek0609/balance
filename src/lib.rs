@@ -31,10 +31,12 @@ pub mod exchange;
 pub mod grouped_reports;
 pub mod gst;
 pub mod held;
+mod indexes;
 pub mod inventory;
 pub mod invoice_credit_allocations;
 pub mod invoice_credits;
 mod invoice_quantities;
+pub mod invoice_reads;
 pub mod invoice_refunds;
 pub mod invoice_register;
 pub mod invoice_returns;
@@ -79,7 +81,7 @@ pub mod terms;
 pub mod valuation;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 114;
+const SCHEMA_VERSION: i64 = 115;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -608,6 +610,7 @@ impl Store {
     fn from_connection(mut conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let session = access::Session::default();
+        indexes::tune(&conn);
         access::connect(&conn, &session)?;
         conn.set_prepared_statement_cache_capacity(512);
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -1194,6 +1197,7 @@ impl Store {
                 (112, salaries::migrate),
                 (113, held::migrate),
                 (114, tds::migrate),
+                (115, indexes::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1545,12 +1549,25 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<Vec<(i64, String, String, String, String)>>>()?;
+        let mut lines = std::collections::HashMap::<i64, (Vec<Posting>, Vec<usize>)>::new();
         let mut postings_stmt = self.conn.prepare_cached(
-            "SELECT ledger_id, amount, is_party FROM postings WHERE voucher_id = ?1 ORDER BY id",
+            "SELECT p.voucher_id, p.ledger_id, p.amount, p.is_party FROM postings p
+             JOIN vouchers v ON v.id = p.voucher_id WHERE v.company_id = ?1 ORDER BY p.id",
         )?;
+        let mut posted = postings_stmt.query([company_id])?;
+        while let Some(row) = posted.next()? {
+            let (postings, party_lines) = lines.entry(row.get(0)?).or_default();
+            if row.get::<_, bool>(3)? {
+                party_lines.push(postings.len());
+            }
+            postings.push(Posting {
+                ledger_id: row.get(1)?,
+                amount: row.get(2)?,
+            });
+        }
         let mut vouchers = Vec::with_capacity(rows.len());
         for (id, date, narration, kind, reference) in rows {
-            let (postings, party_lines) = read_voucher_postings(&mut postings_stmt.query([id])?)?;
+            let (postings, party_lines) = lines.remove(&id).unwrap_or_default();
             vouchers.push(Voucher {
                 id,
                 kind: VoucherKind::parse(&kind)?,
@@ -1716,25 +1733,35 @@ impl Store {
         let mut opening_balance = 0_i128;
         let mut running = 0_i128;
         let mut entries = Vec::new();
-        for voucher in self.vouchers(company_id)?.into_iter().rev() {
-            let date = parse_date(&voucher.date)?;
-            if end.is_some_and(|v| date > v) {
-                continue;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT v.date, v.id, v.reference, v.narration, p.amount FROM postings p
+             JOIN vouchers v ON v.id = p.voucher_id
+             WHERE p.ledger_id = ?1 AND v.company_id = ?2 ORDER BY p.id",
+        )?;
+        let mut rows = statement.query([ledger_id, company_id])?;
+        let mut posted = Vec::new();
+        while let Some(r) = rows.next()? {
+            let date = parse_date(&r.get::<_, String>(0)?)?;
+            if end.is_none_or(|v| date <= v) {
+                let text: (i64, String, String, i64) = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+                posted.push((date, text));
             }
-            for posting in voucher.postings.iter().filter(|p| p.ledger_id == ledger_id) {
-                running += i128::from(posting.amount);
-                if start.is_some_and(|v| date < v) {
-                    opening_balance = running;
-                } else {
-                    entries.push(LedgerEntry {
-                        voucher_id: voucher.id,
-                        reference: voucher.reference.clone(),
-                        date: voucher.date.clone(),
-                        narration: voucher.narration.clone(),
-                        amount: posting.amount,
-                        running_balance: running,
-                    });
-                }
+        }
+        // Stable, so the lines of one voucher keep their order.
+        posted.sort_by_key(|(date, (voucher, ..))| (*date, *voucher));
+        for (date, (voucher_id, reference, narration, amount)) in posted {
+            running += i128::from(amount);
+            if start.is_some_and(|v| date < v) {
+                opening_balance = running;
+            } else {
+                entries.push(LedgerEntry {
+                    voucher_id,
+                    reference,
+                    date: date.format("%Y-%m-%d").to_string(),
+                    narration,
+                    amount,
+                    running_balance: running,
+                });
             }
         }
         Ok(LedgerRegister {

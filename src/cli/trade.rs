@@ -3,6 +3,7 @@ use super::{
     amount, arg, done, field, fields, lookup::*, pair, vouchers::entry_type, Arg, Command, Context,
     Kind::*, Output, FROM, TO,
 };
+use crate::invoice_reads::InvoiceFilter;
 use crate::{
     cheques::Cheque,
     format_amount, format_quantity,
@@ -497,12 +498,11 @@ fn voucher_show(c: &mut Context<'_>) -> Result<Output> {
 
 pub(super) fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSummary> {
     let wanted = c.text("invoice");
-    let mut found: Vec<InvoiceSummary> = c
-        .store
-        .invoices(company)?
-        .into_iter()
-        .filter(|i| i.reference.eq_ignore_ascii_case(wanted))
-        .collect();
+    let filter = InvoiceFilter {
+        reference: Some(wanted),
+        ..InvoiceFilter::default()
+    };
+    let mut found = c.store.invoices_matching(company, &filter)?;
     if found.len() > 1 {
         return Err(Error::Validation(format!(
             "Several invoices are numbered {wanted}. Use one of these ids: {}",
@@ -517,10 +517,9 @@ pub(super) fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSumma
         return Ok(invoice);
     }
     let id: Option<i64> = wanted.trim_start_matches('#').parse().ok();
-    c.store
-        .invoices(company)?
-        .into_iter()
-        .find(|i| Some(i.id) == id)
+    id.map(|id| c.store.invoice(company, id))
+        .transpose()?
+        .flatten()
         .ok_or_else(|| Error::Validation(format!("There is no invoice {wanted}")))
 }
 
@@ -547,12 +546,14 @@ fn invoice_list(c: &mut Context<'_>) -> Result<Output> {
             ("Status", Column::Text),
         ],
     );
-    for invoice in c.store.invoices(company)? {
-        if invoice.date < period.from
-            || invoice.date > period.to
-            || kind.is_some_and(|k| k != invoice.kind)
-            || party.is_some_and(|p| p != invoice.party_ledger_id)
-        {
+    let filter = InvoiceFilter {
+        party,
+        from: Some(&period.from),
+        to: Some(&period.to),
+        ..InvoiceFilter::default()
+    };
+    for invoice in c.store.invoices_matching(company, &filter)? {
+        if kind.is_some_and(|k| k != invoice.kind) {
             continue;
         }
         let tax: i128 = invoice.taxes.iter().map(|t| i128::from(t.amount)).sum();
@@ -821,9 +822,7 @@ pub(super) fn gst_choices(c: &Context<'_>, company: i64) -> Result<Option<GstCho
 pub(super) fn created(c: &Context<'_>, company: i64, id: i64) -> Result<Output> {
     let saved = c
         .store
-        .invoices(company)?
-        .into_iter()
-        .find(|i| i.id == id)
+        .invoice(company, id)?
         .ok_or_else(|| Error::Validation("The invoice was not saved".into()))?;
     if let Some(name) = c.optional("voucher-type") {
         let own = own_type(c, company, name, saved.kind.voucher_kind())?;

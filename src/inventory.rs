@@ -1,6 +1,7 @@
 //! Stock quantities and basic sales/purchase invoices.
 //! Quantities use thousandths; prices and accounting amounts use hundredths.
 use crate::bill_splits::{BillSplit, BillSplitDraft};
+use crate::invoice_reads::{InvoiceFilter, Link, Linked};
 use crate::tax_profiles::{TaxCalculation, TaxCalculationDetail};
 use crate::taxes::{InvoiceTaxDetail, InvoiceTaxLine};
 use crate::{
@@ -1162,7 +1163,7 @@ fn attach_allocation_details(
     conn: &Connection,
     id: i64,
     revision: bool,
-    mut line: InvoiceDetailLine,
+    line: InvoiceDetailLine,
 ) -> Result<InvoiceDetailLine> {
     let sql = if revision {
         "SELECT discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, COALESCE(billed_quantity, quantity) FROM invoice_revision_lines WHERE id = ?1"
@@ -1179,6 +1180,36 @@ fn attach_allocation_details(
                 r.get(5)?,
             ))
         })?;
+    let terms = InvoiceLineTerms {
+        kind,
+        value,
+        amount: saved_amount,
+        rate_basis,
+        billed_quantity,
+    };
+    let allocations = read_allocation_details(conn, id, revision)?;
+    complete_line(line, terms, allocations)
+}
+struct InvoiceLineTerms {
+    kind: String,
+    value: String,
+    amount: i64,
+    rate_basis: Option<InvoiceRateBasis>,
+    billed_quantity: i64,
+}
+/// Add discount, rate and stock details to a line, checking that they agree.
+fn complete_line(
+    mut line: InvoiceDetailLine,
+    terms: InvoiceLineTerms,
+    allocations: Vec<InvoiceAllocationDetail>,
+) -> Result<InvoiceDetailLine> {
+    let InvoiceLineTerms {
+        kind,
+        value,
+        amount: saved_amount,
+        rate_basis,
+        billed_quantity,
+    } = terms;
     let discount = parse_discount(&kind, &value)?;
     if discounted_line_amount_with_basis(
         billed_quantity,
@@ -1195,7 +1226,6 @@ fn attach_allocation_details(
     line.rate_basis = rate_basis;
     line.discount = discount;
     line.discount_amount = saved_amount;
-    let allocations = read_allocation_details(conn, id, revision)?;
     if allocations
         .first()
         .is_none_or(|first| first.location != line.location || first.batch != line.batch)
@@ -1220,6 +1250,78 @@ fn attach_allocation_details(
     }
     line.allocations = allocations;
     Ok(line)
+}
+/// Lines of every invoice in a filter's scope, by invoice.
+fn read_invoice_lines(
+    conn: &Connection,
+    scope: &str,
+    values: &[rusqlite::types::Value],
+) -> Result<HashMap<i64, Vec<InvoiceDetailLine>>> {
+    let mut allocations = HashMap::<i64, Vec<InvoiceAllocationDetail>>::new();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT loc.name, b.name, a.quantity, COALESCE(a.billed_quantity, a.quantity),
+                COALESCE((SELECT SUM(s.quantity) FROM active_invoice_stock_links s WHERE s.invoice_allocation_id = a.id), 0),
+                t.reference, a.line_id
+         FROM invoices i JOIN vouchers v ON v.id = i.voucher_id JOIN invoice_lines l ON l.invoice_id = i.id
+         JOIN invoice_line_allocations a ON a.line_id = l.id JOIN stock_locations loc ON loc.id = a.location_id
+         LEFT JOIN stock_batches b ON b.id = a.batch_id
+         LEFT JOIN imported_invoice_tracking t ON t.allocation_id = a.id WHERE {scope} ORDER BY a.id"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+    while let Some(r) = rows.next()? {
+        allocations
+            .entry(r.get(6)?)
+            .or_default()
+            .push(InvoiceAllocationDetail {
+                location: r.get(0)?,
+                batch: r.get(1)?,
+                quantity: r.get(2)?,
+                billed_quantity: r.get(3)?,
+                linked_stock_quantity: r.get(4)?,
+                source_tracking: r.get(5)?,
+            });
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT s.name, s.unit, l.quantity, l.unit_price, l.amount, loc.name, b.name, trade.name, l.id, l.invoice_id,
+                l.discount_kind, l.discount_value, l.discount_amount, l.rate_basis_quantity, l.rate_basis_unit,
+                COALESCE(l.billed_quantity, l.quantity)
+         FROM invoices i JOIN vouchers v ON v.id = i.voucher_id JOIN invoice_lines l ON l.invoice_id = i.id
+         JOIN ledgers trade ON trade.id = COALESCE(l.trade_ledger_id, i.trade_ledger_id)
+         JOIN stock_items s ON s.id = l.item_id JOIN stock_locations loc ON loc.id = l.location_id
+         LEFT JOIN stock_batches b ON b.id = l.batch_id WHERE {scope} ORDER BY l.id"
+    ))?;
+    let mut lines = HashMap::<i64, Vec<InvoiceDetailLine>>::new();
+    let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+    while let Some(r) = rows.next()? {
+        let line = InvoiceDetailLine {
+            item: r.get(0)?,
+            unit: r.get(1)?,
+            location: r.get(5)?,
+            batch: r.get(6)?,
+            trade_ledger: r.get(7)?,
+            quantity: r.get(2)?,
+            unit_price: r.get(3)?,
+            amount: r.get(4)?,
+            allocations: Vec::new(),
+            discount: InvoiceDiscount::None,
+            discount_amount: 0,
+            billed_quantity: 0,
+            rate_basis: None,
+        };
+        let terms = InvoiceLineTerms {
+            kind: r.get(10)?,
+            value: r.get(11)?,
+            amount: r.get(12)?,
+            rate_basis: read_invoice_rate_basis(r, 13, 14)?,
+            billed_quantity: r.get(15)?,
+        };
+        let stock = allocations.remove(&r.get(8)?).unwrap_or_default();
+        lines
+            .entry(r.get(9)?)
+            .or_default()
+            .push(complete_line(line, terms, stock)?);
+    }
+    Ok(lines)
 }
 fn copy_invoice_line_revisions(conn: &Connection, invoice: i64, revision: i64) -> Result<()> {
     let mut stmt = conn.prepare_cached("SELECT id, item_id, quantity, unit_price, amount, location_id, batch_id, trade_ledger_id, discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
@@ -3523,14 +3625,39 @@ impl Store {
         Ok(result)
     }
     pub fn invoices(&self, company_id: i64) -> Result<Vec<InvoiceSummary>> {
-        let mut stmt = self.conn.prepare_cached(
+        self.invoices_matching(company_id, &InvoiceFilter::default())
+    }
+    pub fn invoice(&self, company_id: i64, id: i64) -> Result<Option<InvoiceSummary>> {
+        let filter = InvoiceFilter {
+            id: Some(id),
+            ..InvoiceFilter::default()
+        };
+        Ok(self.invoices_matching(company_id, &filter)?.pop())
+    }
+    /// The invoices a filter keeps, newest first.
+    pub fn invoices_matching(
+        &self,
+        company_id: i64,
+        filter: &InvoiceFilter<'_>,
+    ) -> Result<Vec<InvoiceSummary>> {
+        // One read transaction keeps the rows consistent and saves a lock for
+        // every small query below.
+        let _snapshot = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let (scope, values) = filter.scope(company_id);
+        let linked = Linked::load(&self.conn, filter)?;
+        let mut line_rows = read_invoice_lines(&self.conn, &scope, &values)?;
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT i.id, i.voucher_id, i.kind, v.date, v.reference, l.name, i.tax_amount, i.due_date,
                     i.credit_days, i.party_ledger_id, x.name, COALESCE(i.bill_reference, v.reference), i.entry_mode,
                     i.external_reference, i.external_reference_date
              FROM invoices i JOIN vouchers v ON v.id = i.voucher_id JOIN ledgers l ON l.id = i.party_ledger_id
-             LEFT JOIN ledgers x ON x.id = i.tax_ledger_id WHERE i.company_id = ?1 ORDER BY v.date DESC, i.id DESC",
-        )?;
-        let rows = stmt.query_map([company_id], |r| {
+             LEFT JOIN ledgers x ON x.id = i.tax_ledger_id WHERE {scope} ORDER BY v.date DESC, i.id DESC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(&values), |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -3569,67 +3696,70 @@ impl Store {
                 entry_mode,
                 external_reference,
             ) = row?;
-            let mut amounts = self.conn.prepare_cached("SELECT s.name, s.unit, l.quantity, l.unit_price, l.amount, loc.name, b.name, trade.name, l.id FROM invoice_lines l JOIN invoices i ON i.id = l.invoice_id JOIN ledgers trade ON trade.id = COALESCE(l.trade_ledger_id, i.trade_ledger_id) JOIN stock_items s ON s.id = l.item_id JOIN stock_locations loc ON loc.id = l.location_id LEFT JOIN stock_batches b ON b.id = l.batch_id WHERE l.invoice_id = ?1 ORDER BY l.id")?;
-            let line_amounts = amounts.query_map([id], |r| {
-                Ok((
-                    r.get::<_, i64>(8)?,
-                    InvoiceDetailLine {
-                        item: r.get(0)?,
-                        unit: r.get(1)?,
-                        location: r.get(5)?,
-                        batch: r.get(6)?,
-                        trade_ledger: r.get(7)?,
-                        quantity: r.get(2)?,
-                        unit_price: r.get(3)?,
-                        amount: r.get(4)?,
-                        allocations: Vec::new(),
-                        discount: InvoiceDiscount::None,
-                        discount_amount: 0,
-                        billed_quantity: 0,
-                        rate_basis: None,
-                    },
-                ))
-            })?;
             let taxes =
                 crate::taxes::tax_details(&self.conn, id, false, primary_tax_name.as_deref(), tax)?;
             let tax = crate::taxes::checked_total(taxes.iter().map(|line| line.amount))?;
             let mut total = i128::from(tax);
             let mut lines = Vec::new();
-            for line in line_amounts {
-                let (line_id, line) = line?;
-                let line = attach_allocation_details(&self.conn, line_id, false, line)?;
+            for line in line_rows.remove(&id).unwrap_or_default() {
                 total += i128::from(line.amount);
                 lines.push(line);
             }
-            let opening_bill = crate::opening_bills::for_invoice(&self.conn, company_id, id)?;
+            let opening_bill = if linked.has(Link::Opening, id) {
+                crate::opening_bills::for_invoice(&self.conn, company_id, id)?
+            } else {
+                None
+            };
             if let Some(bill) = &opening_bill {
                 total += i128::from(bill.amount);
             }
-            let adjustments = read_invoice_adjustments(&self.conn, id, false)?;
+            let adjustments = if linked.has(Link::Adjustment, id) {
+                read_invoice_adjustments(&self.conn, id, false)?
+            } else {
+                Vec::new()
+            };
             for adjustment in &adjustments {
                 total += i128::from(adjustment.amount);
             }
-            let mut settlement_stmt = self.conn.prepare_cached(
-                "SELECT s.amount FROM invoice_settlements s WHERE s.invoice_id = ?1 AND s.company_id = ?2 AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id)",
-            )?;
-            let settlement_rows =
-                settlement_stmt.query_map(params![id, company_id], |r| r.get::<_, i64>(0))?;
+            let has_settlement_history = linked.has(Link::Settlement, id)
+                && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements WHERE invoice_id = ?1 AND company_id = ?2)", params![id, company_id], |r| r.get(0))?;
             let mut settled = 0_i128;
-            for amount in settlement_rows {
-                settled += i128::from(amount?);
+            if has_settlement_history {
+                let mut settlement_stmt = self.conn.prepare_cached(
+                    "SELECT s.amount FROM invoice_settlements s WHERE s.invoice_id = ?1 AND s.company_id = ?2 AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id)",
+                )?;
+                let settlement_rows =
+                    settlement_stmt.query_map(params![id, company_id], |r| r.get::<_, i64>(0))?;
+                for amount in settlement_rows {
+                    settled += i128::from(amount?);
+                }
             }
-            let has_settlement_history: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements WHERE invoice_id = ?1 AND company_id = ?2)", params![id, company_id], |r| r.get(0))?;
-            let reversal = crate::invoice_reversals::for_invoice(&self.conn, company_id, id)?;
-            let advances =
-                crate::advances::invoice_allocation_state(&self.conn, company_id, id, None)?;
-            let credits = crate::invoice_credits::state(&self.conn, company_id, id, None)?;
+            let reversal = if linked.has(Link::Reversal, id) {
+                crate::invoice_reversals::for_invoice(&self.conn, company_id, id)?
+            } else {
+                None
+            };
+            let (advances, credits) = if linked.has(Link::Allocation, id) {
+                (
+                    crate::advances::invoice_allocation_state(&self.conn, company_id, id, None)?,
+                    crate::invoice_credits::state(&self.conn, company_id, id, None)?,
+                )
+            } else {
+                Default::default()
+            };
             let outstanding = if reversal.is_some() {
                 0
             } else {
                 total - settled - advances.applied - credits.applied
             };
-            let order_ids = crate::orders::linked_orders(&self.conn, id)?;
-            let stock_note_ids = crate::stock_notes::linked_notes(&self.conn, id)?;
+            let (order_ids, stock_note_ids) = if linked.has(Link::Document, id) {
+                (
+                    crate::orders::linked_orders(&self.conn, id)?,
+                    crate::stock_notes::linked_notes(&self.conn, id)?,
+                )
+            } else {
+                Default::default()
+            };
             result.push(InvoiceSummary {
                 id,
                 voucher_id,
@@ -3641,13 +3771,21 @@ impl Store {
                 reference,
                 external_reference,
                 bill_reference,
-                bill_splits: crate::bill_splits::read(&self.conn, id, None)?,
+                bill_splits: if linked.has(Link::Split, id) {
+                    crate::bill_splits::read(&self.conn, id, None)?
+                } else {
+                    Vec::new()
+                },
                 party,
                 party_ledger_id,
                 total,
                 tax_amount: tax,
                 taxes,
-                tax_calculation: crate::tax_profiles::calculation_detail(&self.conn, id, false)?,
+                tax_calculation: if linked.has(Link::TaxCalculation, id) {
+                    crate::tax_profiles::calculation_detail(&self.conn, id, false)?
+                } else {
+                    None
+                },
                 settled,
                 outstanding,
                 reversal,
@@ -3951,7 +4089,16 @@ impl Store {
         let end = parse_date(as_of)?;
         let end_text = end.to_string();
         let mut result = Vec::new();
-        for invoice in self.invoices(company_id)? {
+        let _snapshot = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let filter = InvoiceFilter {
+            to: Some(&end_text),
+            ..InvoiceFilter::default()
+        };
+        for invoice in self.invoices_matching(company_id, &filter)? {
             let date = parse_date(&invoice.date)?;
             if date > end {
                 continue;
@@ -3962,7 +4109,12 @@ impl Store {
                 }
             }
             let mut settled = 0_i128;
-            for settlement in self.invoice_settlements(company_id, invoice.id)? {
+            let settlements = if invoice.has_settlement_history {
+                self.invoice_settlements(company_id, invoice.id)?
+            } else {
+                Vec::new()
+            };
+            for settlement in settlements {
                 let reversal_date = settlement
                     .reversal_date
                     .as_deref()
@@ -3974,16 +4126,23 @@ impl Store {
                     settled += i128::from(settlement.amount);
                 }
             }
-            let advance_applied = crate::advances::invoice_allocation_state(
-                &self.conn,
-                company_id,
-                invoice.id,
-                Some(end),
-            )?
-            .applied;
-            let credited =
+            let advance_applied = if invoice.has_advance_history {
+                crate::advances::invoice_allocation_state(
+                    &self.conn,
+                    company_id,
+                    invoice.id,
+                    Some(end),
+                )?
+                .applied
+            } else {
+                0
+            };
+            let credited = if invoice.has_credit_history {
                 crate::invoice_credits::state(&self.conn, company_id, invoice.id, Some(end))?
-                    .applied;
+                    .applied
+            } else {
+                0
+            };
             let (bill_date, opening_date) = match invoice.opening_bill {
                 Some(bill) => (bill.original_date, Some(invoice.date)),
                 None => (invoice.date, None),

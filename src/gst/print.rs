@@ -61,9 +61,14 @@ impl Store {
         )?;
         let buyer = self.ledger_profile(company, party)?;
         let invoice = self
-            .invoices(company)?
-            .into_iter()
-            .find(|i| i.voucher_id == voucher);
+            .invoices_matching(
+                company,
+                &crate::invoice_reads::InvoiceFilter {
+                    voucher: Some(voucher),
+                    ..Default::default()
+                },
+            )?
+            .pop();
         let taxed = s.lines.iter().any(|l| l.taxability == "Taxable");
         let registered = !business.tax_id.trim().is_empty();
         let composition = business

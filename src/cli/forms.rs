@@ -229,7 +229,7 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
                 )
                 .collect()
         }
-        Source::Invoice => references!(store.invoices(company)),
+        Source::Invoice => store.invoice_numbers(company)?,
         Source::Order => references!(store.orders(company)),
         Source::Quotation => references!(store.quotations(company)),
         Source::Note => references!(store.stock_notes(company, None)),

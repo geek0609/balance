@@ -872,10 +872,10 @@ pub(crate) fn save_metadata(
         ));
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?2 != '' AND lower(guid) = ?2
-         UNION ALL SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?3 != '' AND lower(remote_id) = ?3
-         UNION ALL SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?4 != '' AND kind = ?6 AND lower(master_id) = ?4
-         UNION ALL SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?5 != '' AND lower(voucher_key) = ?5",
+        "SELECT kind FROM imported_record_metadata INDEXED BY imported_record_guid_key WHERE company_id = ?1 AND ?2 != '' AND lower(guid) = ?2
+         UNION ALL SELECT kind FROM imported_record_metadata INDEXED BY imported_record_remote_key WHERE company_id = ?1 AND ?3 != '' AND lower(remote_id) = ?3
+         UNION ALL SELECT kind FROM imported_record_metadata INDEXED BY imported_record_master_key WHERE company_id = ?1 AND ?4 != '' AND kind = ?6 AND lower(master_id) = ?4
+         UNION ALL SELECT kind FROM imported_record_metadata INDEXED BY imported_record_voucher_key WHERE company_id = ?1 AND ?5 != '' AND lower(voucher_key) = ?5",
     )?;
     let [guid, remote, master, key] = meta
         .identities()
@@ -3499,7 +3499,19 @@ fn find_group(conn: &Connection, company: i64, name: &str) -> Result<Option<(i64
     }
     Ok(found)
 }
+/// The record with exactly this name, which saves comparing every record.
+fn find_exact(conn: &Connection, table: &str, company: i64, name: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT id FROM {table} WHERE company_id = ?1 AND name = ?2"
+        ))?
+        .query_row(params![company, name.trim()], |r| r.get(0))
+        .optional()?)
+}
 fn find_ledger(conn: &Connection, company: i64, name: &str) -> Result<Option<i64>> {
+    if let Some(id) = find_exact(conn, "ledgers", company, name)? {
+        return Ok(Some(id));
+    }
     let mut stmt = conn.prepare_cached("SELECT id, name FROM ledgers WHERE company_id = ?1")?;
     let rows = stmt.query_map([company], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -4002,6 +4014,9 @@ fn apply_stock_return(
     save_metadata(conn, company, "voucher", voucher, &source.metadata)
 }
 fn find_stock_item(conn: &Connection, company: i64, name: &str) -> Result<Option<i64>> {
+    if let Some(id) = find_exact(conn, "stock_items", company, name)? {
+        return Ok(Some(id));
+    }
     let mut stmt = conn.prepare_cached("SELECT id, name FROM stock_items WHERE company_id = ?1")?;
     let mut found = None;
     for row in stmt.query_map([company], |r| {
@@ -6006,14 +6021,17 @@ impl Store {
             let mut payment_references = HashMap::<ReferenceKey, HashSet<String>>::new();
             let mut stock_origins = HashMap::<ReferenceKey, Vec<StockInvoiceOrigin>>::new();
             for invoice in self.invoices(company_id)? {
-                let mut latest_reversal = crate::advances::invoice_allocation_state(
-                    &self.conn, company_id, invoice.id, None,
-                )?
-                .latest_release
-                .max(
-                    crate::invoice_credits::state(&self.conn, company_id, invoice.id, None)?
-                        .latest_reversal,
-                );
+                let mut latest_reversal = None;
+                if invoice.has_advance_history || invoice.has_credit_history {
+                    latest_reversal = crate::advances::invoice_allocation_state(
+                        &self.conn, company_id, invoice.id, None,
+                    )?
+                    .latest_release
+                    .max(
+                        crate::invoice_credits::state(&self.conn, company_id, invoice.id, None)?
+                            .latest_reversal,
+                    );
+                }
                 let invoice_key = (
                     normalized(invoice.kind.as_str()),
                     normalized(&invoice.party),
@@ -6816,9 +6834,9 @@ impl Store {
         }
         for voucher in &plan.transactions {
             let mut stmt = conn.prepare_cached(
-                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1",
+                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1 AND date = ?2",
             )?;
-            let rows = stmt.query_map([plan.company_id], |r| {
+            let rows = stmt.query_map(params![plan.company_id, voucher.date], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -7251,9 +7269,9 @@ impl Store {
                 VoucherKind::Purchase
             };
             let mut stmt = conn.prepare_cached(
-                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1",
+                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1 AND date = ?2",
             )?;
-            for row in stmt.query_map([plan.company_id], |r| {
+            for row in stmt.query_map(params![plan.company_id, invoice.date], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

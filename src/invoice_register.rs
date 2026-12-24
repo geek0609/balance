@@ -44,7 +44,14 @@ impl Store {
         }
         let search = search.trim().to_lowercase();
         let mut result = Vec::new();
-        for mut invoice in self.invoices(company)? {
+        let (first, last) = (from.map(|d| d.to_string()), to.map(|d| d.to_string()));
+        let filter = crate::invoice_reads::InvoiceFilter {
+            party,
+            from: first.as_deref(),
+            to: last.as_deref(),
+            ..Default::default()
+        };
+        for mut invoice in self.invoices_matching(company, &filter)? {
             if invoice.opening_bill.is_some() {
                 continue;
             }

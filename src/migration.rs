@@ -2436,6 +2436,7 @@ impl Store {
         match self.migrate_inside(data, options, progress) {
             Ok(run) => {
                 self.conn.execute_batch("COMMIT")?;
+                self.tune();
                 Ok(run)
             }
             Err(error) => {

@@ -653,9 +653,7 @@ impl Store {
             .find(|c| c.id == company_id)
             .ok_or_else(|| Error::Validation("Company not found".into()))?;
         let invoice = self
-            .invoices(company_id)?
-            .into_iter()
-            .find(|i| i.id == invoice_id)
+            .invoice(company_id, invoice_id)?
             .ok_or_else(|| Error::Validation("Invoice not found in the selected company".into()))?;
         let draft = self.invoice_draft(company_id, invoice_id)?;
         let profile = self.ledger_profile(company_id, draft.party_ledger_id)?;
