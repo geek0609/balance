@@ -79,7 +79,7 @@ impl Store {
                 "Ledger not found in the selected company".into(),
             ));
         }
-        let mut stmt = self.conn.prepare("SELECT r.changed_at, r.name, g.name FROM ledger_revisions r LEFT JOIN account_groups g ON g.id = r.group_id AND g.company_id = r.company_id WHERE r.company_id = ?1 AND r.ledger_id = ?2 ORDER BY r.id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT r.changed_at, r.name, g.name FROM ledger_revisions r LEFT JOIN account_groups g ON g.id = r.group_id AND g.company_id = r.company_id WHERE r.company_id = ?1 AND r.ledger_id = ?2 ORDER BY r.id DESC")?;
         let rows = stmt
             .query_map(params![company, ledger], |r| {
                 Ok(LedgerRevision {

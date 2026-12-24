@@ -169,7 +169,7 @@ impl Store {
         company: i64,
         ledger: Option<i64>,
     ) -> Result<Vec<CashLedgerRule>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT ledger_id, role, reason, recorded_at FROM cash_flow_ledger_rules
              WHERE company_id = ?1 AND (?2 IS NULL OR ledger_id = ?2) ORDER BY id DESC",
         )?;
@@ -238,7 +238,7 @@ impl Store {
         company: i64,
         voucher: i64,
     ) -> Result<Vec<CashVoucherRule>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT classification,reason,recorded_at FROM cash_flow_voucher_rules
              WHERE company_id = ?1 AND voucher_id = ?2 ORDER BY id DESC",
         )?;
@@ -286,7 +286,7 @@ impl Store {
             .collect::<HashMap<_, _>>();
         let mut overrides = HashMap::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT voucher_id, classification FROM cash_flow_voucher_rules WHERE company_id = ?1 ORDER BY id",
             )?;
             let mut rows = stmt.query([company])?;
@@ -298,7 +298,7 @@ impl Store {
         }
         let mut reversal_sources = HashMap::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT reversal_voucher_id, original_voucher_id FROM voucher_reversals WHERE company_id = ?1
                  UNION ALL SELECT reversal_voucher_id, settlement_voucher_id FROM settlement_reversals WHERE company_id = ?1
                  UNION ALL SELECT clearing_voucher_id, original_voucher_id FROM opening_balance_clears WHERE company_id = ?1
@@ -316,7 +316,7 @@ impl Store {
             }
         }
         let discounted_settlements = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT DISTINCT s.voucher_id, s.bank_ledger_id, i.party_ledger_id
                  FROM invoice_settlements s JOIN invoices i ON i.id = s.invoice_id
                  WHERE s.company_id = ?1 AND EXISTS(

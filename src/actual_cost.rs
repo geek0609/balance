@@ -718,7 +718,7 @@ fn journal_events(
         receipt_cost: Option<i128>,
     }
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT j.id, j.date, e.item_id, e.quantity, e.amount, (
              SELECT MIN(a.adjustment_id) FROM stock_journal_allocations a WHERE a.entry_id = e.id
          ), undo.id, undo.date
@@ -816,7 +816,7 @@ fn events(conn: &Connection, company: i64, end: NaiveDate) -> Result<HashMap<i64
     let retained_costs = return_events(conn, company, end, &mut events)?;
     journal_events(conn, company, end, &mut events)?;
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT a.id, a.item_id, a.date, a.quantity, (
                 SELECT c.amount FROM stock_receipt_costs c WHERE c.adjustment_id = a.id ORDER BY c.id DESC LIMIT 1
              ), l.id, n.reversed_on, l.reversal_adjustment_id
@@ -887,7 +887,7 @@ fn events(conn: &Connection, company: i64, end: NaiveDate) -> Result<HashMap<i64
         }
     }
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT l.id, l.item_id, i.kind, v.date, l.quantity, l.amount, rv.date,
                     COALESCE(l.billed_quantity, l.quantity)
              FROM physical_invoice_lines l JOIN invoices i ON i.id = l.invoice_id
@@ -959,7 +959,7 @@ fn return_events(
     end: NaiveDate,
     events: &mut HashMap<i64, Vec<Event>>,
 ) -> Result<HashSet<SaleCostOrigin>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT l.id, l.quantity, l.adjustment_id, l.reversal_adjustment_id, r.date, r.reversed_on,
                 src.id, src.item_id, src.quantity, src.adjustment_id, n.kind, n.date, NULL, NULL, NULL
          FROM stock_return_lines l JOIN stock_returns r ON r.id = l.return_id
@@ -1075,7 +1075,7 @@ impl Store {
         company: i64,
         adjustment: Option<i64>,
     ) -> Result<Vec<StockReceipt>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, a.date, i.name, i.unit, l.name, b.name, a.quantity, a.reason, (
                 SELECT c.amount FROM stock_receipt_costs c WHERE c.adjustment_id = a.id ORDER BY id DESC LIMIT 1
              )
@@ -1156,7 +1156,7 @@ impl Store {
         company: i64,
         receipt: i64,
     ) -> Result<Vec<ReceiptCostEntry>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT c.amount, c.reason, c.recorded_at FROM stock_receipt_costs c
              JOIN stock_adjustments a ON a.id = c.adjustment_id
              WHERE a.company_id = ?1 AND a.id = ?2 ORDER BY c.id DESC",

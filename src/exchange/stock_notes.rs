@@ -560,7 +560,7 @@ impl NewTracking {
             crate::stock_notes::write_stock_note(conn, company, &draft, Some(&costs), &ordered)?;
         save_metadata(conn, company, "stocknote", id, &note.metadata)?;
         let mut stmt =
-            conn.prepare("SELECT id FROM stock_note_lines WHERE note_id = ?1 ORDER BY id")?;
+            conn.prepare_cached("SELECT id FROM stock_note_lines WHERE note_id = ?1 ORDER BY id")?;
         let ids = stmt
             .query_map([id], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -604,7 +604,7 @@ impl NewTracking {
         {
             return Ok(());
         }
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT a.id FROM invoice_line_allocations a JOIN invoice_lines l ON l.id = a.line_id
              WHERE l.invoice_id = ?1 ORDER BY l.id, a.id",
         )?;
@@ -641,7 +641,7 @@ impl NewTracking {
         let include_same_day = cutoff
             .as_ref()
             .is_some_and(|cutoff| cutoff.include_same_day_invoices);
-        let mut notes = conn.prepare(
+        let mut notes = conn.prepare_cached(
             "SELECT n.id, l.id, n.date, l.quantity - COALESCE(b.billed, 0) - COALESCE(r.returned, 0)
              FROM imported_stock_note_tracking t JOIN stock_note_lines l ON l.id = t.note_line_id
              JOIN stock_notes n ON n.id = l.note_id
@@ -651,7 +651,7 @@ impl NewTracking {
                AND (?3 IS NULL OR n.date <= ?3)
              ORDER BY n.date, n.id, l.id",
         )?;
-        let mut demands = conn.prepare(
+        let mut demands = conn.prepare_cached(
             "SELECT i.id, a.id, v.date, a.billed_quantity - COALESCE((SELECT SUM(s.quantity)
                   FROM active_invoice_stock_links s WHERE s.invoice_allocation_id = a.id), 0), dates.expected_on
              FROM stock_note_lines nl JOIN stock_notes n ON n.id = nl.note_id

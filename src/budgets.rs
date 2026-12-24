@@ -178,7 +178,7 @@ fn actual_amounts(
         JOIN vouchers v ON v.id = p.voucher_id
         JOIN ledgers l ON l.id = p.ledger_id AND l.company_id = v.company_id
         WHERE v.company_id = ?1 AND l.category IN ('Income','Expense')";
-    let mut stmt = conn.prepare(if scope.centre_id.is_some() {
+    let mut stmt = conn.prepare_cached(if scope.centre_id.is_some() {
         centre_only
     } else {
         whole_company
@@ -274,7 +274,7 @@ impl Store {
     pub fn budget_versions(&self, company: i64) -> Result<Vec<BudgetVersion>> {
         let mut stmt = self
             .conn
-            .prepare(&format!("{VERSIONS} ORDER BY b.name, v.id DESC"))?;
+            .prepare_cached(&format!("{VERSIONS} ORDER BY b.name, v.id DESC"))?;
         let rows = stmt.query_map([company], read_version)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -294,7 +294,7 @@ impl Store {
         let mut actual = BudgetTotals::default();
         let mut details = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT l.id, l.name, l.category, t.amount FROM ledgers l
                  LEFT JOIN budget_targets t ON t.ledger_id = l.id AND t.version_id = ?2
                  WHERE l.company_id = ?1 AND l.category IN ('Income','Expense')

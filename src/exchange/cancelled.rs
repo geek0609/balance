@@ -143,7 +143,7 @@ impl ImportedCancelled {
 }
 
 pub(super) fn existing_headers(conn: &Connection, company: i64) -> Result<HashSet<HeaderKey>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT date, type_key, reference_key, party, narration FROM cancelled_vouchers
          WHERE company_id = ?1 AND has_source_id = 0",
     )?;

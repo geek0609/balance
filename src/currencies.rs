@@ -197,7 +197,7 @@ fn base_code(conn: &Connection, company: i64) -> Result<Option<String>> {
 }
 
 fn load_rates(conn: &Connection, currency: i64) -> Result<Vec<ForeignRate>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id,date,rate,reason,recorded_at FROM foreign_rates WHERE currency_id = ?1 ORDER BY id DESC",
     )?;
     let rows = stmt.query_map([currency], |row| {
@@ -441,7 +441,7 @@ impl Store {
     }
 
     pub fn foreign_currencies(&self, company: i64) -> Result<Vec<ForeignCurrency>> {
-        let mut stmt = self.conn.prepare("SELECT id,code,decimal_places FROM foreign_currencies WHERE company_id = ?1 ORDER BY code")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id,code,decimal_places FROM foreign_currencies WHERE company_id = ?1 ORDER BY code")?;
         let rows = stmt.query_map([company], |row| {
             Ok(ForeignCurrency {
                 id: row.get(0)?,
@@ -542,7 +542,7 @@ impl Store {
     }
 
     pub fn foreign_vouchers(&self, company: i64) -> Result<Vec<ForeignVoucherEntry>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT v.id,v.date,v.reference,v.kind,b.base_code,c.id,c.code,c.decimal_places,r.id,r.date,r.rate,r.reason,r.recorded_at
              FROM foreign_vouchers f JOIN vouchers v ON v.id = f.voucher_id AND v.company_id = f.company_id
              JOIN company_currencies b ON b.company_id = f.company_id JOIN foreign_rates r ON r.id = f.rate_id
@@ -580,7 +580,7 @@ impl Store {
         company: i64,
         voucher: i64,
     ) -> Result<Vec<ForeignVoucherLine>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT p.ledger_id,l.name,a.foreign_amount,p.amount FROM foreign_vouchers f
              JOIN postings p ON p.voucher_id = f.voucher_id JOIN ledgers l ON l.id = p.ledger_id
              LEFT JOIN foreign_posting_amounts a ON a.posting_id = p.id

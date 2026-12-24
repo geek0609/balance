@@ -76,7 +76,7 @@ pub struct JournalOccurrence {
 }
 
 fn journals(conn: &Connection, company: i64, id: Option<i64>) -> Result<Vec<MonthlyJournal>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT j.id, j.name, j.first_date, j.narration, j.closed_at, j.close_reason,
                 COALESCE((SELECT MAX(o.month_number) + 1 FROM recurring_journal_occurrences o
                           WHERE o.journal_id = j.id), 0)
@@ -104,7 +104,7 @@ fn journal_lines(
     company: i64,
     journal: i64,
 ) -> Result<(Vec<Posting>, Vec<usize>)> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT l.ledger_id, l.amount, l.is_party FROM recurring_journal_lines l
          JOIN recurring_journals j ON j.id = l.journal_id
          WHERE j.company_id = ?1 AND j.id = ?2 ORDER BY l.line_number",
@@ -195,7 +195,7 @@ impl Store {
         )?;
         let id = tx.last_insert_rowid();
         {
-            let mut insert = tx.prepare(
+            let mut insert = tx.prepare_cached(
                 "INSERT INTO recurring_journal_lines(journal_id, line_number, ledger_id, amount, is_party)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
@@ -235,7 +235,7 @@ impl Store {
         company: i64,
         journal: i64,
     ) -> Result<Vec<JournalOccurrence>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT o.date, o.voucher_id, r.reversal_voucher_id, o.skip_reason, o.resolved_at
              FROM recurring_journal_occurrences o
              JOIN recurring_journals j ON j.id = o.journal_id

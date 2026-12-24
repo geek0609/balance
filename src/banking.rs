@@ -248,7 +248,7 @@ impl Store {
         if end < start {
             return Ok(None);
         }
-        let mut stmt = self.conn.prepare("SELECT date, amount FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2")?;
+        let mut stmt = self.conn.prepare_cached("SELECT date, amount FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2")?;
         let mut movement_total = 0_i128;
         let mut entry_count = 0_usize;
         for row in stmt.query_map(params![company, ledger], |r| {
@@ -274,7 +274,7 @@ impl Store {
         ledger: i64,
     ) -> Result<Vec<StatementOpeningEvent>> {
         asset_ledger(&self.conn, company, ledger)?;
-        let mut stmt = self.conn.prepare("SELECT changed_at, previous_date, previous_amount, new_date, new_amount, reason FROM bank_statement_opening_events WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT changed_at, previous_date, previous_amount, new_date, new_amount, reason FROM bank_statement_opening_events WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC")?;
         let rows = stmt
             .query_map(params![company, ledger], |r| {
                 Ok(StatementOpeningEvent {
@@ -318,7 +318,7 @@ impl Store {
             ));
         }
         let mut seen = HashSet::new();
-        let mut stmt = self.conn.prepare("SELECT external_id FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2")?;
+        let mut stmt = self.conn.prepare_cached("SELECT external_id FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2")?;
         for row in stmt.query_map(params![company, ledger], |r| r.get::<_, String>(0))? {
             seen.insert(row?.trim().to_lowercase());
         }
@@ -394,7 +394,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         asset_ledger(&tx, plan.company, plan.ledger)?;
         let mut seen = HashSet::new();
-        let mut stmt = tx.prepare("SELECT external_id FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2")?;
+        let mut stmt = tx.prepare_cached("SELECT external_id FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2")?;
         for row in stmt.query_map(params![plan.company, plan.ledger], |r| {
             r.get::<_, String>(0)
         })? {
@@ -420,7 +420,7 @@ impl Store {
     ) -> Result<Vec<StatementEntry>> {
         asset_ledger(&self.conn, company, ledger)?;
         let end = parse_date(as_of)?;
-        let mut stmt = self.conn.prepare("SELECT s.id, s.external_id, s.date, s.description, s.amount, m.posting_id FROM bank_statement_entries s LEFT JOIN bank_matches m ON m.statement_id = s.id AND m.company_id = s.company_id WHERE s.company_id = ?1 AND s.ledger_id = ?2 ORDER BY s.date, s.id")?;
+        let mut stmt = self.conn.prepare_cached("SELECT s.id, s.external_id, s.date, s.description, s.amount, m.posting_id FROM bank_statement_entries s LEFT JOIN bank_matches m ON m.statement_id = s.id AND m.company_id = s.company_id WHERE s.company_id = ?1 AND s.ledger_id = ?2 ORDER BY s.date, s.id")?;
         let rows = stmt.query_map(params![company, ledger], |r| {
             Ok(StatementEntry {
                 id: r.get(0)?,
@@ -499,7 +499,7 @@ impl Store {
         Ok(())
     }
     pub fn bank_match_events(&self, company: i64, statement: i64) -> Result<Vec<MatchEvent>> {
-        let mut stmt = self.conn.prepare("SELECT changed_at, action, voucher_id, posting_id, reason FROM bank_match_events WHERE company_id = ?1 AND statement_id = ?2 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT changed_at, action, voucher_id, posting_id, reason FROM bank_match_events WHERE company_id = ?1 AND statement_id = ?2 ORDER BY id DESC")?;
         let rows = stmt
             .query_map(params![company, statement], |r| {
                 Ok(MatchEvent {
@@ -517,7 +517,7 @@ impl Store {
     pub fn bank_report(&self, company: i64, ledger: i64, as_of: &str) -> Result<BankReport> {
         asset_ledger(&self.conn, company, ledger)?;
         let end = parse_date(as_of)?;
-        let mut stmt = self.conn.prepare("SELECT p.id, v.id, v.date, v.reference, v.narration, p.amount, c.cleared_on FROM postings p JOIN vouchers v ON v.id = p.voucher_id LEFT JOIN bank_clearances c ON c.posting_id = p.id AND c.company_id = v.company_id WHERE v.company_id = ?1 AND p.ledger_id = ?2 ORDER BY v.date, v.id, p.id")?;
+        let mut stmt = self.conn.prepare_cached("SELECT p.id, v.id, v.date, v.reference, v.narration, p.amount, c.cleared_on FROM postings p JOIN vouchers v ON v.id = p.voucher_id LEFT JOIN bank_clearances c ON c.posting_id = p.id AND c.company_id = v.company_id WHERE v.company_id = ?1 AND p.ledger_id = ?2 ORDER BY v.date, v.id, p.id")?;
         let rows = stmt.query_map(params![company, ledger], |r| {
             Ok(BankEntry {
                 posting_id: r.get(0)?,
@@ -577,7 +577,7 @@ impl Store {
         Ok(())
     }
     pub fn clearance_events(&self, company: i64, voucher: i64) -> Result<Vec<ClearanceEvent>> {
-        let mut stmt = self.conn.prepare("SELECT e.changed_at, e.posting_id, l.name, e.amount, e.voucher_date, e.previous_date, e.new_date, e.reason FROM bank_clearance_events e JOIN ledgers l ON l.id = e.ledger_id AND l.company_id = e.company_id WHERE e.company_id = ?1 AND e.voucher_id = ?2 ORDER BY e.id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT e.changed_at, e.posting_id, l.name, e.amount, e.voucher_date, e.previous_date, e.new_date, e.reason FROM bank_clearance_events e JOIN ledgers l ON l.id = e.ledger_id AND l.company_id = e.company_id WHERE e.company_id = ?1 AND e.voucher_id = ?2 ORDER BY e.id DESC")?;
         let rows = stmt
             .query_map(params![company, voucher], |r| {
                 Ok(ClearanceEvent {

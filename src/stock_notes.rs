@@ -334,7 +334,7 @@ fn read_note(row: &rusqlite::Row<'_>) -> Result<StockNote> {
 }
 
 pub(crate) fn get_note(conn: &Connection, company: i64, note: i64) -> Result<StockNote> {
-    let mut stmt = conn.prepare(&format!("{NOTES} AND n.id = ?2"))?;
+    let mut stmt = conn.prepare_cached(&format!("{NOTES} AND n.id = ?2"))?;
     let mut rows = stmt.query(params![company, note])?;
     let row = rows
         .next()?
@@ -343,7 +343,7 @@ pub(crate) fn get_note(conn: &Connection, company: i64, note: i64) -> Result<Sto
 }
 
 pub(crate) fn note_lines(conn: &Connection, company: i64, note: i64) -> Result<Vec<StockNoteLine>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT l.id, l.item_id, l.location_id, l.batch_id, l.quantity, l.unit_price,
                 i.name, i.unit, loc.name, b.name, COALESCE(q.billed, 0), COALESCE(ret.returned, 0),
                 COALESCE((SELECT SUM(rq.returned) FROM invoice_returned_quantities rq WHERE rq.delivery_line = l.id), 0),
@@ -391,7 +391,7 @@ pub(crate) fn note_lines(conn: &Connection, company: i64, note: i64) -> Result<V
 }
 
 fn invoice_history(conn: &Connection, company: i64, note: i64) -> Result<Vec<StockNoteInvoice>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT i.id, v.reference, v.date, rv.date, link.released_on,
                 link.releasable AND rv.date IS NULL AND n.reversed_on IS NULL
          FROM stock_note_billing_history link JOIN stock_notes n ON n.id = link.note_id
@@ -452,7 +452,7 @@ pub(crate) fn allocate_spans(
     quantity: i64,
 ) -> Result<Vec<Range<i64>>> {
     let capacity = note_line.values.quantity;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT start_quantity, quantity FROM active_stock_note_invoice_spans WHERE note_line_id = ?1
          UNION ALL
          SELECT s.start_quantity, s.quantity FROM stock_return_lines l
@@ -874,7 +874,7 @@ pub(crate) fn write_stock_note(
 
 impl Store {
     pub fn stock_notes(&self, company: i64, order: Option<i64>) -> Result<Vec<StockNote>> {
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{NOTES} AND (?2 IS NULL OR EXISTS(
                  SELECT 1 FROM stock_note_order_sources src WHERE src.note_id = n.id AND src.order_id = ?2
              )) ORDER BY n.date DESC, n.id DESC"
@@ -1117,7 +1117,7 @@ fn bill_stock_notes(
         )?;
     }
     let mut stmt =
-        conn.prepare("SELECT id FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
+        conn.prepare_cached("SELECT id FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
     let invoice_lines = stmt
         .query_map([invoice], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

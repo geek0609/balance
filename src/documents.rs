@@ -325,7 +325,7 @@ impl Store {
         }
         html.push_str("<table><thead><tr><th>Ledger</th><th>Component</th><th class=\"num\">Reduction</th></tr></thead><tbody>");
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT l.name, d.is_tax, d.reduction FROM invoice_credit_lines d
                  JOIN ledgers l ON l.id = d.ledger_id AND l.company_id = ?1
                  WHERE d.note_id = ?2 ORDER BY d.is_tax, l.name, l.id",

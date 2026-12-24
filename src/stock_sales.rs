@@ -83,7 +83,7 @@ pub(crate) fn stock_sales(
     start: Option<NaiveDate>,
     end: Option<NaiveDate>,
 ) -> Result<Vec<StockSale>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT i.id, v.id, v.date, v.reference, s.id, s.name, s.unit, l.quantity, l.amount,
                 rv.id, rv.date, rv.reference, l.id, nl.note_line_id, note.date, delivered.quantity
          FROM invoices i JOIN invoice_lines l ON l.invoice_id = i.id
@@ -190,7 +190,7 @@ pub(crate) fn stock_sales(
             });
         }
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT r.id, r.invoice_id, r.line_id, r.quantity, r.net_amount, r.voucher_id,
                 r.date, r.reference, r.reversal_voucher_id, r.reversed_on, r.reversal_reference,
                 r.invoice_quantity, r.invoice_date, r.delivery_line, r.delivery_quantity, r.delivery_date,

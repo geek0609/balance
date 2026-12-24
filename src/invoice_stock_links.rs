@@ -221,7 +221,7 @@ fn candidates(
     if note.reversed_on.is_some() || !note.has_unbilled_stock {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT i.id, v.date, v.reference FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
          WHERE i.company_id = ?1 AND i.kind = ?2 AND i.party_ledger_id = ?3 AND v.date <= ?4
            AND (?6 IS NULL OR i.id = ?6)
@@ -621,7 +621,7 @@ impl Store {
             ));
         }
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT DISTINCT invoice_allocation_id, note_line_id FROM active_invoice_stock_links
                  WHERE note_id = ?1 AND invoice_id = ?2",
             )?;

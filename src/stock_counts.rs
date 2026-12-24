@@ -420,7 +420,7 @@ impl Store {
     }
 
     pub fn stock_counts(&self, company: i64) -> Result<Vec<StockCountSummary>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT c.id, c.date, c.reference, COALESCE((
                     SELECT GROUP_CONCAT(name, ', ') FROM (
                         SELECT DISTINCT l.name FROM stock_count_lines cl
@@ -450,7 +450,7 @@ impl Store {
     }
 
     pub fn stock_count_lines(&self, company: i64, count: i64) -> Result<Vec<StockCountLine>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, l.batch_id, s.name, s.unit, b.name, l.book_quantity, l.counted_quantity,
                     l.adjustment_id, l.location_id, loc.name
              FROM stock_count_lines l JOIN stock_counts c ON c.id = l.stock_count_id

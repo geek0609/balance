@@ -184,7 +184,7 @@ impl Store {
 
     pub fn reorder_rule_history(&self, company: i64, item: i64) -> Result<Vec<ReorderRevision>> {
         self.reorder_rule(company, item)?;
-        let mut stmt = self.conn.prepare("SELECT changed_at, enabled, reorder_level, reorder_quantity FROM stock_reorder_revisions WHERE company_id = ?1 AND item_id = ?2 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT changed_at, enabled, reorder_level, reorder_quantity FROM stock_reorder_revisions WHERE company_id = ?1 AND item_id = ?2 ORDER BY id DESC")?;
         let rows = stmt
             .query_map(params![company, item], |r| {
                 Ok(ReorderRevision {
@@ -221,7 +221,7 @@ impl Store {
     pub fn replenishment_suggestions(&self, company: i64) -> Result<Vec<ReplenishmentSuggestion>> {
         let tx = self.conn.unchecked_transaction()?;
         let mut rules = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT item_id, reorder_level, reorder_quantity FROM stock_reorder_rules
                  WHERE company_id = ?1 AND enabled = 1",
             )?;

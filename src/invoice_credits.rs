@@ -84,7 +84,7 @@ pub(crate) struct CreditState {
 }
 
 fn notes(conn: &Connection, company: i64, invoice: i64) -> Result<Vec<CreditNote>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT n.id, v.id, v.date, v.reference, n.amount, n.reason, rv.id, rv.date, n.reversal_reason,
                 COALESCE(c.amount, 0)
          FROM invoice_credit_notes n
@@ -228,7 +228,7 @@ fn components(
 ) -> Result<Vec<CreditComponent>> {
     let mut original = BTreeMap::<(i64, bool), i128>::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT ledger_id, amount FROM postings WHERE voucher_id = ?1 AND ledger_id != ?2",
         )?;
         for row in stmt.query_map(params![invoice.voucher, invoice.party], |row| {
@@ -240,7 +240,7 @@ fn components(
         }
     }
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT tax_ledger_id, tax_amount FROM invoices WHERE id = ?1 AND tax_amount > 0
              UNION ALL SELECT ledger_id, amount FROM invoice_additional_taxes WHERE invoice_id = ?1",
         )?;
@@ -254,7 +254,7 @@ fn components(
     }
     let mut used = BTreeMap::<(i64, bool), i128>::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT l.ledger_id, l.is_tax, l.reduction
              FROM invoice_credit_lines l JOIN invoice_credit_notes n ON n.id = l.note_id
              WHERE n.company_id = ?1 AND n.invoice_id = ?2 AND n.reversal_voucher_id IS NULL",
@@ -333,7 +333,7 @@ fn available_for_credit(
     let mut latest_release = credits.latest_reversal.max(advances.latest_release);
     let mut latest_payment = advances.latest_active_date;
     let mut paid = 0_i128;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT s.amount, v.date, original.date FROM invoice_settlements s
          JOIN vouchers original ON original.id = s.voucher_id AND original.company_id = s.company_id
          LEFT JOIN settlement_reversals r ON r.settlement_voucher_id = s.voucher_id AND r.company_id = s.company_id

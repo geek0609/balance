@@ -87,7 +87,7 @@ impl Quotation {
 }
 
 fn quotations(conn: &Connection, company: i64, id: Option<i64>) -> Result<Vec<Quotation>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT q.id, q.kind, q.party_ledger_id, l.name, q.reference, q.date,
                 q.expected_on, q.valid_through, q.notes, q.order_id,
                 q.converted_at, q.closed_at, q.close_reason,
@@ -121,7 +121,7 @@ fn quotations(conn: &Connection, company: i64, id: Option<i64>) -> Result<Vec<Qu
 }
 
 fn quotation_lines(conn: &Connection, company: i64, quote: i64) -> Result<Vec<OrderLine>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT l.item_id, l.quantity, l.unit_price
          FROM quotation_lines l JOIN quotations q ON q.id = l.quotation_id
          WHERE q.company_id = ?1 AND q.id = ?2 ORDER BY l.id",

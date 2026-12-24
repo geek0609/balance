@@ -28,9 +28,9 @@ impl Store {
         if !exists {
             return Err(Error::Validation("Company not found".into()));
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name FROM price_lists WHERE company_id = ?1 ORDER BY name, id")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name FROM price_lists WHERE company_id = ?1 ORDER BY name, id",
+        )?;
         let rows = stmt
             .query_map([company], |r| {
                 Ok(PriceList {
@@ -115,7 +115,7 @@ impl Store {
                 "Price list not found in the selected company".into(),
             ));
         }
-        let mut stmt = self.conn.prepare("SELECT i.name, i.unit, p.effective_date, p.unit_price, p.reason, p.created_at FROM stock_prices p JOIN stock_items i ON i.id = p.item_id AND i.company_id = p.company_id WHERE p.company_id = ?1 AND p.price_list_id = ?2 ORDER BY p.effective_date DESC, p.id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT i.name, i.unit, p.effective_date, p.unit_price, p.reason, p.created_at FROM stock_prices p JOIN stock_items i ON i.id = p.item_id AND i.company_id = p.company_id WHERE p.company_id = ?1 AND p.price_list_id = ?2 ORDER BY p.effective_date DESC, p.id DESC")?;
         let rows = stmt
             .query_map(params![company, list], |r| {
                 Ok(StockPrice {

@@ -106,7 +106,7 @@ impl Store {
             ));
         }
         let search = search.trim().to_lowercase();
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT id, date, voucher_type, reference, party, narration FROM {table}
              WHERE company_id = ?1"
         ))?;

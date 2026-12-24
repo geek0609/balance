@@ -139,7 +139,7 @@ fn arrival_totals(
     company: i64,
     cutoff: Option<NaiveDate>,
 ) -> Result<HashMap<i64, (i64, i64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT dispatch_id, date, quantity, returned FROM stock_transfer_arrivals WHERE company_id = ?1",
     )?;
     let mut totals = HashMap::<_, (i64, i64)>::new();
@@ -301,7 +301,7 @@ impl Store {
         let arrivals = arrival_totals(&tx, company, cutoff)?;
         let mut dispatches = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT d.id, d.date, d.reference, s.name, s.unit, b.name, f.name, t.name, d.quantity, d.reason
                  FROM stock_transfer_dispatches d JOIN stock_items s ON s.id = d.item_id
                  JOIN stock_locations f ON f.id = d.from_location_id JOIN stock_locations t ON t.id = d.to_location_id
@@ -347,7 +347,7 @@ impl Store {
         as_of: Option<&str>,
     ) -> Result<Vec<StockArrival>> {
         let cutoff = as_of.map(parse_date).transpose()?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT date, reference, quantity, returned, reason FROM stock_transfer_arrivals
              WHERE company_id = ?1 AND dispatch_id = ?2 ORDER BY id",
         )?;

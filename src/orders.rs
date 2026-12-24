@@ -403,7 +403,7 @@ fn order_summary(conn: &Connection, company: i64, order: i64) -> Result<OrderSum
 }
 
 fn order_lines(conn: &Connection, order: i64) -> Result<Vec<OrderLineProgress>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT p.item_id, p.quantity, p.unit_price, s.name, s.unit, p.fulfilled, p.billed, p.preclosed,
                 trade.ledger_id
          FROM order_line_availability p JOIN stock_items s ON s.id = p.item_id
@@ -815,7 +815,7 @@ impl Store {
         let in_transit = crate::stock_transit::in_transit_by_item(&self.conn, company)?;
         let mut commitments = HashMap::<i64, (i128, i128)>::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT p.item_id, o.kind, p.quantity, p.fulfilled, p.preclosed
                  FROM orders o JOIN order_line_availability p ON p.order_id = o.id
                  WHERE o.company_id = ?1 AND o.closed_at IS NULL",
@@ -869,7 +869,7 @@ impl Store {
         expected_through: Option<&str>,
     ) -> Result<Vec<PendingOrderLine>> {
         let through = expected_through.map(parse_date).transpose()?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT o.id, o.kind, o.reference, l.name, p.expected_on,
                     p.item_id, s.name, s.unit, p.remaining
              FROM orders o
@@ -931,7 +931,7 @@ impl Store {
     }
 
     pub fn orders(&self, company: i64) -> Result<Vec<OrderSummary>> {
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{ORDER_SUMMARIES} ORDER BY o.date DESC, o.id DESC"
         ))?;
         let rows = stmt.query_map([company], read_summary)?;
@@ -973,7 +973,7 @@ impl Store {
             .map(|line| (line.item_id, line))
             .collect();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT DISTINCT l.item_id, l.quantity FROM order_lines l
                  JOIN order_delivery_lots s ON s.order_line_id = l.id WHERE l.order_id = ?1",
             )?;
@@ -1116,7 +1116,7 @@ impl Store {
         let summary = order_summary(&tx, company, id)?;
         let lines = order_lines(&tx, id)?;
         let invoices = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT i.id, v.date, v.reference, rv.date FROM invoice_orders link
                  JOIN invoices i ON i.id = link.invoice_id AND i.company_id = ?1
                  JOIN vouchers v ON v.id = i.voucher_id
@@ -1136,7 +1136,7 @@ impl Store {
         };
         let mut total = 0_i128;
         let line_closures = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT c.id, s.name, s.unit, c.quantity, c.closed_on, c.reason, c.reopened_on, c.reopen_reason
                  FROM order_line_closures c JOIN order_lines ol ON ol.id = c.order_line_id
                  JOIN stock_items s ON s.id = ol.item_id WHERE ol.order_id = ?1
@@ -1157,7 +1157,7 @@ impl Store {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let delivery_lots = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT p.item_id, i.name, i.unit, p.expected_on, p.quantity, p.remaining, l.source_location, l.source_batch
                  FROM order_schedule_progress p JOIN stock_items i ON i.id = p.item_id
                  JOIN order_delivery_lots l ON l.id = p.lot_id WHERE p.order_id = ?1

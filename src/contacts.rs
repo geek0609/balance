@@ -99,7 +99,7 @@ impl Store {
         company_id: i64,
         ledger_id: i64,
     ) -> Result<Vec<ProfileRevision>> {
-        let mut stmt = self.conn.prepare("SELECT changed_at, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type FROM ledger_profile_revisions WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT changed_at, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type FROM ledger_profile_revisions WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC")?;
         let rows = stmt
             .query_map(params![company_id, ledger_id], |r| {
                 Ok(ProfileRevision {

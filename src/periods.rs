@@ -67,7 +67,7 @@ pub(crate) fn protect_dated_table(conn: &Connection, table: &str) -> Result<()> 
 pub(crate) fn normalize_voucher_dates(conn: &Connection) -> Result<()> {
     let mut changes = Vec::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, date FROM vouchers
              WHERE date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'",
         )?;
@@ -157,7 +157,7 @@ impl Store {
     }
 
     pub fn period_lock_history(&self, company: i64) -> Result<Vec<PeriodLockEvent>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT locked_through, changed_at, reason FROM period_lock_events
              WHERE company_id = ?1 ORDER BY id DESC",
         )?;

@@ -601,7 +601,7 @@ pub(crate) fn check_advance_voucher_reversal(
     voucher: i64,
     date: NaiveDate,
 ) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT a.id FROM party_advances a JOIN advance_vouchers h ON h.voucher_id = a.voucher_id
          WHERE h.company_id = ?1 AND h.voucher_id = ?2",
     )?;
@@ -626,7 +626,7 @@ pub(crate) fn read_party_advances(
     company: i64,
     through: Option<NaiveDate>,
 ) -> Result<Vec<PartyAdvance>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
             "SELECT a.id, h.kind, h.party_ledger_id, party.name, bank.name, v.id, v.date, v.reference,
                     v.narration, a.amount, rv.id, rv.date, rv.reference, h.reversal_reason,
                     a.source_bill_type, a.source_bill_reference, a.source_bill_due_date, a.source_bill_credit_days, h.opening_original_date,
@@ -769,7 +769,7 @@ fn allocation_state(
         AllocationTarget::Advance(id) => ("advance_id", id),
         AllocationTarget::Invoice(id) => ("invoice_id", id),
     };
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT date, amount, released_on FROM advance_allocations WHERE company_id = ?1 AND {column} = ?2"
     ))?;
     let rows = stmt.query(params![company, id])?;
@@ -918,7 +918,7 @@ pub(crate) fn insert_advance_allocation(
     }
     let mut paid = 0_i128;
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
                 "SELECT s.amount, rv.date FROM invoice_settlements s
                  LEFT JOIN settlement_reversals r ON r.settlement_voucher_id = s.voucher_id AND r.company_id = s.company_id
                  LEFT JOIN vouchers rv ON rv.id = r.reversal_voucher_id
@@ -1053,7 +1053,7 @@ impl Store {
         through: Option<&str>,
     ) -> Result<Vec<AdvanceAllocation>> {
         let through = through.map(parse_date).transpose()?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, a.invoice_id, v.reference, a.date, a.amount, a.narration, a.released_on,
                     a.release_reason, COALESCE(b.reference, i.bill_reference, v.reference)
              FROM advance_allocations a JOIN invoices i ON i.id = a.invoice_id AND i.company_id = a.company_id

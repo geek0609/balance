@@ -95,7 +95,7 @@ pub(crate) fn check_bucket(
 }
 
 fn check_company_from(conn: &Connection, company: i64, from: NaiveDate) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT item_id, location_id, batch_id, date, quantity FROM warehouse_stock_movements WHERE company_id = ?1",
     )?;
     let mut buckets = BTreeMap::<(i64, i64, Option<i64>), StockChanges>::new();
@@ -157,7 +157,7 @@ impl Store {
         &self,
         company: i64,
     ) -> Result<Vec<NegativeStockPolicyChange>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT blocked_from, reason, changed_at FROM negative_stock_policy_changes
              WHERE company_id = ?1 ORDER BY id DESC",
         )?;

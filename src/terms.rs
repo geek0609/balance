@@ -46,7 +46,7 @@ impl Store {
 
     pub fn ledger_terms_history(&self, company: i64, ledger: i64) -> Result<Vec<TermsRevision>> {
         self.ledger_terms(company, ledger)?;
-        let mut stmt = self.conn.prepare("SELECT changed_at, credit_days, credit_limit FROM ledger_term_revisions WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT changed_at, credit_days, credit_limit FROM ledger_term_revisions WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC")?;
         let rows = stmt
             .query_map(params![company, ledger], |r| {
                 Ok(TermsRevision {

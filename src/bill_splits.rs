@@ -169,7 +169,7 @@ pub(crate) fn prepare(
 }
 
 pub(crate) fn write(conn: &Connection, invoice: i64, bills: &[BillSplitDraft]) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO invoice_bill_splits(invoice_id, reference, amount, due_date, credit_days)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
@@ -186,7 +186,7 @@ pub(crate) fn write(conn: &Connection, invoice: i64, bills: &[BillSplitDraft]) -
 }
 
 pub(crate) fn read(conn: &Connection, invoice: i64, as_of: Option<&str>) -> Result<Vec<BillSplit>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT b.id, b.reference, b.amount, b.due_date, b.credit_days,
            COALESCE((SELECT SUM(a.amount) FROM bill_split_settlements a
              JOIN invoice_settlements s ON s.id = a.settlement_id
@@ -261,7 +261,7 @@ pub(crate) fn target(
 }
 
 pub(crate) fn revisions(conn: &Connection, revision: i64) -> Result<Vec<BillSplitDraft>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT reference, amount, due_date, credit_days
          FROM invoice_bill_split_revisions WHERE revision_id = ?1 ORDER BY id",
     )?;
@@ -282,7 +282,7 @@ pub(crate) fn settlement_allocations(
     conn: &Connection,
     settlement: i64,
 ) -> Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT b.reference, a.amount FROM bill_split_settlements a
          JOIN invoice_bill_splits b ON b.id = a.split_id AND b.invoice_id = a.invoice_id
          WHERE a.settlement_id = ?1 ORDER BY b.id",
@@ -294,7 +294,7 @@ pub(crate) fn settlement_allocations(
 }
 
 pub(crate) fn note_allocations(conn: &Connection, note: i64) -> Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT b.reference, a.amount FROM bill_split_note_credits a
          JOIN invoice_bill_splits b ON b.id = a.split_id AND b.invoice_id = a.invoice_id
          WHERE a.note_id = ?1 ORDER BY b.id",

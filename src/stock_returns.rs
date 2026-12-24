@@ -190,13 +190,13 @@ pub(crate) fn require_available(
 
 impl Store {
     pub fn stock_note_returns(&self, company: i64, note: i64) -> Result<Vec<StockReturn>> {
-        let mut headers = self.conn.prepare(
+        let mut headers = self.conn.prepare_cached(
             "SELECT r.id, r.reference, r.date, r.reason, r.reversed_on, r.reversal_reason,
                     MAX(1, (SELECT COUNT(*) FROM imported_stock_return_parts p JOIN imported_stock_return_parts q
                             ON q.document_id = p.document_id WHERE p.return_id = r.id))
              FROM stock_returns r WHERE r.company_id = ?1 AND r.note_id = ?2 ORDER BY r.date DESC, r.id DESC",
         )?;
-        let mut details = self.conn.prepare(
+        let mut details = self.conn.prepare_cached(
             "SELECT i.name, i.unit, loc.name, b.name, l.quantity
              FROM stock_return_lines l JOIN stock_note_lines src ON src.id = l.note_line_id
              JOIN stock_items i ON i.id = src.item_id JOIN stock_locations loc ON loc.id = src.location_id
@@ -421,7 +421,7 @@ fn reverse_one_return(
     }
     let source = stock_notes::get_note(conn, company, note)?;
     let lines = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT l.id, src.item_id, src.location_id, src.batch_id, l.quantity, src.unit_price, o.order_id
              FROM stock_return_lines l JOIN stock_note_lines src ON src.id = l.note_line_id
              LEFT JOIN stock_note_order_sources o ON o.note_line_id = src.id

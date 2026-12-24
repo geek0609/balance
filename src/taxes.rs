@@ -152,7 +152,7 @@ pub(crate) fn write_additional(
 }
 
 pub(crate) fn additional_lines(conn: &Connection, invoice: i64) -> Result<Vec<InvoiceTaxLine>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT ledger_id, amount, source_rates FROM invoice_additional_taxes
          WHERE invoice_id = ?1 ORDER BY id",
     )?;
@@ -192,7 +192,7 @@ pub(crate) fn tax_details(
             source_rates: Vec::new(),
         });
     }
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         taxes.push(InvoiceTaxDetail {
@@ -275,7 +275,7 @@ impl Store {
                 ));
             }
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "WITH tax(invoice_id, ledger_id, amount, note_id, source_rates) AS (
                 SELECT id, tax_ledger_id, tax_amount, NULL, '' FROM invoices
                 WHERE company_id = ?1 AND tax_amount > 0

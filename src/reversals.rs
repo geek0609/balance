@@ -89,8 +89,9 @@ pub(crate) fn checked_counter_postings(
     original: i64,
     date: &str,
 ) -> Result<Vec<Posting>> {
-    let mut stmt =
-        conn.prepare("SELECT ledger_id, amount FROM postings WHERE voucher_id = ?1 ORDER BY id")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT ledger_id, amount FROM postings WHERE voucher_id = ?1 ORDER BY id",
+    )?;
     let postings = stmt
         .query_map([original], |r| {
             Ok(Posting {
@@ -125,7 +126,7 @@ pub(crate) fn write_counter_postings(
     counters: &[Posting],
 ) -> Result<()> {
     let mut stmt =
-        conn.prepare("SELECT id, is_party FROM postings WHERE voucher_id = ?1 ORDER BY id")?;
+        conn.prepare_cached("SELECT id, is_party FROM postings WHERE voucher_id = ?1 ORDER BY id")?;
     let originals = stmt
         .query_map([original], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))

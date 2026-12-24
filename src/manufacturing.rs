@@ -169,7 +169,7 @@ fn requirements(
         ));
     }
     check_quantity_precision(conn, company, revision.output_item_id, quantity)?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT s.id, s.name, s.unit, c.quantity FROM material_components c JOIN stock_items s ON s.id = c.item_id
          WHERE c.revision_id = ?1 AND s.company_id = ?2 ORDER BY s.name, s.id",
     )?;
@@ -300,7 +300,7 @@ impl Store {
     }
 
     pub fn material_revisions(&self, company: i64) -> Result<Vec<MaterialRevision>> {
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{REVISION_SQL} ORDER BY s.name, b.name, r.id DESC"
         ))?;
         let rows = stmt.query_map([company], read_revision)?;
@@ -404,7 +404,7 @@ impl Store {
     }
 
     pub fn production_runs(&self, company: i64) -> Result<Vec<ProductionRun>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT p.id, r.id, b.name, i.name, p.date, p.reference, p.narration FROM production_runs p
              JOIN material_revisions r ON r.id = p.revision_id JOIN bills_of_materials b ON b.id = r.bill_id
              JOIN stock_items i ON i.id = b.item_id
@@ -425,7 +425,7 @@ impl Store {
     }
 
     pub fn production_movements(&self, company: i64, run: i64) -> Result<Vec<ProductionMovement>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, i.name, i.unit, l.name, b.name, a.quantity, (
                 SELECT c.amount FROM stock_receipt_costs c WHERE c.adjustment_id = a.id ORDER BY c.id DESC LIMIT 1
              )

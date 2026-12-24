@@ -75,7 +75,7 @@ impl Store {
 
     pub fn company_profile_revisions(&self, company: i64) -> Result<Vec<CompanyProfileRevision>> {
         self.company_profile(company)?;
-        let mut stmt = self.conn.prepare("SELECT changed_at, address, region, postal_code, country, email, phone, tax_id, registration_type, financial_year_start, books_start FROM company_profile_revisions WHERE company_id = ?1 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT changed_at, address, region, postal_code, country, email, phone, tax_id, registration_type, financial_year_start, books_start FROM company_profile_revisions WHERE company_id = ?1 ORDER BY id DESC")?;
         let rows = stmt
             .query_map([company], |r| {
                 Ok(CompanyProfileRevision {

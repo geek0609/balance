@@ -81,7 +81,7 @@ pub(crate) fn check_aggregate_opening(
     date: NaiveDate,
     on_account: bool,
 ) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT v.date, rv.date FROM opening_bills b JOIN invoices i ON i.id = b.invoice_id
          JOIN vouchers v ON v.id = i.voucher_id AND v.company_id = i.company_id
          LEFT JOIN invoice_reversals r ON r.invoice_id = i.id AND r.company_id = i.company_id
@@ -135,7 +135,7 @@ fn check_opening_bill_date(
             ));
         }
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT v.date FROM opening_balance_clears c
          JOIN vouchers v ON v.id = c.clearing_voucher_id AND v.company_id = c.company_id
          WHERE c.company_id = ?1 AND c.ledger_id = ?2",

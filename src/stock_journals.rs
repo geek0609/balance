@@ -324,7 +324,7 @@ fn read_draft_balances(
             StockJournalSide::Destination => *received += i128::from(line.quantity),
         }
     }
-    let mut names = conn.prepare(
+    let mut names = conn.prepare_cached(
         "SELECT i.name, i.unit, l.name, b.name FROM stock_items i
          JOIN stock_locations l ON l.id = ?2 AND l.company_id = i.company_id
          LEFT JOIN stock_batches b ON b.id = ?3
@@ -399,7 +399,7 @@ fn write_draft(conn: &Connection, company: i64, draft: &StockJournalDraft) -> Re
 }
 
 fn reversed_entries(conn: &Connection, journal: i64) -> Result<Vec<EntryInput<'static>>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, item_id, -quantity FROM stock_journal_entries
          WHERE journal_id = ?1 ORDER BY id",
     )?;
@@ -415,7 +415,7 @@ fn reversed_entries(conn: &Connection, journal: i64) -> Result<Vec<EntryInput<'s
             },
         ))
     })?;
-    let mut allocations = conn.prepare(
+    let mut allocations = conn.prepare_cached(
         "SELECT a.location_id, a.batch_id, -a.quantity
          FROM stock_journal_allocations s JOIN stock_adjustments a ON a.id = s.adjustment_id
          WHERE s.entry_id = ?1 ORDER BY s.id",
@@ -562,7 +562,7 @@ impl Store {
     }
 
     pub fn stock_journals(&self, company: i64) -> Result<Vec<StockJournal>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT j.id, j.date, j.voucher_type, j.reference, j.narration,
                     undo.id, undo.date, undo.reference, original.id, original.date, original.reference
              FROM stock_journals j
@@ -591,7 +591,7 @@ impl Store {
         company: i64,
         journal: i64,
     ) -> Result<Vec<StockJournalEntry>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT e.id, i.name, i.unit, e.quantity, e.rate, e.amount
              FROM stock_journal_entries e
              JOIN stock_journals j ON j.id = e.journal_id
@@ -611,7 +611,7 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut allocations = self.conn.prepare(
+        let mut allocations = self.conn.prepare_cached(
             "SELECT l.name, b.name, a.quantity, s.rate, s.amount
              FROM stock_journal_allocations s
              JOIN stock_adjustments a ON a.id = s.adjustment_id

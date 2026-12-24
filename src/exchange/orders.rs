@@ -626,7 +626,7 @@ pub(super) fn linked_order(
     kind: InvoiceKind,
     reference: &str,
 ) -> Result<i64> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT o.id FROM orders o LEFT JOIN imported_order_numbers src ON src.order_id = o.id
          WHERE o.company_id = ?1 AND o.party_ledger_id = ?2 AND o.kind = ?3
            AND (o.reference_key = ?4 OR src.reference_key = ?4)",

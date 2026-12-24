@@ -182,7 +182,7 @@ impl Store {
         let through = parse_date(through)?;
         let snapshot = self.conn.unchecked_transaction()?;
         let balances = {
-            let mut stmt = snapshot.prepare(
+            let mut stmt = snapshot.prepare_cached(
                 "SELECT n.id, i.id, iv.reference, v.reference, v.date, party.name, i.kind, c.amount, rv.date
                  FROM invoice_refund_credits c JOIN invoice_credit_notes n ON n.id = c.note_id
                  JOIN invoices i ON i.id = n.invoice_id AND i.company_id = n.company_id

@@ -120,7 +120,7 @@ pub fn format_tax_rate(rate: i64) -> String {
 }
 
 fn version_rates(conn: &Connection, version: i64) -> Result<Vec<TaxRate>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT ledger_id, rate FROM tax_profile_rates WHERE version_id = ?1 ORDER BY ledger_id",
     )?;
     let rows = stmt.query_map([version], |row| {
@@ -304,7 +304,7 @@ impl Store {
     }
 
     pub fn tax_profiles(&self, company: i64) -> Result<Vec<TaxProfile>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, kind FROM tax_profiles WHERE company_id = ?1 ORDER BY name, kind, id",
         )?;
         let mut rows = stmt.query([company])?;
@@ -324,7 +324,7 @@ impl Store {
         company: i64,
         profile: i64,
     ) -> Result<Vec<TaxProfileVersion>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT v.id, v.effective_on, v.reason, v.recorded_at FROM tax_profile_versions v
              JOIN tax_profiles p ON p.id = v.profile_id WHERE p.company_id = ?1 AND p.id = ?2 ORDER BY v.id DESC",
         )?;
@@ -353,7 +353,7 @@ impl Store {
         whole_invoice: bool,
     ) -> Result<(TaxCalculation, Vec<InvoiceTaxLine>)> {
         let date = parse_date(date)?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT v.id, v.effective_on FROM tax_profile_versions v JOIN tax_profiles p ON p.id = v.profile_id
              WHERE p.company_id = ?1 AND p.id = ?2 AND p.kind = ?3",
         )?;

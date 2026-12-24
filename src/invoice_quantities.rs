@@ -72,7 +72,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
                  SELECT a.* FROM invoice_line_allocations a WHERE a.quantity > 0;",
         )?;
         crate::stock_policy::refresh_stock_movements(&tx)?;
-        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        if tx.prepare_cached("PRAGMA foreign_key_check")?.exists([])? {
             return Err(Error::Validation(
                 "Invoice quantity migration found broken references".into(),
             ));

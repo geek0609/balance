@@ -45,7 +45,7 @@ pub(crate) fn ensure_control(conn: &Connection, company: i64) -> Result<i64> {
     if let Some(id) = control_id(conn, company)? {
         return Ok(id);
     }
-    let mut stmt = conn.prepare("SELECT name FROM ledgers WHERE company_id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT name FROM ledgers WHERE company_id = ?1")?;
     for name in stmt.query_map([company], |r| r.get::<_, String>(0))? {
         if is_control_name(&name?) {
             return Err(Error::Validation(
@@ -210,7 +210,7 @@ pub(crate) fn opening_on_account_as_of(
     company: i64,
     date: chrono::NaiveDate,
 ) -> Result<Vec<(i64, String, i64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT l.id, l.name, b.amount
          FROM opening_balances b JOIN ledgers l ON l.id = b.ledger_id AND l.company_id = b.company_id
          WHERE b.company_id = ?1 AND b.on_account = 1 AND b.date <= ?2
@@ -259,8 +259,9 @@ impl Store {
         let inverse = amount
             .checked_neg()
             .ok_or_else(|| Error::Validation("Opening amount cannot be cleared".into()))?;
-        let mut stmt =
-            tx.prepare("SELECT ledger_id, amount FROM postings WHERE voucher_id = ?1 ORDER BY id")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT ledger_id, amount FROM postings WHERE voucher_id = ?1 ORDER BY id",
+        )?;
         let postings = stmt
             .query_map([original], |r| {
                 Ok(Posting {
@@ -333,7 +334,7 @@ impl Store {
                 "Ledger not found in the selected company".into(),
             ));
         }
-        let mut stmt = self.conn.prepare("SELECT c.original_voucher_id, c.clearing_voucher_id, v.date, c.reason, c.on_account FROM opening_balance_clears c JOIN vouchers v ON v.id = c.clearing_voucher_id AND v.company_id = c.company_id WHERE c.company_id = ?1 AND c.ledger_id = ?2 ORDER BY c.id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT c.original_voucher_id, c.clearing_voucher_id, v.date, c.reason, c.on_account FROM opening_balance_clears c JOIN vouchers v ON v.id = c.clearing_voucher_id AND v.company_id = c.company_id WHERE c.company_id = ?1 AND c.ledger_id = ?2 ORDER BY c.id DESC")?;
         let rows = stmt
             .query_map(params![company, ledger], |r| {
                 Ok(OpeningClear {

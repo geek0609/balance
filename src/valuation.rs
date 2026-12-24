@@ -80,7 +80,7 @@ type Schedule = HashMap<i64, BTreeMap<NaiveDate, i64>>;
 
 fn rates(conn: &Connection, company: i64) -> Result<Schedule> {
     let mut schedule = Schedule::new();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT item_id, date, unit_cost FROM standard_stock_costs WHERE company_id = ?1 ORDER BY id",
     )?;
     let mut rows = stmt.query([company])?;
@@ -156,7 +156,7 @@ impl Store {
         company: i64,
         item: i64,
     ) -> Result<Vec<StandardCostRate>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT date, unit_cost, reason, recorded_at FROM standard_stock_costs
              WHERE company_id = ?1 AND item_id = ?2 ORDER BY id DESC",
         )?;

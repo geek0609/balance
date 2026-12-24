@@ -78,7 +78,7 @@ fn preview(
         .maximum
         .map_or(available, |limit| available.min(i128::from(limit)));
     let mut candidates = Vec::new();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT o.id, o.reference, l.name, o.date, o.expected_on,
                 p.quantity, p.fulfilled, p.preclosed, COALESCE((
                     SELECT SUM(r.remaining) FROM active_stock_reservation_balances r WHERE r.order_line_id = p.id

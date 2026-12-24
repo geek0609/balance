@@ -219,7 +219,7 @@ impl Store {
     }
 
     pub fn employees(&self, company: i64) -> Result<Vec<Employee>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT e.id,e.code,e.name,e.department,e.title,e.start_date,e.end_date,e.payable_ledger_id,l.name
              FROM payroll_employees e JOIN ledgers l ON l.id = e.payable_ledger_id
              WHERE e.company_id = ?1 ORDER BY e.code, e.id",
@@ -278,7 +278,7 @@ impl Store {
     }
 
     pub fn pay_heads(&self, company: i64) -> Result<Vec<PayHead>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT h.id, h.kind, h.name, h.ledger_id, h.liability_ledger_id, l.name, o.name
              FROM payroll_heads h JOIN ledgers l ON l.id = h.ledger_id
              LEFT JOIN ledgers o ON o.id = h.liability_ledger_id
@@ -394,7 +394,7 @@ impl Store {
         let from = from.format("%Y-%m-%d").to_string();
         let to = to.format("%Y-%m-%d").to_string();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT v.date FROM payroll_accruals a JOIN vouchers v ON v.id = a.reversal_voucher_id
                  WHERE a.company_id = ?1 AND a.employee_id = ?2 AND a.period_start = ?3 AND a.period_end = ?4"
             )?;
@@ -461,7 +461,7 @@ impl Store {
                 "Payroll register start date cannot follow its end date".into(),
             ));
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, e.id, e.code, e.name, e.department, v.id, v.date, a.period_start, a.period_end,
                     v.reference, v.narration, a.gross, a.deductions, a.net, a.employer_contributions,
                     rv.id, rv.date, rv.reference, a.reversal_reason
@@ -536,7 +536,7 @@ impl Store {
     }
 
     pub fn payroll_lines(&self, company: i64, accrual: i64) -> Result<Vec<PayrollLine>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT h.name, h.kind, l.amount, l.head_id FROM payroll_lines l
              JOIN payroll_heads h ON h.id = l.head_id JOIN payroll_accruals a ON a.id = l.accrual_id
              WHERE a.company_id = ?1 AND a.id = ?2 ORDER BY l.id",

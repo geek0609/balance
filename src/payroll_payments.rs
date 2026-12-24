@@ -63,7 +63,7 @@ pub(crate) fn payment_state(
     accrual: i64,
     end: Option<NaiveDate>,
 ) -> Result<PaymentState> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT v.date, p.amount, rv.date FROM payroll_payments p
          JOIN vouchers v ON v.id = p.voucher_id AND v.company_id = p.company_id
          LEFT JOIN vouchers rv ON rv.id = p.reversal_voucher_id AND rv.company_id = p.company_id
@@ -230,7 +230,7 @@ impl Store {
         end: Option<&str>,
     ) -> Result<Vec<PayrollPayment>> {
         let end = end.map(parse_date).transpose()?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT p.id, v.id, v.date, v.reference, l.name, p.amount, rv.id, rv.date, rv.reference, p.reversal_reason
              FROM payroll_payments p JOIN vouchers v ON v.id = p.voucher_id AND v.company_id = p.company_id
              JOIN ledgers l ON l.id = p.bank_ledger_id AND l.company_id = p.company_id

@@ -39,7 +39,7 @@ fn reconcile(
     company: i64,
     as_of: Option<NaiveDate>,
 ) -> Result<Vec<ReceiptReconciliationRow>> {
-    let mut receipts = conn.prepare(
+    let mut receipts = conn.prepare_cached(
         "SELECT n.id, n.date, n.reference, p.name, nl.id, nl.quantity,
                 s.name, s.unit, loc.name, b.name,
                 (SELECT c.amount FROM stock_receipt_costs c
@@ -53,7 +53,7 @@ fn reconcile(
          WHERE n.company_id = ?1 AND n.kind = 'Purchase'
          ORDER BY n.date DESC, n.id DESC, nl.id",
     )?;
-    let mut invoices = conn.prepare(
+    let mut invoices = conn.prepare_cached(
         "SELECT l.id, l.quantity, l.amount, v.date, rv.date
          FROM stock_note_invoice_lines link JOIN invoice_lines l ON l.id = link.invoice_line_id
          JOIN invoices i ON i.id = l.invoice_id AND i.company_id = ?1
@@ -67,11 +67,11 @@ fn reconcile(
         Ok(as_of.is_none_or(|end| date <= end)
             && reversed.is_none_or(|reversed| as_of.is_some_and(|end| reversed > end)))
     };
-    let mut returns = conn.prepare(
+    let mut returns = conn.prepare_cached(
         "SELECT id, quantity, net_amount, date, reversed_on, line_id, invoice_quantity
          FROM invoice_stock_return_history WHERE company_id = ?1 AND delivery_line = ?2",
     )?;
-    let mut prior_bills = conn.prepare(
+    let mut prior_bills = conn.prepare_cached(
         "SELECT COALESCE(l.billed_quantity, l.quantity), l.amount,
                 a.billed_offset + h.billed_start, h.note_start, h.quantity
          FROM invoice_stock_link_history h JOIN invoice_lines l ON l.id = h.line_id

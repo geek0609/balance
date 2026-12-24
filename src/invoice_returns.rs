@@ -273,7 +273,7 @@ struct MatchOrigin {
 }
 
 fn allocations(conn: &Connection, company: i64, invoice: i64) -> Result<Vec<Allocation>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT a.id, item.name, item.unit, loc.name, batch.name, a.quantity, l.quantity,
                 COALESCE(SUM(a.quantity) OVER(PARTITION BY l.id ORDER BY a.id
                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0),
@@ -326,7 +326,7 @@ fn allocations(conn: &Connection, company: i64, invoice: i64) -> Result<Vec<Allo
 }
 
 fn matched_allocations(conn: &Connection, company: i64, invoice: i64) -> Result<Vec<Allocation>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT a.id, s.id, item.name, item.unit, loc.name, batch.name, s.quantity, l.amount,
                 COALESCE(l.trade_ledger_id, i.trade_ledger_id), l.item_id, nl.location_id, nl.batch_id,
                 s.linked_on, n.reference, b.billed_offset + s.billed_start, COALESCE(l.billed_quantity, l.quantity),
@@ -1025,7 +1025,7 @@ pub(crate) fn reverse_movements(
     date: NaiveDate,
     reason: &str,
 ) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT ret.id, ret.kind, ret.item_id, ret.location_id, ret.batch_id, ret.quantity,
                 COALESCE(src.order_id, link.order_id), i.party_ledger_id
          FROM invoice_stock_return_history ret JOIN invoices i ON i.id = ret.invoice_id

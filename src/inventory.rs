@@ -952,7 +952,7 @@ pub(crate) fn check_invoice_references(
     bill_references: &[&str],
     excluding: Option<i64>,
 ) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT v.reference, CASE WHEN EXISTS(SELECT 1 FROM postings p WHERE p.voucher_id = v.id)
                 THEN COALESCE(b.reference, i.bill_reference, v.reference) END
          FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
@@ -1082,7 +1082,7 @@ fn read_line_allocations(
     } else {
         "SELECT location_id, batch_id, quantity, billed_quantity FROM invoice_line_allocations WHERE line_id = ?1 ORDER BY id"
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt
         .query_map([line], |r| {
             Ok(InvoiceAllocation {
@@ -1143,7 +1143,7 @@ fn read_allocation_details(
          LEFT JOIN stock_batches b ON b.id = a.batch_id
          LEFT JOIN imported_invoice_tracking t ON t.allocation_id = a.id WHERE a.line_id = ?1 ORDER BY a.id"
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt
         .query_map([line], |r| {
             Ok(InvoiceAllocationDetail {
@@ -1222,7 +1222,7 @@ fn attach_allocation_details(
     Ok(line)
 }
 fn copy_invoice_line_revisions(conn: &Connection, invoice: i64, revision: i64) -> Result<()> {
-    let mut stmt = conn.prepare("SELECT id, item_id, quantity, unit_price, amount, location_id, batch_id, trade_ledger_id, discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
+    let mut stmt = conn.prepare_cached("SELECT id, item_id, quantity, unit_price, amount, location_id, batch_id, trade_ledger_id, discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
     let lines = stmt
         .query_map([invoice], |r| {
             Ok((
@@ -1314,7 +1314,7 @@ fn read_invoice_adjustments(
     } else {
         "SELECT l.name, a.amount, a.description FROM invoice_adjustments a JOIN ledgers l ON l.id = a.ledger_id WHERE a.invoice_id = ?1 ORDER BY a.id"
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt
         .query_map([id], |r| {
             Ok(InvoiceAdjustmentDetail {
@@ -1570,8 +1570,9 @@ pub(crate) fn find_stock_batch(
     item: i64,
     name: &str,
 ) -> Result<Option<i64>> {
-    let mut stmt =
-        conn.prepare("SELECT id, name FROM stock_batches WHERE company_id = ?1 AND item_id = ?2")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name FROM stock_batches WHERE company_id = ?1 AND item_id = ?2",
+    )?;
     let mut found = None;
     for row in stmt.query_map(params![company, item], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -1702,7 +1703,7 @@ pub(crate) fn create_stock_item_on_connection(
             "Stock group not found in the selected company".into(),
         ));
     }
-    let mut stmt = conn.prepare("SELECT name FROM stock_items WHERE company_id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT name FROM stock_items WHERE company_id = ?1")?;
     for existing in stmt.query_map([company_id], |r| r.get::<_, String>(0))? {
         if existing?.trim().to_lowercase() == name.to_lowercase() {
             return Err(Error::Validation("Stock item already exists".into()));
@@ -1713,7 +1714,7 @@ pub(crate) fn create_stock_item_on_connection(
     Ok(conn.last_insert_rowid())
 }
 pub(crate) fn invoice_total(conn: &Connection, invoice: i64, tax: i64) -> Result<i128> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT amount FROM invoice_lines WHERE invoice_id = ?1
          UNION ALL SELECT amount FROM invoice_adjustments WHERE invoice_id = ?1
          UNION ALL SELECT amount FROM invoice_additional_taxes WHERE invoice_id = ?1
@@ -1833,7 +1834,7 @@ pub(crate) fn insert_settlement_on_connection(
             ));
         }
         let mut paid = 0_i128;
-        let mut previous = conn.prepare("SELECT s.amount, v.reference, rv.date FROM invoice_settlements s JOIN vouchers v ON v.id = s.voucher_id LEFT JOIN settlement_reversals r ON r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id LEFT JOIN vouchers rv ON rv.id = r.reversal_voucher_id WHERE s.invoice_id = ?1 AND s.company_id = ?2")?;
+        let mut previous = conn.prepare_cached("SELECT s.amount, v.reference, rv.date FROM invoice_settlements s JOIN vouchers v ON v.id = s.voucher_id LEFT JOIN settlement_reversals r ON r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id LEFT JOIN vouchers rv ON rv.id = r.reversal_voucher_id WHERE s.invoice_id = ?1 AND s.company_id = ?2")?;
         for row in previous.query_map(params![invoice_id, company_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -2017,7 +2018,7 @@ pub(crate) fn reverse_settlement_on_connection(
             "Settlement has already been reversed".into(),
         ));
     }
-    let mut allocations = conn.prepare("SELECT s.amount, s.bank_ledger_id, i.party_ledger_id, i.kind, i.company_id FROM invoice_settlements s JOIN invoices i ON i.id = s.invoice_id WHERE s.company_id = ?1 AND s.voucher_id = ?2")?;
+    let mut allocations = conn.prepare_cached("SELECT s.amount, s.bank_ledger_id, i.party_ledger_id, i.kind, i.company_id FROM invoice_settlements s JOIN invoices i ON i.id = s.invoice_id WHERE s.company_id = ?1 AND s.voucher_id = ?2")?;
     let mut total = 0_i128;
     let mut allocation_count = 0_i64;
     let mut common: Option<(i64, i64, InvoiceKind)> = None;
@@ -2267,7 +2268,7 @@ impl Store {
                 "Stock item not found in the selected company".into(),
             ));
         }
-        let mut stmt = self.conn.prepare("SELECT id, item_id, name, manufactured_on, expires_on FROM stock_batches WHERE company_id = ?1 AND item_id = ?2 ORDER BY name")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, item_id, name, manufactured_on, expires_on FROM stock_batches WHERE company_id = ?1 AND item_id = ?2 ORDER BY name")?;
         let rows = stmt
             .query_map(params![company, item], |r| {
                 Ok(StockBatch {
@@ -2334,7 +2335,7 @@ impl Store {
         )
     }
     pub fn stock_locations(&self, company_id: i64) -> Result<Vec<StockLocation>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, parent_id FROM stock_locations WHERE company_id = ?1 ORDER BY name",
         )?;
         let rows = stmt
@@ -2432,7 +2433,7 @@ impl Store {
         Ok(id)
     }
     pub fn stock_transfers(&self, company_id: i64) -> Result<Vec<StockTransfer>> {
-        let mut stmt = self.conn.prepare("SELECT t.date, i.name, i.unit, f.name, d.name, t.quantity, t.reason, b.name FROM stock_transfers t JOIN stock_items i ON i.id = t.item_id AND i.company_id = t.company_id JOIN stock_locations f ON f.id = t.from_location_id AND f.company_id = t.company_id JOIN stock_locations d ON d.id = t.to_location_id AND d.company_id = t.company_id LEFT JOIN stock_batches b ON b.id = t.batch_id WHERE t.company_id = ?1 ORDER BY t.date DESC, t.id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT t.date, i.name, i.unit, f.name, d.name, t.quantity, t.reason, b.name FROM stock_transfers t JOIN stock_items i ON i.id = t.item_id AND i.company_id = t.company_id JOIN stock_locations f ON f.id = t.from_location_id AND f.company_id = t.company_id JOIN stock_locations d ON d.id = t.to_location_id AND d.company_id = t.company_id LEFT JOIN stock_batches b ON b.id = t.batch_id WHERE t.company_id = ?1 ORDER BY t.date DESC, t.id DESC")?;
         let rows = stmt
             .query_map([company_id], |r| {
                 Ok(StockTransfer {
@@ -2450,7 +2451,7 @@ impl Store {
         Ok(rows)
     }
     pub fn stock_units(&self, company_id: i64) -> Result<Vec<StockUnit>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT u.id, u.symbol, u.formal_name, u.decimal_places, p.symbol, t.symbol, c.factor
              FROM stock_units u LEFT JOIN stock_unit_compounds c ON c.unit_id = u.id
              LEFT JOIN stock_units p ON p.id = c.primary_unit_id AND p.company_id = u.company_id
@@ -2503,7 +2504,7 @@ impl Store {
         Ok(id)
     }
     pub fn stock_groups(&self, company_id: i64) -> Result<Vec<StockGroup>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, parent_id FROM stock_groups WHERE company_id = ?1 ORDER BY name",
         )?;
         let rows = stmt
@@ -2579,7 +2580,7 @@ impl Store {
         Ok(id)
     }
     pub fn stock_items(&self, company_id: i64) -> Result<Vec<StockItem>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, unit, unit_id, group_id, description FROM stock_items WHERE company_id = ?1 ORDER BY name",
         )?;
         let rows = stmt
@@ -2627,7 +2628,7 @@ impl Store {
             ));
         }
         let mut stmt =
-            tx.prepare("SELECT name FROM stock_items WHERE company_id = ?1 AND id != ?2")?;
+            tx.prepare_cached("SELECT name FROM stock_items WHERE company_id = ?1 AND id != ?2")?;
         for existing in stmt.query_map(params![company_id, item_id], |r| r.get::<_, String>(0))? {
             if existing?.trim().to_lowercase() == name.to_lowercase() {
                 return Err(Error::Validation("Stock item already exists".into()));
@@ -2656,7 +2657,7 @@ impl Store {
                 "Stock item not found in the selected company".into(),
             ));
         }
-        let mut stmt = self.conn.prepare("SELECT r.changed_at, r.name, g.name, r.description FROM stock_item_revisions r JOIN stock_groups g ON g.id = r.group_id AND g.company_id = r.company_id WHERE r.company_id = ?1 AND r.item_id = ?2 ORDER BY r.id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT r.changed_at, r.name, g.name, r.description FROM stock_item_revisions r JOIN stock_groups g ON g.id = r.group_id AND g.company_id = r.company_id WHERE r.company_id = ?1 AND r.item_id = ?2 ORDER BY r.id DESC")?;
         let rows = stmt
             .query_map(params![company_id, item_id], |r| {
                 Ok(StockItemRevision {
@@ -2773,7 +2774,7 @@ impl Store {
         check_stock_location(&self.conn, company_id, location_id)?;
         let end = as_of.map(parse_date).transpose()?;
         let mut sums = HashMap::<i64, i128>::new();
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{STOCK_LOCATION_BRANCH}
              SELECT item_id, date, quantity FROM warehouse_stock_movements
              WHERE company_id = ?1 AND location_id IN (SELECT id FROM branch)",
@@ -2814,7 +2815,7 @@ impl Store {
         let end = as_of.map(parse_date).transpose()?;
         let items = self.stock_items(company_id)?;
         let mut sums = HashMap::<i64, i128>::new();
-        let mut adjustments = self.conn.prepare(
+        let mut adjustments = self.conn.prepare_cached(
             "SELECT item_id, date, quantity FROM stock_adjustments WHERE company_id = ?1",
         )?;
         let rows = adjustments.query_map([company_id], |r| {
@@ -2831,7 +2832,7 @@ impl Store {
                 *sums.entry(id).or_default() += i128::from(quantity);
             }
         }
-        let mut invoices = self.conn.prepare("SELECT l.item_id, v.date, i.kind, l.quantity FROM physical_invoice_lines l JOIN invoices i ON i.id = l.invoice_id JOIN vouchers v ON v.id = i.voucher_id WHERE i.company_id = ?1")?;
+        let mut invoices = self.conn.prepare_cached("SELECT l.item_id, v.date, i.kind, l.quantity FROM physical_invoice_lines l JOIN invoices i ON i.id = l.invoice_id JOIN vouchers v ON v.id = i.voucher_id WHERE i.company_id = ?1")?;
         let rows = invoices.query_map([company_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -2909,7 +2910,7 @@ impl Store {
                 Error::Validation("Stock item not found in the selected company".into())
             })?;
         let mut raw = Vec::<(chrono::NaiveDate, u8, i64, String, i64)>::new();
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{STOCK_LOCATION_BRANCH}
              SELECT a.id, a.date, a.quantity, a.reason, loc.name, b.name,
                     j.voucher_type, j.reference FROM stock_adjustments a
@@ -2946,7 +2947,7 @@ impl Store {
             };
             raw.push((parse_date(&date)?, 0, id, description, qty));
         }
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{STOCK_LOCATION_BRANCH}
              SELECT a.id, v.date, i.kind, v.reference, a.quantity, loc.name, b.name
              FROM physical_invoice_allocations a JOIN physical_invoice_lines l ON l.id = a.line_id
@@ -2989,7 +2990,7 @@ impl Store {
             ));
         }
         if location_id.is_some() {
-            let mut stmt = self.conn.prepare(&format!(
+            let mut stmt = self.conn.prepare_cached(&format!(
                 "{STOCK_LOCATION_BRANCH}
                  SELECT t.id, t.date, t.quantity, f.name, d.name, t.reason, b.name,
                         t.kind, t.reference
@@ -3101,7 +3102,7 @@ impl Store {
             }
             other => Error::Database(other),
         })?;
-        let mut stmt = self.conn.prepare("SELECT id, item_id, quantity, unit_price, location_id, batch_id, trade_ledger_id, discount_kind, discount_value, amount, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, item_id, quantity, unit_price, location_id, batch_id, trade_ledger_id, discount_kind, discount_value, amount, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
         let raw_lines = stmt
             .query_map([invoice_id], |r| {
                 Ok((
@@ -3171,7 +3172,7 @@ impl Store {
                 discount,
             });
         }
-        let mut stmt = self.conn.prepare("SELECT ledger_id, amount, description FROM invoice_adjustments WHERE invoice_id = ?1 ORDER BY id")?;
+        let mut stmt = self.conn.prepare_cached("SELECT ledger_id, amount, description FROM invoice_adjustments WHERE invoice_id = ?1 ORDER BY id")?;
         let adjustments = stmt
             .query_map([invoice_id], |r| {
                 Ok(InvoiceAdjustment {
@@ -3411,7 +3412,7 @@ impl Store {
         company_id: i64,
         invoice_id: i64,
     ) -> Result<Vec<InvoiceRevision>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT r.id, r.changed_at, r.kind, v.date, v.reference, v.narration, p.name, t.name,
                     x.name, r.tax_amount, r.due_date, r.credit_days, COALESCE(r.bill_reference, v.reference), r.entry_mode,
                     r.external_reference, r.external_reference_date
@@ -3463,7 +3464,7 @@ impl Store {
             external_reference,
         ) in rows
         {
-            let mut items = self.conn.prepare("SELECT s.name, s.unit, l.quantity, l.unit_price, l.amount, loc.name, b.name, trade.name, l.id FROM invoice_revision_lines l JOIN invoice_revisions r ON r.id = l.revision_id JOIN ledgers trade ON trade.id = COALESCE(l.trade_ledger_id, r.trade_ledger_id) JOIN stock_items s ON s.id = l.item_id JOIN stock_locations loc ON loc.id = l.location_id LEFT JOIN stock_batches b ON b.id = l.batch_id WHERE l.revision_id = ?1 ORDER BY l.id")?;
+            let mut items = self.conn.prepare_cached("SELECT s.name, s.unit, l.quantity, l.unit_price, l.amount, loc.name, b.name, trade.name, l.id FROM invoice_revision_lines l JOIN invoice_revisions r ON r.id = l.revision_id JOIN ledgers trade ON trade.id = COALESCE(l.trade_ledger_id, r.trade_ledger_id) JOIN stock_items s ON s.id = l.item_id JOIN stock_locations loc ON loc.id = l.location_id LEFT JOIN stock_batches b ON b.id = l.batch_id WHERE l.revision_id = ?1 ORDER BY l.id")?;
             let raw_lines = items
                 .query_map([id], |r| {
                     Ok((
@@ -3518,7 +3519,7 @@ impl Store {
         Ok(result)
     }
     pub fn invoices(&self, company_id: i64) -> Result<Vec<InvoiceSummary>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT i.id, i.voucher_id, i.kind, v.date, v.reference, l.name, i.tax_amount, i.due_date,
                     i.credit_days, i.party_ledger_id, x.name, COALESCE(i.bill_reference, v.reference), i.entry_mode,
                     i.external_reference, i.external_reference_date
@@ -3564,7 +3565,7 @@ impl Store {
                 entry_mode,
                 external_reference,
             ) = row?;
-            let mut amounts = self.conn.prepare("SELECT s.name, s.unit, l.quantity, l.unit_price, l.amount, loc.name, b.name, trade.name, l.id FROM invoice_lines l JOIN invoices i ON i.id = l.invoice_id JOIN ledgers trade ON trade.id = COALESCE(l.trade_ledger_id, i.trade_ledger_id) JOIN stock_items s ON s.id = l.item_id JOIN stock_locations loc ON loc.id = l.location_id LEFT JOIN stock_batches b ON b.id = l.batch_id WHERE l.invoice_id = ?1 ORDER BY l.id")?;
+            let mut amounts = self.conn.prepare_cached("SELECT s.name, s.unit, l.quantity, l.unit_price, l.amount, loc.name, b.name, trade.name, l.id FROM invoice_lines l JOIN invoices i ON i.id = l.invoice_id JOIN ledgers trade ON trade.id = COALESCE(l.trade_ledger_id, i.trade_ledger_id) JOIN stock_items s ON s.id = l.item_id JOIN stock_locations loc ON loc.id = l.location_id LEFT JOIN stock_batches b ON b.id = l.batch_id WHERE l.invoice_id = ?1 ORDER BY l.id")?;
             let line_amounts = amounts.query_map([id], |r| {
                 Ok((
                     r.get::<_, i64>(8)?,
@@ -3604,7 +3605,7 @@ impl Store {
             for adjustment in &adjustments {
                 total += i128::from(adjustment.amount);
             }
-            let mut settlement_stmt = self.conn.prepare(
+            let mut settlement_stmt = self.conn.prepare_cached(
                 "SELECT s.amount FROM invoice_settlements s WHERE s.invoice_id = ?1 AND s.company_id = ?2 AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id)",
             )?;
             let settlement_rows =
@@ -3901,7 +3902,7 @@ impl Store {
         Ok(voucher)
     }
     pub fn invoice_settlements(&self, company_id: i64, invoice_id: i64) -> Result<Vec<Settlement>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, s.voucher_id, v.date, v.reference, s.amount, l.name,
                     r.reversal_voucher_id, rv.date, r.reason,
                     (SELECT ABS(p.amount) FROM postings p WHERE p.voucher_id = s.voucher_id AND p.ledger_id = s.bank_ledger_id),

@@ -114,7 +114,7 @@ impl Store {
             ));
         }
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT v.date FROM invoice_settlements s
                  LEFT JOIN settlement_reversals r ON r.settlement_voucher_id = s.voucher_id AND r.company_id = s.company_id
                  LEFT JOIN vouchers v ON v.id = r.reversal_voucher_id AND v.company_id = s.company_id
@@ -186,7 +186,7 @@ impl Store {
             params![invoice, company, voucher, reason],
         )?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT a.id, l.item_id, a.location_id, a.batch_id, a.quantity
                  FROM physical_invoice_lines l JOIN physical_invoice_allocations a ON a.line_id = l.id
                  WHERE l.invoice_id = ?1 ORDER BY l.id, a.id",

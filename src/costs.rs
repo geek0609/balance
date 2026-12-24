@@ -142,7 +142,7 @@ fn posting(conn: &Connection, company: i64, id: i64) -> Result<CostPosting> {
 }
 
 fn allocation(conn: &Connection, posting: i64) -> Result<Vec<CostShare>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT centre_id, amount FROM cost_allocations WHERE posting_id = ?1 ORDER BY centre_id",
     )?;
     let rows = stmt.query_map([posting], |row| {
@@ -256,7 +256,7 @@ impl Store {
     }
 
     pub fn cost_centres(&self, company: i64) -> Result<Vec<CostCentre>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, parent_id FROM cost_centres WHERE company_id = ?1 ORDER BY name, id",
         )?;
         let rows = stmt.query_map([company], |row| {
@@ -271,7 +271,7 @@ impl Store {
 
     /// Find the latest 100 matching income or expense postings.
     pub fn cost_postings(&self, company: i64, search: &str) -> Result<Vec<CostPosting>> {
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "{COST_POSTINGS}
              AND (v.id = ?3 OR (?3 IS NULL AND (?2 = '' OR instr(lower(v.reference), lower(?2)) > 0
                   OR instr(lower(l.name), lower(?2)) > 0)))
@@ -370,12 +370,12 @@ impl Store {
     }
 
     pub fn cost_history(&self, company: i64, voucher: i64) -> Result<Vec<CostChange>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT c.id, c.changed_at, c.reason, c.posting_at_change, l.name, c.posting_amount
              FROM cost_allocation_changes c JOIN ledgers l ON l.id = c.ledger_id
              WHERE c.company_id = ?1 AND c.voucher_id = ?2 ORDER BY c.id DESC",
         )?;
-        let mut lines = self.conn.prepare(
+        let mut lines = self.conn.prepare_cached(
             "SELECT centre_id, amount FROM cost_allocation_change_lines WHERE change_id = ?1 ORDER BY centre_id",
         )?;
         let mut rows = stmt.query(params![company, voucher])?;
@@ -422,7 +422,7 @@ impl Store {
         let mut total = CostTotals::default();
         let mut direct = HashMap::<i64, CostTotals>::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT p.id, v.date, l.category, p.amount, a.centre_id, a.amount
                  FROM postings p JOIN vouchers v ON v.id = p.voucher_id
                  JOIN ledgers l ON l.id = p.ledger_id AND l.company_id = v.company_id
