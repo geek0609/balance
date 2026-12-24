@@ -37,6 +37,31 @@ upstreams = {
     'profiling': ('aclysma/profiling', ('LICENSE-APACHE', 'LICENSE-MIT')),
 }
 
+# These name the MIT licence in Cargo.toml and publish no copy of it.
+mit_without_text = {'adobe-cmap-parser', 'pdf-extract', 'qrcodegen', 'type1-encoding-parser'}
+MIT = '''MIT License
+
+Copyright (c) {holders}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'''
+
 def fetch_at_revision(repository, revision, filename):
     url = f'https://raw.githubusercontent.com/{repository}/{revision}/{filename}'
     with urllib.request.urlopen(url, timeout=20) as response:
@@ -61,6 +86,9 @@ def collect(package):
         })
     if name == 'libsqlite3-sys':
         notices['sqlcipher/LICENSE'] = (source / 'sqlcipher' / 'LICENSE').read_bytes()
+    if not notices and name in mit_without_text and package['license'] == 'MIT':
+        holders = ', '.join(author.split(' <')[0] for author in package['authors'])
+        notices['LICENSE'] = MIT.format(holders=holders).encode('utf-8')
     if not any('/' not in file for file in notices):
         if package['repository'].startswith('https://github.com/emilk/egui'):
             repository, files = ('emilk/egui', ('LICENSE-APACHE', 'LICENSE-MIT'))

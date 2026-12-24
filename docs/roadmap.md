@@ -10,4 +10,3 @@ replacing Tally for daily work.
 5. Make the quarterly TDS and TCS return file.
 6. Read scanned bank statements.
 7. Cancel out amounts between companies in combined reports.
-8. Let several people work in the same books over a network.
