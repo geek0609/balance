@@ -63,11 +63,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// Entries whose deduction, and the invoice behind it, still stand.
-const LIVE: &str = "NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = e.voucher_id)
+pub(crate) const LIVE: &str = "NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = e.voucher_id)
     AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.settlement_voucher_id = e.voucher_id)
     AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = e.invoice_id)";
 /// The deposit of an entry, unless its payment was reversed.
-const DEPOSIT: &str = "LEFT JOIN tds_deposits d ON d.id = e.deposit_id
+pub(crate) const DEPOSIT: &str = "LEFT JOIN tds_deposits d ON d.id = e.deposit_id
         AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = d.voucher_id)";
 
 #[derive(Debug, Clone)]

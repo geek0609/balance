@@ -1623,6 +1623,65 @@ mod tests {
     }
 
     #[test]
+    fn advances_for_services_are_taxed_until_the_bill() {
+        let desk = Desk::new("ahead");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("company update --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular");
+        run("ledger update Asha --state Kerala");
+        run(r#"ledger create "Output IGST" --under "Duties & Taxes" --tax-head IGST"#);
+        run(r#"ledger create "GST on advances" --under "Current Assets""#);
+        run("item create Hosting --unit Nos --gst-rate 18 --hsn 998315 --service");
+        run("party receive --party Asha --bank Bank --amount 11800 --date 2026-06-10 --advance-gst 18");
+        let line = |month: &str| {
+            let table = run(&format!("gst gstr3b --month {month}"));
+            let row = &table["rows"][1];
+            (row["taxable_value"].clone(), row["igst"].clone())
+        };
+        let pair = |value: &str, tax: &str| (json!(value), json!(tax));
+        assert_eq!(line("2026-06"), pair("10000.00", "1800.00"));
+        let file = run("gst gstr1-file --month 2026-06");
+        assert_eq!(file["at"][0]["itms"][0]["ad_amt"], json!(10000.0), "{file}");
+        desk.refused(
+            &[
+                "gst",
+                "pay",
+                "--month",
+                "2026-06",
+                "--bank",
+                "Bank",
+                "--challan",
+                "1",
+                "--date",
+                "2026-07-20",
+            ],
+            1,
+            "post-advances",
+        );
+        run(r#"gst post-advances --month 2026-06 --ledger "GST on advances""#);
+        assert_eq!(
+            run("gst pay --month 2026-06 --bank Bank --challan 1 --date 2026-07-20")["paid"],
+            "1800.00"
+        );
+        run(
+            r#"invoice create --kind sale --party Asha --date 2026-07-25 --number S1 --line "Hosting;qty=1;rate=10000""#,
+        );
+        run("advance apply 1 --invoice S1 --date 2026-07-25");
+        assert_eq!(line("2026-07"), pair("0.00", "0.00"));
+        run(r#"gst post-advances --month 2026-07 --ledger "GST on advances""#);
+        for ledger in ["GST on advances", "Output IGST", "Asha"] {
+            assert_eq!(
+                desk.row(&["ledger", "list"], "name", ledger)["balance"],
+                "0.00",
+                "{ledger}"
+            );
+        }
+    }
+
+    #[test]
     fn credit_and_profit_are_carried_forward() {
         let desk = Desk::new("carried");
         desk.traders();
@@ -1686,6 +1745,21 @@ mod tests {
         trade("sale", "Asha", 5, 100, "2026-06-06");
         trade("sale", "Asha", 5, 100, "2026-06-07");
         assert_eq!(line("2026-06", "Paid in cash"), pair("35.00", "45.00"));
+        let dues = run("report due-dates --to 2026-07-30");
+        let june = dues["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["for"] == "June 2026" && row["what"].as_str().unwrap().contains("3B"))
+            .unwrap_or_else(|| panic!("{dues}"));
+        assert_eq!(
+            (&june["due"], &june["amount"]),
+            (&json!("2026-07-20"), &json!("80.00"))
+        );
+        assert_eq!(
+            (&june["status"], &june["interest"]),
+            (&json!("Overdue"), &json!("0.39"))
+        );
         // Paying each month empties the tax ledgers.
         let pay = |month: &str| {
             run(&format!(
@@ -1838,6 +1912,16 @@ mod tests {
         assert!(tax["notes"].to_string().contains("earlier-salary"), "{tax}");
         run("employee earlier-salary E1 --year 2026 --salary 1080000 --tax 100000");
         run("payroll run 2026-11 --employee E1");
+        run(
+            r#"voucher post --type payment --date 2026-10-14 --debit "Dues=9000" --credit "Bank=9000""#,
+        );
+        let dues = run("report due-dates --from 2026-09-01 --to 2026-12-20").to_string();
+        assert!(
+            dues.contains("Pay provident fund") && dues.contains("Overdue"),
+            "{dues}"
+        );
+        let page = run("payroll statement E1 --year 2026 --format html").to_string();
+        assert!(page.contains("Paid before or elsewhere"), "{page}");
         let tax = desk.ok(&["payroll", "income-tax", "2026-12"]);
         assert_eq!(tax["rows"][0]["salary_of_the_year"], "2340000.00");
     }

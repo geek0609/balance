@@ -26,6 +26,8 @@ const OWNED: &[(&str, &str)] = &[
     ("revision_postings", "revision_id"),
     ("reverse_charge_postings", "journal_voucher_id"),
     ("gst_payments", "voucher_id"),
+    ("gst_advances", "voucher_id"),
+    ("gst_advance_postings", "voucher_id"),
     ("gst_blocked", "voucher_id"),
     ("gst_credit_changes", "voucher_id"),
     ("tds_entries", "voucher_id"),

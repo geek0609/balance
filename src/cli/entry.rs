@@ -20,7 +20,7 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-const MONEY: [Arg; 13] = [
+const MONEY: [Arg; 14] = [
     arg("party", Name, "Customer or supplier ledger").must(),
     arg("bank", Name, "Cash or bank ledger").must(),
     arg(
@@ -40,6 +40,11 @@ const MONEY: [Arg; 13] = [
         "Discount or bank charge ledger=amount, settled without money",
     )
     .many(),
+    arg(
+        "advance-gst",
+        Text,
+        "GST rate, when what stays on account is an advance for a service",
+    ),
     DATE,
     NUMBER,
     trade::NARRATION,
@@ -245,7 +250,19 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
         on_account: left,
         discounts,
     };
+    let taxed = c
+        .optional("advance-gst")
+        .map(crate::gst::parse_percent)
+        .transpose()?;
+    if taxed.is_some() && (kind != InvoiceKind::Sale || left == 0) {
+        return Err(Error::Validation(
+            "GST on an advance needs money from a customer that no bill takes".into(),
+        ));
+    }
     let id = c.store.post_party_money(company, &receipt)?;
+    if let Some(rate) = taxed {
+        c.store.tax_advance(company, id, rate, None)?;
+    }
     if let Some((currency, rate)) = foreign {
         let hundredths = match c.amount("amount")? {
             Some(amount) => amount,

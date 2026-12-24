@@ -2,6 +2,7 @@
 use crate::Result;
 use rusqlite::{params, Connection};
 
+mod advances;
 mod payment;
 mod portal;
 mod print;
@@ -10,6 +11,8 @@ mod returns;
 mod reverse;
 mod supplies;
 
+pub use advances::AdvanceTax;
+pub(crate) use advances::{migrate as migrate_advances, TABLES as ADVANCE_TABLES};
 pub(crate) use payment::{migrate as migrate_payment, TABLES as PAYMENT_TABLES};
 pub use payment::{CreditChanges, GstPayment, Paid};
 pub use portal::*;

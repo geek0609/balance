@@ -190,6 +190,45 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "gst advances",
+        about: "GST on money received before a service is billed, tables 11A and 11B",
+        writes: false,
+        args: &[MONTH, FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            Ok(Output::Table(c.store.advance_tax_table(company, &period)?))
+        },
+    },
+    Command {
+        name: "gst post-advances",
+        about: "Post a month's tax on advances, and take back what invoices have used up",
+        writes: true,
+        args: &[
+            MONTH,
+            FROM,
+            TO,
+            arg("ledger", Name, "Asset ledger that holds it until the bill, such as GST on advances").must(),
+            arg("number", Text, "Journal number. Defaults to the next one"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let date = return_period(c)?.to;
+            let ledger = c.ledger(company, "ledger")?;
+            let number = match c.optional("number") {
+                Some(number) => number.to_owned(),
+                None => c
+                    .store
+                    .next_voucher_number(company, VoucherKind::Journal, &date)?,
+            };
+            let (id, tax) = c.store.post_advance_tax(company, ledger, &date, &number)?;
+            done(
+                id,
+                format!("Journal {number} posted for {}", crate::format_amount(tax)),
+            )
+        },
+    },
+    Command {
         name: "gst pay",
         about: "Set the month's credit off against its tax and pay the rest from the bank, as GSTR-3B works it out",
         writes: true,

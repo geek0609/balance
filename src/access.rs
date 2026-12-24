@@ -102,6 +102,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("tds_deposits", "Tax deposit"),
     ("reverse_charge_postings", "Reverse-charge tax"),
     ("gst_payments", "GST payment"),
+    ("gst_advances", "GST on an advance"),
+    ("gst_advance_postings", "GST on advances journal"),
     ("gst_blocked", "Blocked GST credit"),
     ("gst_credit_changes", "GST credit change"),
     ("held_vouchers", "Held voucher"),

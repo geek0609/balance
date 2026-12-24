@@ -214,6 +214,12 @@ impl Store {
                     .into(),
             ));
         }
+        if self.advance_tax_to_post(company, &p.period.to)? != TaxTotals::default() {
+            return Err(Error::Validation(
+                "Post the tax on advances up to the end of this period first, with gst post-advances"
+                    .into(),
+            ));
+        }
         let due = self.gstr3b(company, p.period)?;
         let payment = due.payment();
         let (covered, cash, reverse) = (

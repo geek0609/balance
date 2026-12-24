@@ -568,6 +568,22 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "payroll statement",
+        about: "A year's salary and income tax of an employee as a page to print",
+        writes: false,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("year", Number, "Year in which the financial year starts, such as 2026").must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let id = employee(c, company)?;
+            let year = i32::try_from(c.number("year")?.unwrap_or(0))
+                .map_err(|_| Error::Validation("Give the year as 2026".into()))?;
+            Ok(Output::Page(c.store.salary_statement_html(company, id, year)?))
+        },
+    },
+    Command {
         name: "payroll sheet",
         about: "Every pay head by employee, with the totals to pay over",
         writes: false,

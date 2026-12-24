@@ -112,7 +112,7 @@ impl Store {
         })
     }
 
-    fn company_state(&self, company: i64) -> Result<Option<&'static str>> {
+    pub(super) fn company_state(&self, company: i64) -> Result<Option<&'static str>> {
         let profile = self.company_profile(company)?;
         Ok(state_code(&profile.region).or_else(|| state_code(&profile.tax_id)))
     }

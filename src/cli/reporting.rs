@@ -252,6 +252,38 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "report due-dates",
+        about:
+            "GST, TDS, provident fund and ESI to pay and file, with the interest on what is late",
+        writes: false,
+        args: &[
+            arg(
+                "from",
+                Date,
+                "First month. Defaults to the start of the financial year",
+            ),
+            arg(
+                "to",
+                Date,
+                "How things stand on this day. Defaults to today",
+            ),
+            arg("all", Flag, "Also what is paid already"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let to = c.date_or_today("to")?;
+            let from = match c.date("from")? {
+                Some(from) => from,
+                None => c.store.financial_year(company, &to)?.from,
+            };
+            Ok(Output::Table(c.store.due_dates_table(
+                company,
+                &crate::reports::Period::new(&from, &to)?,
+                c.flag("all"),
+            )?))
+        },
+    },
+    Command {
         name: "report exceptions",
         about: "Negative cash and stock, and missing or repeated numbers",
         writes: false,

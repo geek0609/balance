@@ -4,7 +4,7 @@ use crate::{
     parse_date,
     payroll::{PayHeadKind, PayrollAccrual},
     salaries::{capped, legal_fund_wages, month_days, Pay},
-    tables::{ColumnKind as Column, ReportTable, RowStyle},
+    tables::{escape, grouped, ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
 };
 use chrono::{Datelike, Months};
@@ -268,7 +268,7 @@ impl Store {
         Ok(())
     }
 
-    fn head_uses(&self, company: i64) -> Result<HashMap<i64, HeadUse>> {
+    pub(crate) fn head_uses(&self, company: i64) -> Result<HashMap<i64, HeadUse>> {
         let mut statement = self
             .conn
             .prepare_cached("SELECT head_id, use FROM pay_head_uses WHERE company_id = ?1")?;
@@ -630,6 +630,120 @@ impl Store {
             ((tax - deducted).max(0) / left + 99) / 100 * 100
         };
         Ok([earned, tax, deducted, share])
+    }
+
+    /// A year's salary and tax of one employee, month by month, as a page to
+    /// hand over.
+    pub fn salary_statement_html(&self, company: i64, employee: i64, year: i32) -> Result<String> {
+        let who = self
+            .employees(company)?
+            .into_iter()
+            .find(|e| e.id == employee)
+            .ok_or_else(|| Error::Validation("There is no such employee".into()))?
+            .details;
+        let details = self.employee_details(employee)?;
+        let uses = self.head_uses(company)?;
+        let earlier: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT salary, tax FROM earlier_salaries WHERE employee_id = ?1 AND year = ?2",
+                params![employee, year],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut rows: Vec<(String, i128, i128)> = Vec::new();
+        let (from, to) = (format!("{year}-04-01"), format!("{}-03-31", year + 1));
+        for salary in self.payroll_register(company, Some(&from), Some(&to), None)? {
+            if salary.employee_id != employee || salary.reversal.is_some() {
+                continue;
+            }
+            let (mut earned, mut tax) = (0, 0);
+            for line in self.payroll_lines(company, salary.id)? {
+                if line.kind == PayHeadKind::Earning {
+                    earned += i128::from(line.amount);
+                } else if uses.get(&line.head_id) == Some(&HeadUse::IncomeTax) {
+                    tax += i128::from(line.amount);
+                }
+            }
+            let month = parse_date(&salary.period_end)?.format("%B %Y").to_string();
+            rows.push((month, earned, tax));
+        }
+        if let Some((salary, tax)) = earlier {
+            rows.insert(
+                0,
+                ("Paid before or elsewhere".into(), salary.into(), tax.into()),
+            );
+        }
+        if rows.is_empty() {
+            return Err(Error::Validation(format!(
+                "No salary of {} is posted for {year}-{}",
+                who.name,
+                (year + 1) % 100
+            )));
+        }
+        let money = |value: i128| grouped(value, 2, true);
+        let earned: i128 = rows.iter().map(|row| row.1).sum();
+        let deducted: i128 = rows.iter().map(|row| row.2).sum();
+        let income = (earned / 100 - STANDARD_DEDUCTION).max(0);
+        let tax = yearly_tax(earned / 100);
+        let profile = self.company_profile(company)?;
+        let mut h = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Salary statement</title><style>@page{{size:A4;margin:16mm}}body{{font:13px 'Segoe UI',Arial,sans-serif;color:#182430;max-width:760px;margin:24px auto}}h1{{font-size:20px;margin:0}}h2{{font-size:15px;margin:14px 0 8px}}p{{margin:2px 0;color:#445}}table{{border-collapse:collapse;width:100%;margin-top:10px}}td,th{{padding:6px 8px;border:1px solid #c5d0d8;text-align:left}}.n{{text-align:right;font-variant-numeric:tabular-nums}}.t td{{font-weight:700;background:#f0f4f7}}</style></head><body><h1>{}</h1><p>{}</p><h2>Salary and income tax, 1 April {year} to 31 March {}</h2><table><tr><th>Employee</th><td>{} ({})</td><th>PAN</th><td>{}</td></tr></table><table><tr><th>Month</th><th class=\"n\">Salary</th><th class=\"n\">Tax deducted</th></tr>",
+            escape(&self.company_name(company)?),
+            escape(&profile.address).replace('\n', ", "),
+            year + 1,
+            escape(&who.name),
+            escape(&who.code),
+            escape(if details.pan.is_empty() {
+                "Not given"
+            } else {
+                &details.pan
+            }),
+        );
+        for (month, salary, tax) in &rows {
+            let _ = write!(
+                h,
+                "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
+                escape(month),
+                money(*salary),
+                money(*tax)
+            );
+        }
+        let _ = write!(
+            h,
+            "<tr class=\"t\"><td>Total</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr></table><table>",
+            money(earned),
+            money(deducted)
+        );
+        let before_cess = with_surcharge(income);
+        for (label, value) in [
+            ("Salary", earned),
+            ("Less standard deduction", -(earned - income * 100)),
+            ("Taxable salary", income * 100),
+            ("Tax after rebate, with surcharge", (before_cess + 50) / 100),
+            (
+                "Health and education cess, rounded",
+                tax * 100 - (before_cess + 50) / 100,
+            ),
+            ("Tax of the year", tax * 100),
+            ("Tax deducted", deducted),
+            (
+                if tax * 100 >= deducted {
+                    "Still to pay"
+                } else {
+                    "Deducted too much"
+                },
+                (tax * 100 - deducted).abs(),
+            ),
+        ] {
+            let _ = write!(
+                h,
+                "<tr><td>{label}</td><td class=\"n\">{}</td></tr>",
+                money(value)
+            );
+        }
+        h.push_str("</table><p style=\"margin-top:12px\">Worked out under the new tax regime from the salaries in the books. This page does not replace the certificate in Form 130, which is downloaded from the income tax portal.</p></body></html>");
+        Ok(h)
     }
 
     /// Record salary and tax of a year that these books do not have: from

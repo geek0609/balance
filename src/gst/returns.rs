@@ -170,6 +170,7 @@ pub struct Gstr1 {
     period: Period,
     supplies: Vec<Supply>,
     cancelled: Vec<(String, String)>,
+    advances: super::AdvanceTax,
 }
 
 const TAX_COLUMNS: [(&str, crate::tables::ColumnKind); 5] = [
@@ -339,6 +340,22 @@ impl Gstr1 {
             Cell::Empty,
         ]);
         all.taxable += untaxed;
+        for (label, rows, sign) in [
+            ("11A  Advances received", &self.advances.received, 1),
+            ("11B  Advances adjusted", &self.advances.adjusted, -1),
+        ] {
+            if rows.is_empty() {
+                continue;
+            }
+            let f = super::AdvanceTax::sum(rows);
+            all.taxable += f.taxable * sign;
+            all.tax.igst += f.tax.igst * sign;
+            all.tax.cgst += f.tax.cgst * sign;
+            all.tax.sgst += f.tax.sgst * sign;
+            let mut cells = vec![label.into(), Cell::Empty];
+            cells.extend(f.cells());
+            table.push(cells);
+        }
         let mut cells = vec!["Total".into(), self.supplies.len().into()];
         cells.extend(all.cells());
         table.push_styled(cells, RowStyle::Total, 0, None);
@@ -605,6 +622,39 @@ impl Gstr1 {
         if !untaxed.is_empty() {
             out.insert("nil".into(), json!({ "inv": untaxed }));
         }
+        for (name, rows) in [
+            ("at", &self.advances.received),
+            ("txpd", &self.advances.adjusted),
+        ] {
+            let mut places: BTreeMap<(&str, bool), Vec<Value>> = BTreeMap::new();
+            for ((place, inter, rate), f) in rows {
+                let mut item = json!({
+                    "rt": percent(*rate),
+                    "ad_amt": rupees(f.taxable),
+                    "csamt": 0,
+                });
+                if *inter {
+                    item["iamt"] = rupees(f.tax.igst);
+                } else {
+                    item["camt"] = rupees(f.tax.cgst);
+                    item["samt"] = rupees(f.tax.sgst);
+                }
+                places.entry((place, *inter)).or_default().push(item);
+            }
+            let rows: Vec<Value> = places
+                .into_iter()
+                .map(|((place, inter), items)| {
+                    json!({
+                        "pos": place,
+                        "sply_ty": if inter { "INTER" } else { "INTRA" },
+                        "itms": items,
+                    })
+                })
+                .collect();
+            if !rows.is_empty() {
+                out.insert(name.into(), Value::Array(rows));
+            }
+        }
         let mut hsn = Map::new();
         for (name, consumer) in [("hsn_b2b", false), ("hsn_b2c", true)] {
             let rows: Vec<Value> = self
@@ -656,6 +706,13 @@ impl Gstr1 {
         }
         Ok(Value::Object(out))
     }
+}
+
+fn whole_month(month: &str) -> Result<Period> {
+    use chrono::{Days, Months};
+    let first = crate::parse_date(&format!("{month}-01"))?;
+    let last = first + Months::new(1) - Days::new(1);
+    Period::new(&first.to_string(), &last.to_string())
 }
 
 /// 30 November after the financial year of an invoice: credit notes after it no
@@ -778,6 +835,16 @@ pub fn set_off(due: TaxTotals, credit: TaxTotals) -> Payment {
 }
 
 impl Gstr3b {
+    fn add_advances(&mut self, tax: &super::AdvanceTax) {
+        for (rows, sign) in [(&tax.received, 1), (&tax.adjusted, -1)] {
+            let f = super::AdvanceTax::sum(rows);
+            self.taxed.taxable += f.taxable * sign;
+            self.taxed.tax.igst += f.tax.igst * sign;
+            self.taxed.tax.cgst += f.tax.cgst * sign;
+            self.taxed.tax.sgst += f.tax.sgst * sign;
+        }
+    }
+
     fn add_supplies(&mut self, supplies: &[Supply]) {
         let r = self;
         for s in supplies {
@@ -1143,6 +1210,7 @@ impl Store {
             period: period.clone(),
             supplies,
             cancelled,
+            advances: self.advance_tax(company, period)?,
         })
     }
 
@@ -1186,6 +1254,8 @@ impl Store {
                 };
                 month.changes =
                     self.credit_changes(company, &format!("{name}-01"), &format!("{name}-31"))?;
+                let whole = whole_month(name)?;
+                month.add_advances(&self.advance_tax(company, &whole)?);
                 month.add_supplies(supplies);
                 let (payment, excess) = month.settle();
                 r.brought = payment.carried_forward;
@@ -1193,6 +1263,7 @@ impl Store {
             }
         }
         r.changes = self.credit_changes(company, &period.from, &period.to)?;
+        r.add_advances(&self.advance_tax(company, period)?);
         r.add_supplies(&self.gst_supplies(company, &period.from, &period.to)?);
         Ok(r)
     }
