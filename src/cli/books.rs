@@ -1,0 +1,545 @@
+//! Companies, account groups, ledgers and the database file.
+use super::{arg, batch, done, Arg, Command, Context, Kind::*, Output, AS_OF};
+use crate::{
+    tables::{ColumnKind as Column, ReportTable, RowStyle},
+    Error, Result, Store,
+};
+use serde_json::json;
+
+const NAME: Arg = arg("name", Text, "Name").must().bare();
+const LEDGER: Arg = arg("ledger", Name, "Ledger").must().bare();
+const REASON: Arg = arg("reason", Text, "Why the change is made").must();
+
+pub(super) const COMMANDS: &[Command] = &[
+    Command {
+        name: "company list",
+        about: "List companies",
+        writes: false,
+        args: &[],
+        run: company_list,
+    },
+    Command {
+        name: "company create",
+        about: "Create a company with the usual account groups",
+        writes: true,
+        args: &[NAME],
+        run: |c| {
+            let id = c.store.create_company(c.text("name"))?;
+            done(id, format!("Company {} created", c.text("name")))
+        },
+    },
+    Command {
+        name: "company show",
+        about: "Show a company's address and registration details",
+        writes: false,
+        args: &[],
+        run: company_show,
+    },
+    Command {
+        name: "company update",
+        about: "Change a company's details. Options left out stay as they are",
+        writes: true,
+        args: &[
+            arg("address", Text, "Postal address"),
+            arg("state", Text, "State or region"),
+            arg("pincode", Text, "Postal code"),
+            arg("country", Text, "Country"),
+            arg("email", Text, "Email address"),
+            arg("phone", Text, "Phone number"),
+            arg("gstin", Text, "GSTIN or other tax registration"),
+            arg("registration", Text, "Registration type, such as Regular or Composition"),
+            arg("year-start", Date, "First day of a financial year"),
+            arg("books-start", Date, "Day the books begin"),
+        ],
+        run: company_update,
+    },
+    Command {
+        name: "company lock",
+        about: "Stop changes on or before a date, or remove the lock",
+        writes: true,
+        args: &[
+            arg("through", Date, "Last locked day. Leave out to remove the lock"),
+            REASON,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let through = c.date("through")?;
+            c.store
+                .set_period_lock(company, through.as_deref(), &c.values_text("reason"))?;
+            done(
+                company,
+                through.map_or("The lock is removed".into(), |d| format!("Locked through {d}")),
+            )
+        },
+    },
+    Command {
+        name: "group list",
+        about: "List account groups",
+        writes: false,
+        args: &[],
+        run: group_list,
+    },
+    Command {
+        name: "group create",
+        about: "Create an account group under another",
+        writes: true,
+        args: &[NAME, arg("under", Name, "Parent account group").must()],
+        run: |c| {
+            let company = c.company()?;
+            let parent = c.group(company, "under")?;
+            let category = c
+                .store
+                .account_groups(company)?
+                .into_iter()
+                .find(|g| g.id == parent)
+                .map(|g| g.category)
+                .ok_or_else(|| Error::Validation("Account group not found".into()))?;
+            let id = c
+                .store
+                .create_group(company, c.text("name"), Some(parent), category)?;
+            done(id, format!("Group {} created", c.text("name")))
+        },
+    },
+    Command {
+        name: "ledger list",
+        about: "List ledgers with their balances",
+        writes: false,
+        args: &[
+            arg("search", Text, "Only names containing this text").bare(),
+            arg("group", Text, "Only ledgers directly in this group"),
+            AS_OF,
+        ],
+        run: ledger_list,
+    },
+    Command {
+        name: "ledger show",
+        about: "Show a ledger's details",
+        writes: false,
+        args: &[LEDGER],
+        run: ledger_show,
+    },
+    Command {
+        name: "ledger create",
+        about: "Create a ledger",
+        writes: true,
+        args: &[
+            NAME,
+            arg("under", Name, "Account group").must(),
+            arg("opening", Text, "Opening balance, such as 5000 or 5000 Cr"),
+            arg("opening-date", Date, "Defaults to the start of the financial year"),
+            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD,
+        ],
+        run: ledger_create,
+    },
+    Command {
+        name: "ledger update",
+        about: "Change a ledger. Options left out stay as they are",
+        writes: true,
+        args: &[
+            LEDGER,
+            arg("rename", Text, "New name"),
+            arg("under", Name, "New account group"),
+            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD,
+        ],
+        run: ledger_update,
+    },
+    Command {
+        name: "ledger opening",
+        about: "Set a ledger's opening balance",
+        writes: true,
+        args: &[
+            LEDGER,
+            arg("amount", Text, "Such as 5000 for debit or 5000 Cr for credit").must().bare(),
+            arg("date", Date, "Defaults to the start of the financial year"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let date = c.date("date")?;
+            let text = c.text("amount").to_owned();
+            let id = set_opening(c, company, ledger, &text, date)?;
+            done(id, "Opening balance saved")
+        },
+    },
+    Command {
+        name: "database create",
+        about: "Create an empty database at the path given with --database",
+        writes: false,
+        args: &[],
+        run: |c| Ok(Output::Value(json!({ "message": format!("{} is ready", c.database.display()) }))),
+    },
+    Command {
+        name: "database backup",
+        about: "Copy the database to a new file",
+        writes: false,
+        args: &[arg("to", File, "New file").must().bare()],
+        run: |c| {
+            c.store.backup_to(c.text("to"))?;
+            Ok(Output::Value(json!({ "message": format!("Backup saved to {}", c.text("to")) })))
+        },
+    },
+    Command {
+        name: "database restore",
+        about: "Check a backup and restore it to a new file",
+        writes: false,
+        args: &[
+            arg("from", File, "Backup file").must().bare(),
+            arg("to", File, "New file").must().bare(),
+        ],
+        run: |c| {
+            Store::restore_backup(c.text("from"), c.text("to"))?;
+            Ok(Output::Value(json!({ "message": format!("Restored to {}", c.text("to")) })))
+        },
+    },
+    Command {
+        name: "query",
+        about: "Run a read-only SQL query. Amounts are stored in hundredths, quantities in thousandths",
+        writes: false,
+        args: &[arg("sql", Text, "One SELECT statement").must().bare()],
+        run: |c| Ok(Output::Table(c.store.query_table(c.text("sql"))?)),
+    },
+    Command {
+        name: "batch",
+        about: "Run many changes from JSON, after trying them all on a copy",
+        writes: true,
+        args: &[arg(
+            "file",
+            File,
+            "Lines of {\"command\": \"voucher post\", \"args\": {...}}, or \"-\" for standard input",
+        )
+        .must()
+        .bare()],
+        run: batch,
+    },
+];
+
+const GSTIN: Arg = arg("gstin", Text, "GSTIN");
+const STATE: Arg = arg("state", Text, "State");
+const ADDRESS: Arg = arg("address", Text, "Postal address");
+const PINCODE: Arg = arg("pincode", Text, "Postal code");
+const EMAIL: Arg = arg("email", Text, "Email address");
+const PHONE: Arg = arg("phone", Text, "Phone number");
+const PAN: Arg = arg("pan", Text, "Income tax PAN");
+const REGISTRATION: Arg = arg(
+    "registration",
+    Choice(&[
+        "Regular",
+        "Composition",
+        "Unregistered/Consumer",
+        "SEZ",
+        "Overseas",
+    ]),
+    "GST registration type",
+);
+const TAX_HEAD: Arg = arg(
+    "tax-head",
+    Choice(&["CGST", "SGST/UTGST", "IGST", "Cess"]),
+    "Marks a tax ledger as the one for this GST head",
+);
+
+impl Context<'_> {
+    fn values_text(&self, name: &str) -> String {
+        self.text(name).to_owned()
+    }
+}
+
+fn company_list(c: &mut Context<'_>) -> Result<Output> {
+    let mut table = ReportTable::new(
+        "Companies",
+        "",
+        "",
+        &[
+            ("Name", Column::Text),
+            ("GSTIN", Column::Text),
+            ("State", Column::Text),
+            ("Books from", Column::Date),
+        ],
+    );
+    for company in c.store.companies()? {
+        let profile = c.store.company_profile(company.id)?;
+        table.push_styled(
+            vec![
+                company.name.into(),
+                profile.tax_id.into(),
+                profile.region.into(),
+                profile.books_start.into(),
+            ],
+            RowStyle::Normal,
+            0,
+            Some(company.id),
+        );
+    }
+    Ok(Output::Table(table))
+}
+
+fn company_show(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let p = c.store.company_profile(company)?;
+    Ok(Output::Value(json!({
+        "id": company,
+        "name": c.store.company_name(company)?,
+        "address": p.address,
+        "state": p.region,
+        "pincode": p.postal_code,
+        "country": p.country,
+        "email": p.email,
+        "phone": p.phone,
+        "gstin": p.tax_id,
+        "registration": p.registration_type,
+        "year_start": p.financial_year_start,
+        "books_start": p.books_start,
+        "locked_through": c.store.period_lock(company)?.map(|d| d.to_string()),
+    })))
+}
+
+fn company_update(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let mut p = c.store.company_profile(company)?;
+    for (name, value) in [
+        ("address", &mut p.address),
+        ("state", &mut p.region),
+        ("pincode", &mut p.postal_code),
+        ("country", &mut p.country),
+        ("email", &mut p.email),
+        ("phone", &mut p.phone),
+        ("gstin", &mut p.tax_id),
+        ("registration", &mut p.registration_type),
+        ("year-start", &mut p.financial_year_start),
+        ("books-start", &mut p.books_start),
+    ] {
+        if let Some(text) = c.given(name) {
+            text.clone_into(value);
+        }
+    }
+    c.store.save_company_profile(company, &p)?;
+    done(company, "Company details saved")
+}
+
+fn group_list(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let groups = c.store.account_groups(company)?;
+    let mut table = ReportTable::new(
+        "Account groups",
+        &c.store.company_name(company)?,
+        "",
+        &[
+            ("Name", Column::Text),
+            ("Under", Column::Text),
+            ("Category", Column::Text),
+        ],
+    );
+    for group in &groups {
+        let parent = groups.iter().find(|g| Some(g.id) == group.parent_id);
+        table.push_styled(
+            vec![
+                group.name.as_str().into(),
+                parent.map(|g| g.name.as_str()).into(),
+                group.category.as_str().into(),
+            ],
+            RowStyle::Normal,
+            0,
+            Some(group.id),
+        );
+    }
+    Ok(Output::Table(table))
+}
+
+fn ledger_list(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let as_of = c.date_or_today("as-of")?;
+    let groups = c.store.account_groups(company)?;
+    let only = c
+        .optional("group")
+        .map(|_| c.group(company, "group"))
+        .transpose()?;
+    let search = c.text("search").to_lowercase();
+    let balances: std::collections::HashMap<i64, i64> = c
+        .store
+        .balances_in_period(company, None, Some(&as_of))?
+        .into_iter()
+        .map(|b| (b.ledger.id, b.amount))
+        .collect();
+    let mut table = ReportTable::new(
+        "Ledgers",
+        &c.store.company_name(company)?,
+        &format!("Balances at {as_of}"),
+        &[
+            ("Name", Column::Text),
+            ("Group", Column::Text),
+            ("Balance", Column::Money),
+        ],
+    );
+    for ledger in c.store.ledgers(company)? {
+        if only.is_some_and(|id| ledger.group_id != Some(id))
+            || !ledger.name.to_lowercase().contains(&search)
+        {
+            continue;
+        }
+        let group = groups.iter().find(|g| Some(g.id) == ledger.group_id);
+        table.push_styled(
+            vec![
+                ledger.name.into(),
+                group.map(|g| g.name.as_str()).into(),
+                balances.get(&ledger.id).copied().unwrap_or(0).into(),
+            ],
+            RowStyle::Normal,
+            0,
+            Some(ledger.id),
+        );
+    }
+    table
+        .notes
+        .push("Balances are positive for debit and negative for credit.".into());
+    Ok(Output::Table(table))
+}
+
+fn ledger_show(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let id = c.ledger(company, "ledger")?;
+    let ledger = c
+        .store
+        .ledgers(company)?
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or_else(|| Error::Validation("Ledger not found".into()))?;
+    let group = c
+        .store
+        .account_groups(company)?
+        .into_iter()
+        .find(|g| Some(g.id) == ledger.group_id);
+    let p = c.store.ledger_profile(company, id)?;
+    let d = c.store.ledger_details(company, id)?;
+    let opening = c.store.opening_balance(company, id)?;
+    Ok(Output::Value(json!({
+        "id": id,
+        "name": ledger.name,
+        "group": group.map(|g| g.name),
+        "category": ledger.category.as_str(),
+        "opening": opening.as_ref().map(|o| crate::format_amount(o.amount)),
+        "opening_date": opening.map(|o| o.date),
+        "mailing_name": p.mailing_name,
+        "address": p.address,
+        "state": p.region,
+        "pincode": p.postal_code,
+        "country": p.country,
+        "email": p.email,
+        "phone": p.phone,
+        "mobile": p.mobile,
+        "gstin": p.tax_id,
+        "registration": p.tax_registration_type,
+        "pan": d.pan,
+        "tax_head": d.duty_head,
+        "bank_name": d.bank_name,
+        "account_number": d.account_number,
+        "ifsc": d.ifsc,
+    })))
+}
+
+fn save_ledger_facts(c: &mut Context<'_>, company: i64, ledger: i64) -> Result<()> {
+    let mut profile = c.store.ledger_profile(company, ledger)?;
+    let before = profile.clone();
+    for (name, value) in [
+        ("address", &mut profile.address),
+        ("state", &mut profile.region),
+        ("pincode", &mut profile.postal_code),
+        ("email", &mut profile.email),
+        ("phone", &mut profile.phone),
+        ("gstin", &mut profile.tax_id),
+        ("registration", &mut profile.tax_registration_type),
+    ] {
+        if let Some(text) = c.given(name) {
+            text.clone_into(value);
+        }
+    }
+    if profile != before {
+        c.store.save_ledger_profile(company, ledger, &profile)?;
+    }
+    let mut details = c.store.ledger_details(company, ledger)?;
+    let before = details.clone();
+    if let Some(pan) = c.given("pan") {
+        details.pan = pan.to_uppercase();
+    }
+    if let Some(head) = c.given("tax-head") {
+        head.clone_into(&mut details.duty_head);
+        details.tax_type = "GST".into();
+    }
+    if details != before {
+        c.store.save_ledger_details(company, ledger, &details)?;
+    }
+    Ok(())
+}
+
+/// "5000", "5000 Dr" or "5000 Cr".
+fn sided_amount(text: &str) -> Result<i64> {
+    let lower = text.trim().to_lowercase();
+    if let Some(number) = lower.strip_suffix("cr") {
+        Ok(-super::amount(number.trim())?)
+    } else {
+        super::amount(lower.strip_suffix("dr").unwrap_or(&lower).trim())
+    }
+}
+
+fn set_opening(
+    c: &mut Context<'_>,
+    company: i64,
+    ledger: i64,
+    text: &str,
+    date: Option<String>,
+) -> Result<i64> {
+    let date = match date {
+        Some(date) => date,
+        None => {
+            let books = c.store.company_profile(company)?.books_start;
+            if books.is_empty() {
+                c.store.financial_year(company, &super::today())?.from
+            } else {
+                books
+            }
+        }
+    };
+    c.store
+        .set_opening_balance(company, ledger, &date, sided_amount(text)?)
+}
+
+fn ledger_create(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let group = c.group(company, "under")?;
+    let opening = c.optional("opening").map(str::to_owned);
+    if let Some(text) = &opening {
+        sided_amount(text)?;
+    }
+    let name = c.text("name").to_owned();
+    let id = c.store.create_ledger_in_group(company, &name, group)?;
+    save_ledger_facts(c, company, id)?;
+    if let Some(text) = opening {
+        let date = c.date("opening-date")?;
+        set_opening(c, company, id, &text, date)?;
+    }
+    done(id, format!("Ledger {name} created"))
+}
+
+fn ledger_update(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let id = c.ledger(company, "ledger")?;
+    if c.optional("rename").is_some() || c.optional("under").is_some() {
+        let ledger = c
+            .store
+            .ledgers(company)?
+            .into_iter()
+            .find(|l| l.id == id)
+            .ok_or_else(|| Error::Validation("Ledger not found".into()))?;
+        let group = match (c.optional("under"), ledger.group_id) {
+            (Some(_), _) => c.group(company, "under")?,
+            (None, Some(group)) => group,
+            (None, None) => {
+                return Err(Error::Validation(
+                    "Choose an account group with --under".into(),
+                ))
+            }
+        };
+        let name = c.optional("rename").unwrap_or(&ledger.name).to_owned();
+        c.store.update_ledger(company, id, &name, group)?;
+    }
+    save_ledger_facts(c, company, id)?;
+    done(id, "Ledger saved")
+}

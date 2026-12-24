@@ -1,0 +1,674 @@
+//! Vouchers, invoices and settlements.
+use super::{
+    amount, arg, done, field, fields, lookup::*, pair, Arg, Command, Context, Kind::*, Output,
+    FROM, TO,
+};
+use crate::{
+    format_amount, format_quantity,
+    inventory::*,
+    parse_quantity,
+    tables::{ColumnKind as Column, ReportTable, RowStyle},
+    taxes::InvoiceTaxLine,
+    Category, Error, InvoiceKind, Posting, Result, VoucherDraft,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+const TYPES: &[&str] = &[
+    "journal",
+    "payment",
+    "receipt",
+    "contra",
+    "sales",
+    "purchase",
+    "credit-note",
+    "debit-note",
+];
+const VOUCHER: Arg = arg("voucher", Number, "Voucher id").must().bare();
+const INVOICE: Arg = arg("invoice", Name, "Invoice id or number").must().bare();
+const DATE: Arg = arg("date", Date, "Defaults to today");
+const NARRATION: Arg = arg("narration", Text, "Narration");
+const DEBIT: Arg = arg("debit", Text, "Ledger=amount to debit").many();
+const CREDIT: Arg = arg("credit", Text, "Ledger=amount to credit").many();
+const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
+const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
+
+pub(super) const COMMANDS: &[Command] = &[
+    Command {
+        name: "voucher list",
+        about: "List vouchers",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg("type", Text, "Voucher type"),
+            arg("search", Text, "Text in the number, narration or first ledger").bare(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(c.store.day_book_table(
+                company,
+                &period,
+                c.optional("type"),
+                c.text("search"),
+            )?))
+        },
+    },
+    Command {
+        name: "voucher show",
+        about: "Show one voucher with its postings",
+        writes: false,
+        args: &[VOUCHER],
+        run: voucher_show,
+    },
+    Command {
+        name: "voucher post",
+        about: "Post a voucher, such as --type payment --debit \"Rent=12000\" --credit \"HDFC Bank=12000\"",
+        writes: true,
+        args: &[
+            arg("type", Choice(TYPES), "Voucher type").must(),
+            DATE, DEBIT, CREDIT, NARRATION, NUMBER,
+        ],
+        run: voucher_post,
+    },
+    Command {
+        name: "voucher update",
+        about: "Change an ordinary voucher. Give all the postings again to change any of them",
+        writes: true,
+        args: &[
+            VOUCHER,
+            arg("type", Choice(TYPES), "Voucher type"),
+            arg("date", Date, "New date"),
+            DEBIT, CREDIT, NARRATION,
+            arg("number", Text, "New voucher number"),
+        ],
+        run: voucher_update,
+    },
+    Command {
+        name: "voucher reverse",
+        about: "Cancel a voucher's effect with a dated reversing journal",
+        writes: true,
+        args: &[VOUCHER, REASON, DATE, NUMBER],
+        run: |c| {
+            let company = c.company()?;
+            let id = voucher_id(c)?;
+            let date = c.date_or_today("date")?;
+            let number = number(c, company, crate::VoucherKind::Journal, &date)?;
+            let reason = c.text("reason").to_owned();
+            let reversal = c.store.reverse_voucher(company, id, &date, &number, &reason)?;
+            done(reversal, format!("Voucher {id} reversed"))
+        },
+    },
+    Command {
+        name: "invoice list",
+        about: "List invoices",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg("kind", Choice(&["sale", "purchase"]), "Sales or purchases only"),
+            arg("party", Name, "One party"),
+        ],
+        run: invoice_list,
+    },
+    Command {
+        name: "invoice show",
+        about: "Show an invoice with its lines and taxes",
+        writes: false,
+        args: &[INVOICE],
+        run: invoice_show,
+    },
+    Command {
+        name: "invoice create",
+        about: "Create a sales or purchase invoice",
+        writes: true,
+        args: &[
+            arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(),
+            arg("party", Name, "Customer or supplier ledger").must(),
+            arg("ledger", Name, "Sales or purchase ledger. Defaults to the only one"),
+            DATE,
+            NUMBER,
+            arg(
+                "line",
+                Fields,
+                "Item; qty=10; rate=50; discount=5%; ledger=...; godown=...; batch=...; free=1",
+            )
+            .many(),
+            arg("tax", Text, "Tax ledger=amount").many(),
+            arg("charge", Text, "Service, charge or rounding ledger=amount. Negative reduces the total").many(),
+            arg("due", Date, "Due date"),
+            arg("credit-days", Number, "Credit period in days"),
+            arg("supplier-number", Text, "The supplier's own invoice number"),
+            arg("supplier-date", Date, "The supplier's invoice date"),
+            NARRATION,
+        ],
+        run: invoice_create,
+    },
+    Command {
+        name: "invoice settle",
+        about: "Record money received or paid against an invoice",
+        writes: true,
+        args: &[
+            INVOICE,
+            arg("bank", Name, "Cash or bank ledger").must(),
+            arg("amount", Amount, "Defaults to everything still open"),
+            DATE,
+            NUMBER,
+        ],
+        run: invoice_settle,
+    },
+    Command {
+        name: "invoice reverse",
+        about: "Cancel an invoice with a dated credit or debit note",
+        writes: true,
+        args: &[INVOICE, REASON, DATE, NUMBER],
+        run: |c| {
+            let company = c.company()?;
+            let invoice = find_invoice(c, company)?;
+            let date = c.date_or_today("date")?;
+            let kind = if invoice.kind == InvoiceKind::Sale {
+                crate::VoucherKind::CreditNote
+            } else {
+                crate::VoucherKind::DebitNote
+            };
+            let number = number(c, company, kind, &date)?;
+            let reason = c.text("reason").to_owned();
+            let voucher = c.store.reverse_invoice(company, invoice.id, &date, &number, &reason)?;
+            done(voucher, format!("Invoice {} reversed", invoice.reference))
+        },
+    },
+];
+
+fn voucher_id(c: &Context<'_>) -> Result<i64> {
+    c.number("voucher")?
+        .ok_or_else(|| Error::Validation("Enter the voucher id".into()))
+}
+
+fn number(c: &Context<'_>, company: i64, kind: crate::VoucherKind, date: &str) -> Result<String> {
+    match c.optional("number") {
+        Some(number) => Ok(number.to_owned()),
+        None => c.store.next_voucher_number(company, kind, date),
+    }
+}
+
+fn postings(c: &Context<'_>, company: i64) -> Result<Vec<Posting>> {
+    let mut postings = Vec::new();
+    for (name, sign) in [("debit", 1), ("credit", -1)] {
+        for entry in c.list(name) {
+            let (ledger, value) = pair(entry)?;
+            let value = amount(&value)?;
+            if value <= 0 {
+                return Err(Error::Validation(format!(
+                    "The amount for {ledger} must be more than zero"
+                )));
+            }
+            postings.push(Posting {
+                ledger_id: c.ledger_named(company, &ledger)?,
+                amount: value * sign,
+            });
+        }
+    }
+    let difference: i128 = postings.iter().map(|p| i128::from(p.amount)).sum();
+    if !postings.is_empty() && difference != 0 {
+        return Err(Error::Validation(format!(
+            "The debits and credits differ by {}",
+            crate::tables::grouped(difference.abs(), 2, true)
+        )));
+    }
+    Ok(postings)
+}
+
+/// Customer and supplier lines, which the voucher marks as party entries.
+fn party_lines(c: &Context<'_>, company: i64, postings: &[Posting]) -> Result<Vec<usize>> {
+    let groups = c.store.account_groups(company)?;
+    let parents: HashMap<i64, (Option<i64>, &str)> = groups
+        .iter()
+        .map(|g| (g.id, (g.parent_id, g.name.as_str())))
+        .collect();
+    let ledgers: HashMap<i64, Option<i64>> = c
+        .store
+        .ledgers(company)?
+        .into_iter()
+        .map(|l| (l.id, l.group_id))
+        .collect();
+    let is_party = |ledger: i64| {
+        let mut group = ledgers.get(&ledger).copied().flatten();
+        for _ in 0..64 {
+            let Some((parent, name)) = group.and_then(|id| parents.get(&id)) else {
+                return false;
+            };
+            if matches!(*name, "Sundry Debtors" | "Sundry Creditors") {
+                return true;
+            }
+            group = *parent;
+        }
+        false
+    };
+    Ok(postings
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| is_party(p.ledger_id))
+        .map(|(index, _)| index)
+        .collect())
+}
+
+fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let kind = voucher_kind(c.text("type"))?;
+    let date = c.date_or_today("date")?;
+    let postings = postings(c, company)?;
+    if postings.is_empty() {
+        return Err(Error::Validation(
+            "Give at least one --debit and one --credit".into(),
+        ));
+    }
+    let number = number(c, company, kind, &date)?;
+    let narration = c.text("narration").to_owned();
+    let party_lines = party_lines(c, company, &postings)?;
+    let id = c.store.post_voucher_draft(
+        company,
+        VoucherDraft {
+            kind,
+            reference: &number,
+            date: &date,
+            narration: &narration,
+            postings: &postings,
+            party_lines: &party_lines,
+        },
+    )?;
+    Ok(Output::Value(json!({
+        "id": id,
+        "number": number,
+        "date": date,
+        "message": format!("{} {number} posted", kind.as_str()),
+    })))
+}
+
+fn find_voucher(c: &Context<'_>, company: i64) -> Result<crate::Voucher> {
+    let id = voucher_id(c)?;
+    c.store
+        .voucher(company, id)?
+        .ok_or_else(|| Error::Validation(format!("There is no voucher {id}")))
+}
+
+fn voucher_update(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let old = find_voucher(c, company)?;
+    let kind = c.optional("type").map_or(Ok(old.kind), voucher_kind)?;
+    let date = c.date("date")?.unwrap_or(old.date);
+    let mut lines = postings(c, company)?;
+    let mut marks = party_lines(c, company, &lines)?;
+    if lines.is_empty() {
+        lines = old.postings;
+        marks = old.party_lines;
+    }
+    let reference = c.given("number").unwrap_or(&old.reference).to_owned();
+    let narration = c.given("narration").unwrap_or(&old.narration).to_owned();
+    c.store.update_voucher_draft(
+        company,
+        old.id,
+        VoucherDraft {
+            kind,
+            reference: &reference,
+            date: &date,
+            narration: &narration,
+            postings: &lines,
+            party_lines: &marks,
+        },
+    )?;
+    done(
+        old.id,
+        "Voucher saved. The earlier version is kept in its history",
+    )
+}
+
+fn voucher_show(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let voucher = find_voucher(c, company)?;
+    let names: HashMap<i64, String> = c
+        .store
+        .ledgers(company)?
+        .into_iter()
+        .map(|l| (l.id, l.name))
+        .collect();
+    let reversal = c.store.voucher_reversal(company, voucher.id)?;
+    let earlier = c.store.voucher_revisions(company, voucher.id)?.len();
+    let d = c.store.voucher_details(company, voucher.id)?;
+    Ok(Output::Value(json!({
+        "id": voucher.id,
+        "type": voucher.kind.as_str(),
+        "number": voucher.reference,
+        "date": voucher.date,
+        "narration": voucher.narration,
+        "postings": voucher.postings.iter().map(|p| json!({
+            "ledger": names.get(&p.ledger_id),
+            "debit": (p.amount > 0).then(|| format_amount(p.amount)),
+            "credit": (p.amount < 0).then(|| format_amount(-p.amount)),
+        })).collect::<Vec<_>>(),
+        "place_of_supply": d.place_of_supply,
+        "party_gstin": d.party_gstin,
+        "reversed_by": reversal.map(|r| r.reversal_voucher_id),
+        "earlier_versions": earlier,
+    })))
+}
+
+fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSummary> {
+    let wanted = c.text("invoice");
+    let mut found: Vec<InvoiceSummary> = c
+        .store
+        .invoices(company)?
+        .into_iter()
+        .filter(|i| i.reference.eq_ignore_ascii_case(wanted))
+        .collect();
+    if found.len() > 1 {
+        return Err(Error::Validation(format!(
+            "Several invoices are numbered {wanted}. Use one of these ids: {}",
+            found
+                .iter()
+                .map(|i| format!("#{} ({}, {})", i.id, i.party, i.date))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if let Some(invoice) = found.pop() {
+        return Ok(invoice);
+    }
+    let id: Option<i64> = wanted.trim_start_matches('#').parse().ok();
+    c.store
+        .invoices(company)?
+        .into_iter()
+        .find(|i| Some(i.id) == id)
+        .ok_or_else(|| Error::Validation(format!("There is no invoice {wanted}")))
+}
+
+fn invoice_list(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let period = c.period(company)?;
+    let kind = c.optional("kind").map(invoice_kind);
+    let party = c
+        .optional("party")
+        .map(|_| c.ledger(company, "party"))
+        .transpose()?;
+    let mut table = ReportTable::new(
+        "Invoices",
+        &c.store.company_name(company)?,
+        &format!("{} to {}", period.from, period.to),
+        &[
+            ("Date", Column::Date),
+            ("Kind", Column::Text),
+            ("Number", Column::Text),
+            ("Party", Column::Text),
+            ("Tax", Column::Money),
+            ("Total", Column::Money),
+            ("Outstanding", Column::Money),
+            ("Status", Column::Text),
+        ],
+    );
+    for invoice in c.store.invoices(company)? {
+        if invoice.date < period.from
+            || invoice.date > period.to
+            || kind.is_some_and(|k| k != invoice.kind)
+            || party.is_some_and(|p| p != invoice.party_ledger_id)
+        {
+            continue;
+        }
+        let tax: i128 = invoice.taxes.iter().map(|t| i128::from(t.amount)).sum();
+        let status = if invoice.reversal.is_some() {
+            "Reversed"
+        } else if invoice.outstanding == 0 {
+            "Settled"
+        } else {
+            "Open"
+        };
+        table.push_styled(
+            vec![
+                invoice.date.into(),
+                invoice.kind.as_str().into(),
+                invoice.reference.into(),
+                invoice.party.into(),
+                tax.into(),
+                invoice.total.into(),
+                invoice.outstanding.into(),
+                status.into(),
+            ],
+            RowStyle::Normal,
+            0,
+            Some(invoice.id),
+        );
+    }
+    Ok(Output::Table(table))
+}
+
+fn money(value: i128) -> String {
+    i64::try_from(value).map_or_else(|_| crate::tables::grouped(value, 2, false), format_amount)
+}
+
+fn invoice_show(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let i = find_invoice(c, company)?;
+    Ok(Output::Value(json!({
+        "id": i.id,
+        "voucher": i.voucher_id,
+        "kind": i.kind.as_str(),
+        "number": i.reference,
+        "date": i.date,
+        "due_date": i.due_date,
+        "party": i.party,
+        "supplier_number": i.external_reference.number,
+        "lines": i.lines.iter().map(|l| json!({
+            "item": l.item,
+            "quantity": format_quantity(l.quantity.into()),
+            "unit": l.unit,
+            "rate": format_amount(l.unit_price),
+            "discount": format_amount(l.discount_amount),
+            "amount": format_amount(l.amount),
+            "godown": l.location,
+        })).collect::<Vec<_>>(),
+        "charges": i.adjustments.iter().map(|a| json!({
+            "ledger": a.ledger,
+            "amount": format_amount(a.amount),
+        })).collect::<Vec<_>>(),
+        "taxes": i.taxes.iter().map(|t| json!({
+            "ledger": t.ledger,
+            "amount": format_amount(t.amount),
+        })).collect::<Vec<_>>(),
+        "total": money(i.total),
+        "settled": money(i.settled),
+        "outstanding": money(i.outstanding),
+        "reversed_on": i.reversal.map(|r| r.date),
+    })))
+}
+
+/// The ledger named with --ledger, or the only one of the right kind.
+fn trade_ledger(c: &Context<'_>, company: i64, kind: InvoiceKind) -> Result<i64> {
+    if c.optional("ledger").is_some() {
+        return c.ledger(company, "ledger");
+    }
+    let (name, category) = match kind {
+        InvoiceKind::Sale => ("Sales Accounts", Category::Income),
+        InvoiceKind::Purchase => ("Purchase Accounts", Category::Expense),
+    };
+    let group = c
+        .store
+        .account_groups(company)?
+        .into_iter()
+        .find(|g| g.name == name && g.category == category)
+        .map(|g| g.id);
+    let ledgers: Vec<_> = c
+        .store
+        .ledgers(company)?
+        .into_iter()
+        .filter(|l| l.group_id.is_some() && l.group_id == group)
+        .collect();
+    match ledgers.as_slice() {
+        [only] => Ok(only.id),
+        [] => Err(Error::Validation(format!(
+            "Create a ledger under {name}, or name one with --ledger"
+        ))),
+        many => Err(Error::Validation(format!(
+            "Choose a ledger with --ledger: {}",
+            many.iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+const LINE_FIELDS: &[&str] = &[
+    "qty", "rate", "discount", "ledger", "godown", "batch", "free",
+];
+
+fn invoice_line(c: &Context<'_>, company: i64, value: &Value) -> Result<InvoiceLine> {
+    let map = fields(value, "item", LINE_FIELDS)?;
+    let need = |key: &str| {
+        field(&map, key)
+            .ok_or_else(|| Error::Validation(format!("An invoice line needs {key}: {value}")))
+    };
+    let item = c.item_named(company, need("item")?)?;
+    let billed = parse_quantity(need("qty")?)?;
+    let free = field(&map, "free")
+        .map(parse_quantity)
+        .transpose()?
+        .unwrap_or(0);
+    let batch = match field(&map, "batch") {
+        Some(name) => {
+            let list: Vec<_> = c
+                .store
+                .stock_batches(company, item)?
+                .into_iter()
+                .map(|b| (b.id, b.name))
+                .collect();
+            Some(pick("batch", name, &list)?)
+        }
+        None => None,
+    };
+    Ok(InvoiceLine {
+        item_id: item,
+        location_id: c.godown(company, field(&map, "godown"))?,
+        batch_id: batch,
+        trade_ledger_id: field(&map, "ledger")
+            .map(|name| c.ledger_named(company, name))
+            .transpose()?,
+        extra_allocations: Vec::new(),
+        quantity: billed + free,
+        billed_quantity: (free != 0).then_some(billed),
+        unit_price: amount(need("rate")?)?,
+        rate_basis: None,
+        discount: match field(&map, "discount") {
+            None => InvoiceDiscount::None,
+            Some(text) => match text.strip_suffix('%') {
+                Some(rate) => InvoiceDiscount::Percent(rate.trim().to_owned()),
+                None => InvoiceDiscount::Fixed(amount(text)?),
+            },
+        },
+    })
+}
+
+fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let kind = invoice_kind(c.text("kind"));
+    let date = c.date_or_today("date")?;
+    let lines = c
+        .list("line")
+        .iter()
+        .map(|value| invoice_line(c, company, value))
+        .collect::<Result<Vec<_>>>()?;
+    let mut taxes = Vec::new();
+    for entry in c.list("tax") {
+        let (ledger, value) = pair(entry)?;
+        taxes.push(InvoiceTaxLine {
+            ledger_id: c.ledger_named(company, &ledger)?,
+            amount: amount(&value)?,
+            source_rates: Vec::new(),
+        });
+    }
+    let adjustments = c
+        .list("charge")
+        .iter()
+        .map(|entry| {
+            let (ledger, value) = pair(entry)?;
+            Ok(InvoiceAdjustment {
+                ledger_id: c.ledger_named(company, &ledger)?,
+                amount: amount(&value)?,
+                description: ledger,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut taxes = taxes.into_iter();
+    let first_tax = taxes.next();
+    let draft = InvoiceDraft {
+        kind,
+        entry_mode: InvoiceEntryMode::Invoice,
+        due_date: c.date("due")?,
+        credit_days: c
+            .number("credit-days")?
+            .map(|days| {
+                u32::try_from(days)
+                    .map_err(|_| Error::Validation("Credit days must not be negative".into()))
+            })
+            .transpose()?,
+        reference: number(c, company, kind.voucher_kind(), &date)?,
+        date,
+        external_reference: InvoiceExternalReference {
+            number: c.optional("supplier-number").map(str::to_owned),
+            date: c.date("supplier-date")?,
+        },
+        bill_reference: None,
+        bill_splits: Vec::new(),
+        narration: c.text("narration").to_owned(),
+        party_ledger_id: c.ledger(company, "party")?,
+        trade_ledger_id: trade_ledger(c, company, kind)?,
+        tax_ledger_id: first_tax.as_ref().map(|t| t.ledger_id),
+        tax_amount: first_tax.map_or(0, |t| t.amount),
+        additional_taxes: taxes.collect(),
+        tax_calculation: None,
+        lines,
+        adjustments,
+    };
+    let id = c.store.create_invoice(company, &draft)?;
+    let saved = c
+        .store
+        .invoices(company)?
+        .into_iter()
+        .find(|i| i.id == id)
+        .ok_or_else(|| Error::Validation("The invoice was not saved".into()))?;
+    Ok(Output::Value(json!({
+        "id": id,
+        "voucher": saved.voucher_id,
+        "number": saved.reference,
+        "date": saved.date,
+        "total": money(saved.total),
+        "message": format!("Invoice {} created", saved.reference),
+    })))
+}
+
+fn invoice_settle(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let invoice = find_invoice(c, company)?;
+    let bank = c.ledger(company, "bank")?;
+    let date = c.date_or_today("date")?;
+    let value = match c.amount("amount")? {
+        Some(value) => value,
+        None => i64::try_from(invoice.outstanding)
+            .map_err(|_| Error::Validation("The amount is too large".into()))?,
+    };
+    let kind = if invoice.kind == InvoiceKind::Sale {
+        crate::VoucherKind::Receipt
+    } else {
+        crate::VoucherKind::Payment
+    };
+    let number = number(c, company, kind, &date)?;
+    let id = c
+        .store
+        .settle_invoice(company, invoice.id, bank, &date, &number, value)?;
+    done(
+        id,
+        format!(
+            "{} recorded against invoice {}",
+            format_amount(value),
+            invoice.reference
+        ),
+    )
+}

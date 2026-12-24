@@ -1055,6 +1055,96 @@ fn return_events(
     Ok(retained_costs)
 }
 
+/// Quantity and value of one item, valued the way Tally's average cost does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StockWorth {
+    pub quantity: i128,
+    /// None when no receipt of the item has a known cost.
+    pub value: Option<i128>,
+}
+
+fn average_worth(events: &mut [Event], year_starts: (u32, u32)) -> Result<StockWorth> {
+    use chrono::Datelike;
+    events.sort_by_key(Event::order);
+    let year = |date: NaiveDate| date.year() - i32::from((date.month(), date.day()) < year_starts);
+    // Costed quantity received this year and its value.
+    let mut received = Layer::default();
+    let mut quantity = 0_i128;
+    let mut current = None;
+    let value_of = |quantity: i128, received: Layer| -> Result<Option<i128>> {
+        if quantity == 0 {
+            return Ok(Some(0));
+        }
+        if received.quantity == 0 {
+            return Ok(None);
+        }
+        let product = received
+            .value
+            .checked_mul(quantity.abs())
+            .ok_or_else(amount_too_large)?;
+        let value = (product * 2 + received.quantity) / (received.quantity * 2);
+        Ok(Some(value * quantity.signum()))
+    };
+    for event in events.iter() {
+        let this = year(event.date);
+        if current.is_some_and(|earlier| earlier != this) && quantity > 0 {
+            if let Some(value) = value_of(quantity, received)? {
+                received = Layer { quantity, value };
+            }
+        }
+        // With nothing left over, a new year starts from its own receipts.
+        if current.is_some_and(|earlier| earlier != this)
+            && quantity <= 0
+            && matches!(
+                event.movement,
+                Movement::Receipt(Some(_)) | Movement::Purchase(_)
+            )
+        {
+            received = Layer::default();
+        }
+        current = Some(this);
+        let cost = match &event.movement {
+            Movement::Receipt(Some(value)) | Movement::Purchase(value) => Some(i128::from(*value)),
+            Movement::JournalReceipt { amount, .. } => *amount,
+            _ => None,
+        };
+        if let Some(value) = cost {
+            received.quantity += event.quantity;
+            received.value = received
+                .value
+                .checked_add(value)
+                .ok_or_else(amount_too_large)?;
+        }
+        quantity += match event.movement {
+            Movement::Receipt(_)
+            | Movement::JournalReceipt { .. }
+            | Movement::Purchase(_)
+            | Movement::IssueReversal(_)
+            | Movement::SaleReturn { .. } => event.quantity,
+            _ => -event.quantity,
+        };
+    }
+    Ok(StockWorth {
+        quantity,
+        value: value_of(quantity, received)?,
+    })
+}
+
+/// Value every item at the average cost of the year's opening stock and
+/// receipts. Unlike the moving average this copes with stock that is entered
+/// late or goes below zero for a while.
+pub(crate) fn average_stock_worth(
+    conn: &Connection,
+    company: i64,
+    date: &str,
+    year_starts: (u32, u32),
+) -> Result<HashMap<i64, StockWorth>> {
+    events(conn, company, parse_date(date)?)?
+        .into_iter()
+        .map(|(item, mut events)| Ok((item, average_worth(&mut events, year_starts)?)))
+        .collect()
+}
+
 pub(crate) fn insert_receipt_cost(
     conn: &Connection,
     receipt: i64,

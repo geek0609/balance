@@ -1,0 +1,1275 @@
+//! The command line interface. Every command is an entry in one table, which
+//! also provides the help text, argument checks and the machine-readable list
+//! that agents use to discover what is available.
+use crate::{parse_date, reports::Period, tables::ReportTable, Error, Result, Store};
+use serde_json::{json, Map, Value};
+use std::{
+    io::{IsTerminal, Read},
+    path::{Path, PathBuf},
+};
+
+mod books;
+mod lookup;
+mod reporting;
+mod stock;
+mod tally;
+mod trade;
+
+pub struct Outcome {
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    /// 0 done, 1 refused or failed, 2 wrong usage.
+    pub code: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Text,
+    /// YYYY-MM-DD, or "today".
+    Date,
+    /// A decimal amount such as 1250.50.
+    Amount,
+    Number,
+    Flag,
+    Choice(&'static [&'static str]),
+    /// A path, or "-" for standard input.
+    File,
+    /// A name or numeric id.
+    Name,
+    /// Structured text: "value; key=value; ...", or a JSON object.
+    Fields,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Date => "date",
+            Self::Amount => "amount",
+            Self::Number => "number",
+            Self::Flag => "flag",
+            Self::Choice(_) => "choice",
+            Self::File => "file",
+            Self::Name => "name or id",
+            Self::Fields => "fields",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Arg {
+    name: &'static str,
+    kind: Kind,
+    required: bool,
+    many: bool,
+    /// Can be given without its name.
+    bare: bool,
+    help: &'static str,
+}
+
+pub(crate) const fn arg(name: &'static str, kind: Kind, help: &'static str) -> Arg {
+    Arg {
+        name,
+        kind,
+        required: false,
+        many: false,
+        bare: false,
+        help,
+    }
+}
+impl Arg {
+    pub(crate) const fn must(mut self) -> Self {
+        self.required = true;
+        self
+    }
+    pub(crate) const fn many(mut self) -> Self {
+        self.many = true;
+        self
+    }
+    pub(crate) const fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+}
+
+pub(crate) const FROM: Arg = arg(
+    "from",
+    Kind::Date,
+    "First day. Defaults to the start of the financial year",
+);
+pub(crate) const TO: Arg = arg("to", Kind::Date, "Last day. Defaults to today");
+pub(crate) const AS_OF: Arg = arg("as-of", Kind::Date, "Defaults to today");
+
+pub(crate) struct Command {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// Changes the books, so it accepts --dry-run and can be used in a batch.
+    pub writes: bool,
+    pub args: &'static [Arg],
+    pub run: fn(&mut Context<'_>) -> Result<Output>,
+}
+
+pub(crate) enum Output {
+    Table(ReportTable),
+    Value(Value),
+}
+
+/// What a command works with.
+pub(crate) struct Context<'a> {
+    pub store: &'a mut Store,
+    pub database: &'a Path,
+    company: Option<String>,
+    values: Map<String, Value>,
+    progress: bool,
+}
+
+impl Context<'_> {
+    pub fn text(&self, name: &str) -> &str {
+        self.optional(name).unwrap_or_default()
+    }
+    pub fn optional(&self, name: &str) -> Option<&str> {
+        self.values
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    /// The text when the argument was given at all, even to blank it.
+    pub fn given(&self, name: &str) -> Option<&str> {
+        self.values.get(name).and_then(Value::as_str).map(str::trim)
+    }
+    pub fn flag(&self, name: &str) -> bool {
+        self.values.get(name) == Some(&Value::Bool(true))
+    }
+    pub fn list(&self, name: &str) -> &[Value] {
+        self.values
+            .get(name)
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    pub fn number(&self, name: &str) -> Result<Option<i64>> {
+        self.optional(name)
+            .map(|text| {
+                text.parse()
+                    .map_err(|_| Error::Validation(format!("--{name} must be a whole number")))
+            })
+            .transpose()
+    }
+    pub fn amount(&self, name: &str) -> Result<Option<i64>> {
+        self.optional(name).map(amount).transpose()
+    }
+    pub fn date(&self, name: &str) -> Result<Option<String>> {
+        self.optional(name).map(date).transpose()
+    }
+    pub fn date_or_today(&self, name: &str) -> Result<String> {
+        Ok(self.date(name)?.unwrap_or_else(today))
+    }
+    pub fn period(&self, company: i64) -> Result<Period> {
+        let to = self.date_or_today("to")?;
+        let from = match self.date("from")? {
+            Some(from) => from,
+            None => self.store.financial_year(company, &to)?.from,
+        };
+        Period::new(&from, &to)
+    }
+    /// Tell a person at a terminal how a long command is getting on.
+    pub fn progress(&self, text: &str) {
+        if self.progress {
+            eprint!("\r{text:<70}");
+        }
+    }
+    pub fn file(&self, name: &str) -> Result<Vec<u8>> {
+        read_input(self.text(name))
+    }
+}
+
+pub(crate) fn amount(text: &str) -> Result<i64> {
+    crate::parse_amount(&text.replace(',', ""))
+}
+
+pub(crate) fn date(text: &str) -> Result<String> {
+    if text.eq_ignore_ascii_case("today") {
+        return Ok(today());
+    }
+    Ok(parse_date(text)?.to_string())
+}
+
+pub(crate) fn today() -> String {
+    // SQLite knows the local time zone; the chrono build used here does not.
+    rusqlite::Connection::open_in_memory()
+        .and_then(|conn| conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0)))
+        .unwrap_or_default()
+}
+
+pub(crate) fn read_input(path: &str) -> Result<Vec<u8>> {
+    let fail = |e: std::io::Error| Error::Validation(format!("Cannot read {path}: {e}"));
+    if path == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes).map_err(fail)?;
+        Ok(bytes)
+    } else {
+        std::fs::read(path).map_err(fail)
+    }
+}
+
+/// "Rent=1200" split at the last equals sign.
+pub(crate) fn pair(value: &Value) -> Result<(String, String)> {
+    let text = value.as_str().unwrap_or_default();
+    text.rsplit_once('=')
+        .map(|(name, amount)| (name.trim().to_owned(), amount.trim().to_owned()))
+        .filter(|(name, amount)| !name.is_empty() && !amount.is_empty())
+        .ok_or_else(|| Error::Validation(format!("Write \"{text}\" as \"name=amount\"")))
+}
+
+/// A structured argument. The first part of the text form is stored under
+/// `first`. Unknown keys are refused so that typing mistakes are not lost.
+pub(crate) fn fields(value: &Value, first: &str, known: &[&str]) -> Result<Map<String, Value>> {
+    let map = match value {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), scalar(value)))
+            .collect(),
+        _ => {
+            let text = value.as_str().unwrap_or_default();
+            let mut map = Map::new();
+            for (index, part) in text.split(';').map(str::trim).enumerate() {
+                match part.split_once('=') {
+                    Some((key, value)) if index > 0 || known.contains(&key.trim()) => {
+                        map.insert(key.trim().to_lowercase(), json!(value.trim()));
+                    }
+                    _ if index == 0 => {
+                        map.insert(first.into(), json!(part));
+                    }
+                    _ if part.is_empty() => {}
+                    _ => {
+                        return Err(Error::Validation(format!(
+                            "Write \"{part}\" in \"{text}\" as \"key=value\""
+                        )))
+                    }
+                }
+            }
+            map
+        }
+    };
+    if let Some(key) = map
+        .keys()
+        .find(|key| *key != first && !known.contains(&key.as_str()))
+    {
+        return Err(Error::Validation(format!(
+            "Unknown detail \"{key}\". Use {first}, {}",
+            known.join(", ")
+        )));
+    }
+    Ok(map)
+}
+
+pub(crate) fn field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn scalar(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => json!(number.to_string()),
+        other => other.clone(),
+    }
+}
+
+fn commands() -> impl Iterator<Item = &'static Command> {
+    [
+        books::COMMANDS,
+        trade::COMMANDS,
+        stock::COMMANDS,
+        reporting::COMMANDS,
+        tally::COMMANDS,
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn usage(message: impl Into<String>) -> Failure {
+    Failure {
+        message: message.into(),
+        code: 2,
+    }
+}
+
+struct Failure {
+    message: String,
+    code: i32,
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let message = error.to_string();
+        Self {
+            message: if message.contains("UNIQUE constraint failed") {
+                "A record with this name already exists".into()
+            } else {
+                message
+            },
+            code: 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Globals {
+    database: Option<PathBuf>,
+    company: Option<String>,
+    format: Option<String>,
+    output: Option<PathBuf>,
+    dry_run: bool,
+    help: bool,
+}
+
+const FORMATS: &[&str] = &["table", "json", "csv", "html", "xlsx"];
+
+pub fn run(args: &[String]) -> Outcome {
+    let mut globals = Globals::default();
+    let result = execute(args, &mut globals);
+    let json = globals.format() == "json";
+    match result {
+        Ok(stdout) => Outcome {
+            stdout,
+            stderr: String::new(),
+            code: 0,
+        },
+        Err(failure) => Outcome {
+            stdout: Vec::new(),
+            stderr: if json {
+                format!("{}\n", json!({ "error": failure.message }))
+            } else {
+                format!("Error: {}\n", failure.message)
+            },
+            code: failure.code,
+        },
+    }
+}
+
+impl Globals {
+    fn format(&self) -> &str {
+        match (&self.format, &self.output) {
+            (Some(format), _) => format,
+            (None, Some(path)) => path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| FORMATS.contains(extension))
+                .unwrap_or("table"),
+            (None, None) if std::io::stdout().is_terminal() => "table",
+            (None, None) => "json",
+        }
+    }
+}
+
+fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8>, Failure> {
+    let rest = take_globals(args, globals)?;
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    if words.is_empty() || words == ["help"] {
+        return Ok(overview().into_bytes());
+    }
+    if words == ["commands"] {
+        return Ok(pretty(&catalogue()));
+    }
+    let Some((command, used)) = find(&words) else {
+        let group = words[0];
+        let options: Vec<&str> = commands()
+            .map(|c| c.name)
+            .filter(|name| name.split(' ').next() == Some(group))
+            .collect();
+        if globals.help && !options.is_empty() || words.len() == 1 && !options.is_empty() {
+            return Ok(group_help(group).into_bytes());
+        }
+        return Err(usage(if options.is_empty() {
+            format!("There is no command \"{group}\". Run balance-cli help")
+        } else {
+            format!("Choose one of: {}", options.join(", "))
+        }));
+    };
+    if globals.help {
+        return Ok(command_help(command).into_bytes());
+    }
+    let values = parse(command, &rest[used..])?;
+    let database = match &globals.database {
+        Some(path) => path.clone(),
+        None => default_database()?,
+    };
+    let mut store = if globals.database.is_some() && command.name != "database create" {
+        Store::open_existing(&database)?
+    } else {
+        Store::open(&database)?
+    };
+    let output = if command.writes && globals.dry_run {
+        let mut output = rehearse(&store, |copy| {
+            run_command(command, values, copy, &database, globals)
+        })?;
+        if let Output::Value(Value::Object(object)) = &mut output {
+            object.insert("dry_run".into(), json!(true));
+        }
+        output
+    } else {
+        run_command(command, values, &mut store, &database, globals)?
+    };
+    render(output, globals)
+}
+
+fn run_command(
+    command: &Command,
+    values: Map<String, Value>,
+    store: &mut Store,
+    database: &Path,
+    globals: &Globals,
+) -> std::result::Result<Output, Failure> {
+    let mut context = Context {
+        store,
+        database,
+        company: globals
+            .company
+            .clone()
+            .or_else(|| std::env::var("BALANCE_COMPANY").ok()),
+        values,
+        progress: std::io::stderr().is_terminal(),
+    };
+    Ok((command.run)(&mut context)?)
+}
+
+/// Do the work on a temporary copy of the database, leaving the real one as
+/// it is.
+fn rehearse<T>(
+    store: &Store,
+    work: impl FnOnce(&mut Store) -> std::result::Result<T, Failure>,
+) -> std::result::Result<T, Failure> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|e| usage(format!("Cannot name a temporary file: {e}")))?;
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "balance-rehearsal-{:016x}.db",
+        u64::from_le_bytes(random)
+    )));
+    store.backup_to(&scratch.0)?;
+    let mut copy = Store::open_existing(&scratch.0)?;
+    let result = work(&mut copy);
+    drop(copy);
+    result
+}
+
+fn default_database() -> std::result::Result<PathBuf, Failure> {
+    if let Some(path) = std::env::var_os("BALANCE_DATABASE") {
+        return Ok(path.into());
+    }
+    let dirs = directories::ProjectDirs::from("org", "Balance", "Balance")
+        .ok_or_else(|| usage("Cannot find the application data folder. Use --database"))?;
+    std::fs::create_dir_all(dirs.data_local_dir())
+        .map_err(|e| usage(format!("Cannot open the application data folder: {e}")))?;
+    Ok(dirs.data_local_dir().join("balance.db"))
+}
+
+fn take_globals(
+    args: &[String],
+    globals: &mut Globals,
+) -> std::result::Result<Vec<String>, Failure> {
+    let mut rest = Vec::new();
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        let (name, inline) = match word.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
+            _ => (word.as_str(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| args.next().cloned())
+                .ok_or_else(|| usage(format!("{name} needs a value")))
+        };
+        match name {
+            "--database" => globals.database = Some(value()?.into()),
+            "--company" => globals.company = Some(value()?),
+            "--output" => globals.output = Some(value()?.into()),
+            "--format" => {
+                let format = value()?;
+                if !FORMATS.contains(&format.as_str()) {
+                    return Err(usage(format!(
+                        "--format must be one of {}",
+                        FORMATS.join(", ")
+                    )));
+                }
+                globals.format = Some(format);
+            }
+            "--json" => globals.format = Some("json".into()),
+            "--dry-run" => globals.dry_run = true,
+            "--help" | "-h" => globals.help = true,
+            _ => rest.push(word.clone()),
+        }
+    }
+    Ok(rest)
+}
+
+fn find(words: &[&str]) -> Option<(&'static Command, usize)> {
+    commands()
+        .filter_map(|command| {
+            let name: Vec<&str> = command.name.split(' ').collect();
+            words.starts_with(&name).then_some((command, name.len()))
+        })
+        .max_by_key(|(_, length)| *length)
+}
+
+/// Read words such as "--date today" into named values.
+fn parse(command: &Command, words: &[String]) -> std::result::Result<Map<String, Value>, Failure> {
+    let mut given: Vec<(String, Value)> = Vec::new();
+    let mut words = words.iter();
+    let mut plain = false;
+    while let Some(word) = words.next() {
+        if word == "--" && !plain {
+            plain = true;
+            continue;
+        }
+        if let Some(name) = word.strip_prefix("--").filter(|_| !plain) {
+            let (name, inline) = match name.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (name, None),
+            };
+            let spec = spec(command, name)?;
+            let value = if spec.kind == Kind::Flag {
+                json!(true)
+            } else {
+                json!(inline
+                    .or_else(|| words.next().cloned())
+                    .ok_or_else(|| usage(format!("--{name} needs a value")))?)
+            };
+            given.push((name.to_owned(), value));
+        } else {
+            let spec = command
+                .args
+                .iter()
+                .filter(|a| a.bare)
+                .find(|a| a.many || !given.iter().any(|(name, _)| name == a.name))
+                .ok_or_else(|| {
+                    usage(format!(
+                        "\"{word}\" was not expected. Run balance-cli {} --help",
+                        command.name
+                    ))
+                })?;
+            given.push((spec.name.to_owned(), json!(word)));
+        }
+    }
+    let mut values = Map::new();
+    for (name, value) in given {
+        let many = spec(command, &name)?.many;
+        match values.get_mut(&name) {
+            Some(Value::Array(list)) if many => list.push(value),
+            Some(_) => return Err(usage(format!("--{name} can be given only once"))),
+            None if many => {
+                values.insert(name, json!([value]));
+            }
+            None => {
+                values.insert(name, value);
+            }
+        }
+    }
+    check(command, &values)?;
+    Ok(values)
+}
+
+/// Read a JSON object of arguments, as used in a batch.
+fn parse_json(
+    command: &Command,
+    object: &Map<String, Value>,
+) -> std::result::Result<Map<String, Value>, Failure> {
+    let mut values = Map::new();
+    for (name, value) in object {
+        let name = name.replace('_', "-");
+        let spec = spec(command, &name)?;
+        let value = match (spec.many, spec.kind, value) {
+            (_, _, Value::Null) => continue,
+            (true, _, Value::Array(list)) => Value::Array(list.iter().map(scalar).collect()),
+            (true, _, value) => json!([scalar(value)]),
+            (false, Kind::Flag, Value::Bool(_)) => value.clone(),
+            (false, _, Value::String(_) | Value::Number(_)) => scalar(value),
+            _ => return Err(usage(format!("\"{name}\" has the wrong type of value"))),
+        };
+        values.insert(name, value);
+    }
+    check(command, &values)?;
+    Ok(values)
+}
+
+fn spec(command: &Command, name: &str) -> std::result::Result<&'static Arg, Failure> {
+    command.args.iter().find(|a| a.name == name).ok_or_else(|| {
+        usage(format!(
+            "\"{}\" has no option --{name}. Run balance-cli {} --help",
+            command.name, command.name
+        ))
+    })
+}
+
+fn check(command: &Command, values: &Map<String, Value>) -> std::result::Result<(), Failure> {
+    for spec in command.args {
+        let value = values.get(spec.name);
+        if spec.required && value.is_none() {
+            return Err(usage(format!("--{} is required: {}", spec.name, spec.help)));
+        }
+        let Some(text) = value.and_then(Value::as_str) else {
+            continue;
+        };
+        let problem = match spec.kind {
+            Kind::Choice(options) if !options.contains(&text) => {
+                Some(format!("must be one of: {}", options.join(", ")))
+            }
+            Kind::Date if !text.is_empty() => date(text).err().map(|e| e.to_string()),
+            Kind::Amount if !text.is_empty() => amount(text).err().map(|e| e.to_string()),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            return Err(usage(format!("--{}: {problem}", spec.name)));
+        }
+    }
+    Ok(())
+}
+
+fn render(output: Output, globals: &Globals) -> std::result::Result<Vec<u8>, Failure> {
+    let format = globals.format();
+    let bytes = match (&output, format) {
+        (Output::Table(table), "json") => pretty(&table.to_json()),
+        (Output::Table(table), "csv") => table.to_csv()?,
+        (Output::Table(table), "html") => table.to_html().into_bytes(),
+        (Output::Table(table), "xlsx") => table.to_xlsx()?,
+        (Output::Table(table), _) => table.to_text().into_bytes(),
+        (Output::Value(value), "table") => describe(value).into_bytes(),
+        (Output::Value(value), "json") => pretty(value),
+        (Output::Value(_), _) => {
+            return Err(usage(format!(
+                "This command cannot produce {format}. Use json"
+            )))
+        }
+    };
+    if let Some(path) = &globals.output {
+        crate::tables::write_new(path, &bytes)?;
+        return Ok(format!("Saved {}\n", path.display()).into_bytes());
+    }
+    if format == "xlsx" {
+        return Err(usage("Use --output to name the Excel file"));
+    }
+    Ok(bytes)
+}
+
+fn pretty(value: &Value) -> Vec<u8> {
+    format!("{value:#}\n").into_bytes()
+}
+
+/// A JSON result as readable text.
+fn describe(value: &Value) -> String {
+    fn plain(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        }
+    }
+    let Value::Object(object) = value else {
+        return format!("{value:#}\n");
+    };
+    let mut out = String::new();
+    for (key, value) in object {
+        let key = key.replace('_', " ");
+        match value {
+            Value::Null => {}
+            Value::Array(list) => {
+                out += &format!("{key}:\n");
+                for entry in list {
+                    let text = match entry {
+                        Value::Object(fields) => fields
+                            .iter()
+                            .filter(|(_, v)| !v.is_null())
+                            .map(|(k, v)| format!("{}: {}", k.replace('_', " "), plain(v)))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        other => plain(other),
+                    };
+                    out += &format!("  {text}\n");
+                }
+            }
+            Value::String(text) if text.is_empty() => {}
+            other => out += &format!("{key}: {}\n", plain(other)),
+        }
+    }
+    out
+}
+
+fn overview() -> String {
+    let mut out = String::from(
+        "Balance on the command line\n\n\
+         Usage: balance-cli <command> [options]\n\n",
+    );
+    let width = commands().map(|c| c.name.len()).max().unwrap_or(0);
+    let mut group = "";
+    for command in commands() {
+        let first = command.name.split(' ').next().unwrap_or_default();
+        if first != group {
+            if !group.is_empty() {
+                out.push('\n');
+            }
+            group = first;
+        }
+        out += &format!("  {:width$}  {}\n", command.name, command.about);
+    }
+    out + GLOBAL_HELP
+}
+
+const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
+    --company NAME     Company name or id. Not needed when there is only one, or set BALANCE_COMPANY\n  \
+    --database PATH    Another database file, or set BALANCE_DATABASE\n  \
+    --format FORMAT    table, json, csv, html or xlsx. Default: table in a terminal, json otherwise\n  \
+    --output FILE      Save the result to a new file\n  \
+    --dry-run          Try a change on a temporary copy and report the result\n  \
+    --help             Show the options of a command\n\n\
+    \"balance-cli commands\" lists every command and option as JSON.\n\
+    Exit codes: 0 done, 1 refused or failed, 2 wrong usage.\n";
+
+fn group_help(group: &str) -> String {
+    let list: Vec<_> = commands()
+        .filter(|c| c.name.split(' ').next() == Some(group))
+        .collect();
+    let width = list.iter().map(|c| c.name.len()).max().unwrap_or(0);
+    list.iter()
+        .map(|c| format!("  {:width$}  {}\n", c.name, c.about))
+        .collect()
+}
+
+fn command_help(command: &Command) -> String {
+    let mut out = format!("{}\n\nUsage: balance-cli {}", command.about, command.name);
+    for a in command.args.iter().filter(|a| a.bare) {
+        out += &if a.required {
+            format!(" <{}>", a.name)
+        } else {
+            format!(" [{}]", a.name)
+        };
+    }
+    out += " [options]\n\n";
+    let names: Vec<String> = command
+        .args
+        .iter()
+        .map(|a| {
+            if a.kind == Kind::Flag {
+                format!("--{}", a.name)
+            } else {
+                format!("--{} <{}>", a.name, a.kind.label())
+            }
+        })
+        .collect();
+    let width = names.iter().map(String::len).max().unwrap_or(0);
+    for (a, name) in command.args.iter().zip(names) {
+        let mut help = a.help.to_owned();
+        if let Kind::Choice(options) = a.kind {
+            help += &format!(". One of: {}", options.join(", "));
+        }
+        if a.required {
+            help += " (required)";
+        }
+        if a.many {
+            help += " (can be repeated)";
+        }
+        out += &format!("  {name:width$}  {help}\n");
+    }
+    out + GLOBAL_HELP
+}
+
+/// Everything an agent needs to call the commands correctly.
+fn catalogue() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commands": commands().map(|command| json!({
+            "name": command.name,
+            "about": command.about,
+            "writes": command.writes,
+            "options": command.args.iter().map(|a| {
+                let mut option = json!({
+                    "name": a.name,
+                    "type": a.kind.label(),
+                    "help": a.help,
+                    "required": a.required,
+                    "repeatable": a.many,
+                    "positional": a.bare,
+                });
+                if let Kind::Choice(options) = a.kind {
+                    option["choices"] = json!(options);
+                }
+                option
+            }).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "global_options": ["company", "database", "format", "output", "dry-run"],
+    })
+}
+
+/// Run many commands from JSON: either an array or one object per line, each
+/// {"command": "voucher post", "args": {...}}. The whole list is tried on a
+/// copy first, and the books change only when every entry succeeds there.
+fn batch(context: &mut Context<'_>) -> Result<Output> {
+    let bytes = context.file("file")?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::Validation("The batch must be UTF-8 text".into()))?;
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let fail =
+        |e: serde_json::Error| Error::Validation(format!("The batch is not valid JSON: {e}"));
+    let entries: Vec<Value> = if text.starts_with('[') {
+        serde_json::from_str(text).map_err(fail)?
+    } else {
+        serde_json::Deserializer::from_str(text)
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .map_err(fail)?
+    };
+    let mut steps = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let refuse = |message: String| Error::Validation(format!("Entry {}: {message}", index + 1));
+        let name = entry["command"].as_str().unwrap_or_default();
+        let command = commands()
+            .find(|c| c.name == name)
+            .ok_or_else(|| refuse(format!("there is no command \"{name}\"")))?;
+        if !command.writes || command.name == "batch" {
+            return Err(refuse(format!("\"{name}\" cannot be used in a batch")));
+        }
+        let empty = Map::new();
+        let values = parse_json(command, entry["args"].as_object().unwrap_or(&empty))
+            .map_err(|failure| refuse(failure.message))?;
+        let company = entry["company"].as_str().map(str::to_owned);
+        steps.push((command, values, company));
+    }
+    if steps.is_empty() {
+        return Err(Error::Validation("The batch has no entries".into()));
+    }
+    let default = context.company.clone();
+    let database = context.database;
+    let play = |store: &mut Store| -> std::result::Result<Vec<Value>, Failure> {
+        let mut results = Vec::with_capacity(steps.len());
+        for (index, (command, values, company)) in steps.iter().enumerate() {
+            let mut context = Context {
+                store: &mut *store,
+                database,
+                company: company.clone().or_else(|| default.clone()),
+                values: values.clone(),
+                progress: false,
+            };
+            match (command.run)(&mut context) {
+                Ok(Output::Value(value)) => results.push(value),
+                Ok(Output::Table(table)) => results.push(table.to_json()),
+                Err(error) => {
+                    return Err(Error::Validation(format!(
+                        "Entry {}: {}",
+                        index + 1,
+                        Failure::from(error).message
+                    ))
+                    .into())
+                }
+            }
+        }
+        Ok(results)
+    };
+    let refused = |failure: Failure| Error::Validation(failure.message);
+    rehearse(context.store, play)
+        .map_err(|f| Error::Validation(format!("{}. Nothing was changed", f.message)))?;
+    let results = play(context.store).map_err(refused)?;
+    Ok(Output::Value(json!({
+        "message": format!("{} entries done", results.len()),
+        "results": results,
+    })))
+}
+
+/// Standard answer after creating or changing something.
+pub(crate) fn done(id: i64, message: impl Into<String>) -> Result<Output> {
+    Ok(Output::Value(
+        json!({ "id": id, "message": message.into() }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Desk(PathBuf);
+    impl Desk {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("balance-cli-{name}-{}.db", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let desk = Self(path);
+            desk.ok(&["database", "create"]);
+            desk
+        }
+        fn call(&self, args: &[&str]) -> (i32, Value) {
+            let mut all = vec![
+                "--json".to_owned(),
+                "--database".into(),
+                self.0.display().to_string(),
+            ];
+            all.extend(args.iter().map(|text| (*text).to_owned()));
+            let outcome = run(&all);
+            let text = if outcome.code == 0 {
+                String::from_utf8(outcome.stdout).unwrap()
+            } else {
+                outcome.stderr
+            };
+            (
+                outcome.code,
+                serde_json::from_str(&text).unwrap_or(json!(text)),
+            )
+        }
+        fn ok(&self, args: &[&str]) -> Value {
+            let (code, value) = self.call(args);
+            assert_eq!(code, 0, "{args:?}: {value}");
+            value
+        }
+        fn refused(&self, args: &[&str], code: i32, words: &str) {
+            let (actual, value) = self.call(args);
+            assert_eq!(actual, code, "{args:?}: {value}");
+            assert!(value["error"].as_str().unwrap().contains(words), "{value}");
+        }
+        fn traders(&self) {
+            for command in [
+                &["company", "create", "Traders"][..],
+                &[
+                    "company",
+                    "update",
+                    "--year-start",
+                    "2026-04-01",
+                    "--books-start",
+                    "2026-04-01",
+                ],
+                &[
+                    "ledger",
+                    "create",
+                    "Bank",
+                    "--under",
+                    "Bank Accounts",
+                    "--opening",
+                    "1000",
+                ],
+                &[
+                    "ledger",
+                    "create",
+                    "Capital",
+                    "--under",
+                    "Capital Account",
+                    "--opening",
+                    "2000 Cr",
+                ],
+                &["ledger", "create", "Sales", "--under", "Sales Accounts"],
+                &[
+                    "ledger",
+                    "create",
+                    "Purchases",
+                    "--under",
+                    "Purchase Accounts",
+                ],
+                &["ledger", "create", "Asha", "--under", "Sundry Debtors"],
+                &["ledger", "create", "Metro", "--under", "Sundry Creditors"],
+                &["ledger", "create", "Rent", "--under", "Indirect Expenses"],
+                &["unit", "create", "Nos"],
+                &[
+                    "item",
+                    "create",
+                    "Bolt",
+                    "--unit",
+                    "Nos",
+                    "--opening-qty",
+                    "100",
+                    "--opening-value",
+                    "1000",
+                ],
+            ] {
+                self.ok(command);
+            }
+        }
+        fn row(&self, args: &[&str], key: &str, name: &str) -> Value {
+            self.ok(args)["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row[key] == name)
+                .unwrap_or_else(|| panic!("{name} is missing"))
+                .clone()
+        }
+    }
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_month_of_trading_reaches_the_statements() {
+        let desk = Desk::new("month");
+        desk.traders();
+        desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "purchase",
+            "--party",
+            "Metro",
+            "--date",
+            "2026-04-05",
+            "--line",
+            "Bolt; qty=100; rate=12",
+        ]);
+        let sale = desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "sale",
+            "--party",
+            "asha",
+            "--date",
+            "2026-04-10",
+            "--number",
+            "INV-009",
+            "--line",
+            "Bolt; qty=50; rate=20; discount=10%",
+        ]);
+        assert_eq!(sale["total"], "900.00");
+        desk.ok(&[
+            "invoice",
+            "settle",
+            "INV-009",
+            "--bank",
+            "Bank",
+            "--amount",
+            "400",
+            "--date",
+            "2026-04-20",
+        ]);
+        let rent = desk.ok(&[
+            "voucher",
+            "post",
+            "--type",
+            "payment",
+            "--date",
+            "2026-04-30",
+            "--debit",
+            "Rent=250",
+            "--credit",
+            "Bank=250",
+        ]);
+        let april = ["--from", "2026-04-01", "--to", "2026-04-30"];
+        let profit = |name| {
+            desk.row(
+                &[&["report", "profit-loss"][..], &april].concat(),
+                "particulars",
+                name,
+            )
+        };
+        // 150 left at an average of 11.00.
+        assert_eq!(profit("Closing stock")["amount"], "1650.00");
+        assert_eq!(profit("Gross profit")["amount"], "350.00");
+        assert_eq!(profit("Net profit")["amount"], "100.00");
+        let sheet = |name| {
+            desk.row(
+                &["report", "balance-sheet", "--as-of", "2026-04-30"],
+                "particulars",
+                name,
+            )
+        };
+        assert_eq!(sheet("Assets"), {
+            let mut funds = sheet("Liabilities");
+            funds["particulars"] = json!("Assets");
+            funds
+        });
+        assert_eq!(sheet("Assets")["amount"], "3300.00");
+        // The next year brings the profit forward.
+        let next = |name| {
+            desk.row(
+                &["report", "balance-sheet", "--as-of", "2027-04-30"],
+                "particulars",
+                name,
+            )
+        };
+        assert_eq!(next("Earlier years")["amount"], "100.00");
+        assert_eq!(next("Current year")["amount"], "0.00");
+        let stock = desk.row(&[&["report", "stock"][..], &april].concat(), "item", "Bolt");
+        assert_eq!(
+            (
+                &stock["opening"],
+                &stock["inward"],
+                &stock["outward"],
+                &stock["closing"]
+            ),
+            (&json!("100"), &json!("100"), &json!("50"), &json!("150"))
+        );
+        let due = desk.row(
+            &["report", "outstanding", "--as-of", "2026-04-30"],
+            "party",
+            "Asha",
+        );
+        assert_eq!(
+            (&due["bill"], &due["receivable"]),
+            (&json!("INV-009"), &json!("500.00"))
+        );
+        let id = rent["id"].to_string();
+        desk.ok(&[
+            "voucher",
+            "reverse",
+            &id,
+            "--reason",
+            "Entered twice",
+            "--date",
+            "2026-04-30",
+        ]);
+        assert_eq!(profit("Net profit")["amount"], "350.00");
+    }
+
+    #[test]
+    fn mistakes_change_nothing_and_explain_themselves() {
+        let desk = Desk::new("mistakes");
+        desk.refused(&["ledger", "list"], 1, "company create");
+        desk.traders();
+        desk.refused(
+            &["ledger", "create", "Rent", "--under", "Indirect Expenses"],
+            1,
+            "already exists",
+        );
+        desk.refused(
+            &[
+                "voucher", "post", "--type", "payment", "--debit", "Rnt=5", "--credit", "Bank=5",
+            ],
+            1,
+            "Did you mean Rent?",
+        );
+        desk.refused(
+            &[
+                "voucher", "post", "--type", "payment", "--debit", "Rent=5", "--credit", "Bank=4",
+            ],
+            1,
+            "differ by 1.00",
+        );
+        desk.refused(&["voucher", "post", "--type", "gift"], 2, "must be one of");
+        desk.refused(
+            &["voucher", "post", "--typ", "payment"],
+            2,
+            "no option --typ",
+        );
+        desk.refused(&["voucher", "post"], 2, "--type is required");
+        desk.refused(&["query", "DELETE FROM vouchers"], 1, "read data");
+        desk.refused(&["ledger", "list", "--as-of", "2026-02-30"], 2, "--as-of");
+        desk.refused(
+            &[
+                "invoice",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                "Asha",
+                "--line",
+                "Bolt; qty=1; rat=5",
+            ],
+            1,
+            "Unknown detail \"rat\"",
+        );
+        let count =
+            || desk.ok(&["query", "SELECT COUNT(*) AS n FROM vouchers"])["rows"][0]["n"].clone();
+        let before = count();
+        let tried = desk.ok(&[
+            "voucher",
+            "post",
+            "--dry-run",
+            "--type",
+            "payment",
+            "--debit",
+            "Rent=5",
+            "--credit",
+            "Bank=5",
+        ]);
+        assert_eq!(tried["dry_run"], true);
+        assert_eq!(count(), before);
+        let path = desk.0.with_extension("jsonl");
+        let entry = |ledger: &str| json!({"command": "voucher post", "args": {"type": "payment", "debit": [format!("{ledger}=5")], "credit": "Bank=5"}});
+        std::fs::write(&path, format!("{}\n{}\n", entry("Rent"), entry("Tea"))).unwrap();
+        desk.refused(
+            &["batch", &path.display().to_string()],
+            1,
+            "Entry 2: There is no ledger named \"Tea\"",
+        );
+        assert_eq!(count(), before);
+        std::fs::write(&path, json!([entry("Rent"), entry("Rent")]).to_string()).unwrap();
+        assert_eq!(
+            desk.ok(&["batch", &path.display().to_string()])["results"][1]["number"],
+            "2"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tally_exports_migrate_with_every_balance_checked() {
+        let desk = Desk::new("tally");
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tally");
+        let mut args = vec![
+            "tally".to_owned(),
+            "migrate".into(),
+            "--name".into(),
+            "Copied".into(),
+            "--books-from".into(),
+            "2026-04-01".into(),
+        ];
+        for name in [
+            "companies",
+            "all_masters",
+            "voucher_register",
+            "ledger_closings",
+            "stock_closings",
+        ] {
+            args.extend([
+                "--file".into(),
+                folder.join(format!("{name}.xml")).display().to_string(),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let result = desk.ok(&args);
+        assert_eq!(
+            (&result["refused"], &result["balances_different"]),
+            (&json!(0), &json!(0))
+        );
+        assert_eq!(result["balances_checked"], 20);
+        // Tally's trial balance for the same company.
+        let sheet = |name| {
+            desk.row(
+                &["report", "balance-sheet", "--as-of", "2026-12-24"],
+                "particulars",
+                name,
+            )["amount"]
+                .clone()
+        };
+        assert_eq!(sheet("Current Assets"), "541747.00");
+        assert_eq!(sheet("Closing stock"), "10900.00");
+        assert_eq!(sheet("Difference in opening balances"), "-15000.00");
+    }
+
+    #[test]
+    fn the_command_list_is_consistent() {
+        let mut names: Vec<_> = commands().map(|c| c.name).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total);
+        for command in commands() {
+            assert!(!command.about.ends_with('.'), "{}", command.name);
+            let globals = [
+                "company", "database", "format", "output", "dry-run", "json", "help",
+            ];
+            for option in command.args {
+                assert!(
+                    !globals.contains(&option.name),
+                    "{} {}",
+                    command.name,
+                    option.name
+                );
+            }
+            assert!(command_help(command).contains(command.about));
+        }
+        assert_eq!(catalogue()["commands"].as_array().unwrap().len(), total);
+    }
+}

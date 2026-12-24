@@ -153,6 +153,122 @@ impl ReportTable {
         }
     }
 
+    /// Rows as objects keyed by column name. Amounts and quantities are exact
+    /// decimal strings.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::{json, Map, Value};
+        let keys: Vec<String> = self
+            .columns
+            .iter()
+            .map(|column| column.name.to_lowercase().replace([' ', '-', '/'], "_"))
+            .collect();
+        let rows: Vec<Value> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let mut object = Map::new();
+                for ((key, column), cell) in keys.iter().zip(&self.columns).zip(&row.cells) {
+                    let value = match (cell, column.kind) {
+                        (Cell::Empty, _) => Value::Null,
+                        (Cell::Text(text), _) => json!(text),
+                        (Cell::Number(n), ColumnKind::Count) => json!(*n as i64),
+                        (Cell::Number(n), ColumnKind::Money) => json!(plain(*n, 2)),
+                        (Cell::Number(n), _) => json!(trim_zeros(plain(*n, 3))),
+                    };
+                    object.insert(key.clone(), value);
+                }
+                if let Some(id) = row.key {
+                    object.insert("id".into(), json!(id));
+                }
+                if row.indent > 0 {
+                    object.insert("level".into(), json!(row.indent));
+                }
+                match row.style {
+                    RowStyle::Normal => {}
+                    RowStyle::Group => {
+                        object.insert("row".into(), json!("group"));
+                    }
+                    RowStyle::Total => {
+                        object.insert("row".into(), json!("total"));
+                    }
+                }
+                Value::Object(object)
+            })
+            .collect();
+        json!({
+            "title": self.title,
+            "company": self.company,
+            "subtitle": self.subtitle,
+            "rows": rows,
+            "notes": self.notes,
+        })
+    }
+    /// Aligned plain text for a terminal.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for heading in [&self.company, &self.title, &self.subtitle] {
+            if !heading.is_empty() {
+                out += heading;
+                out.push('\n');
+            }
+        }
+        let cells: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                (0..self.columns.len())
+                    .map(|i| {
+                        let pad = if i == 0 {
+                            usize::from(row.indent) * 2
+                        } else {
+                            0
+                        };
+                        " ".repeat(pad) + &self.cell_text(row, i).replace(['\n', '\r'], " ")
+                    })
+                    .collect()
+            })
+            .collect();
+        let widths: Vec<usize> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                cells
+                    .iter()
+                    .map(|row| row[i].chars().count())
+                    .fold(column.name.chars().count(), usize::max)
+            })
+            .collect();
+        let mut line = |values: Vec<&str>| {
+            let mut text = String::new();
+            for (i, value) in values.into_iter().enumerate() {
+                let pad = " ".repeat(widths[i] - value.chars().count());
+                if i > 0 {
+                    text += "  ";
+                }
+                if matches!(self.columns[i].kind, ColumnKind::Text | ColumnKind::Date) {
+                    text += value;
+                    text += &pad;
+                } else {
+                    text += &pad;
+                    text += value;
+                }
+            }
+            out += text.trim_end();
+            out.push('\n');
+        };
+        line(self.columns.iter().map(|c| c.name.as_str()).collect());
+        let rules: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+        line(rules.iter().map(String::as_str).collect());
+        for row in &cells {
+            line(row.iter().map(String::as_str).collect());
+        }
+        for note in &self.notes {
+            out += note;
+            out.push('\n');
+        }
+        out
+    }
     pub fn to_csv(&self) -> Result<Vec<u8>> {
         let fail = |e: csv::Error| Error::Validation(format!("Cannot prepare CSV: {e}"));
         let mut csv = csv::WriterBuilder::new()

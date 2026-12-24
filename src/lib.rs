@@ -16,6 +16,7 @@ pub mod bill_splits;
 pub mod budgets;
 pub mod cancelled_vouchers;
 pub mod cash_flow;
+pub mod cli;
 pub mod company;
 pub mod contacts;
 pub mod costs;
@@ -50,6 +51,7 @@ pub mod receipt_reconciliation;
 pub mod recurring;
 pub mod reorder;
 pub mod report_export;
+pub mod reports;
 pub mod reversals;
 pub mod settlement_discounts;
 pub mod stock_allocation;
@@ -90,6 +92,7 @@ impl From<rusqlite::Error> for Error {
         Self::Database(error)
     }
 }
+pub use inventory::{format_quantity, parse_quantity, InvoiceKind};
 pub use migration::TallyData;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -1535,6 +1538,35 @@ impl Store {
         }
         vouchers.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
         Ok(vouchers)
+    }
+    /// One voucher, if the company has it.
+    pub fn voucher(&self, company: i64, id: i64) -> Result<Option<Voucher>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<(String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT date, narration, kind, reference FROM vouchers
+                 WHERE company_id = ?1 AND id = ?2",
+                params![company, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((date, narration, kind, reference)) = row else {
+            return Ok(None);
+        };
+        let mut statement = self.conn.prepare_cached(
+            "SELECT ledger_id, amount, is_party FROM postings WHERE voucher_id = ?1 ORDER BY id",
+        )?;
+        let (postings, party_lines) = read_voucher_postings(&mut statement.query([id])?)?;
+        Ok(Some(Voucher {
+            id,
+            kind: VoucherKind::parse(&kind)?,
+            reference,
+            date,
+            narration,
+            postings,
+            party_lines,
+        }))
     }
     /// Search voucher history in an inclusive date range.
     pub fn day_book(

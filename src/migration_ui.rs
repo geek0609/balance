@@ -667,7 +667,7 @@ impl App {
                 );
                 for c in &checks {
                     let show = |value: i64| -> Cell {
-                        if c.kind == "Ledger" {
+                        if c.kind != "Stock" {
                             let side = if value < 0 { "Cr" } else { "Dr" };
                             format!(
                                 "{} {side}",

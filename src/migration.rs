@@ -70,7 +70,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS migration_exceptions_run ON migration_exceptions(run_id);
         CREATE TABLE IF NOT EXISTS migration_checks(
             run_id INTEGER NOT NULL REFERENCES migration_runs(id),
-            kind TEXT NOT NULL CHECK(kind IN ('Ledger', 'Stock')),
+            kind TEXT NOT NULL CHECK(kind IN ('Ledger', 'Stock', 'Stock value')),
             name TEXT NOT NULL,
             tally INTEGER NOT NULL,
             books INTEGER NOT NULL,
@@ -2310,7 +2310,11 @@ impl Run<'_, '_> {
                 books,
             });
         }
-        for (name, quantity, _) in &self.data.stock_closings {
+        let last = self.data.vouchers.iter().map(|v| v.date.as_str()).max();
+        let worth = self
+            .store
+            .stock_worth(company, last.unwrap_or(&self.opening_date))?;
+        for (name, quantity, value) in &self.data.stock_closings {
             let Some((id, unit)) = self.books.items.get(&key(name)) else {
                 continue;
             };
@@ -2326,6 +2330,26 @@ impl Run<'_, '_> {
                 tally: self.quantity(unit, quantity)?,
                 books,
             });
+            let average = self
+                .data
+                .items
+                .iter()
+                .find(|item| item.name == *name)
+                .is_none_or(|item| {
+                    item.valuation.is_empty() || item.valuation.eq_ignore_ascii_case("Avg. Cost")
+                });
+            if average && *value != 0 {
+                rows.push(MigrationCheck {
+                    kind: "Stock value".into(),
+                    name: name.clone(),
+                    tally: *value,
+                    books: worth
+                        .get(id)
+                        .and_then(|item| item.value)
+                        .and_then(|value| i64::try_from(value).ok())
+                        .unwrap_or(0),
+                });
+            }
         }
         Ok(rows)
     }
