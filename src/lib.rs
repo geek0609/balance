@@ -104,7 +104,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 137;
+const SCHEMA_VERSION: i64 = 138;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -339,6 +339,8 @@ pub fn format_amount(value: i64) -> String {
 pub struct Store {
     conn: Connection,
     session: access::Session,
+    /// The GST registration work is done under, when one is chosen.
+    registration: std::cell::Cell<Option<i64>>,
 }
 fn snapshot_to(conn: &Connection, destination: &Path) -> Result<()> {
     if !destination.is_absolute() {
@@ -622,6 +624,7 @@ impl Store {
         .chain(group_companies::TABLES)
         .chain(tds_returns::TABLES)
         .chain(supplier_dues::TABLES)
+        .chain(gst::REGISTRATION_TABLES)
         {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -1269,6 +1272,7 @@ impl Store {
                 (135, group_companies::migrate),
                 (136, tds_returns::migrate),
                 (137, supplier_dues::migrate),
+                (138, gst::migrate_registrations),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1281,7 +1285,11 @@ impl Store {
             access::record_changes(&tx)?;
             tx.commit()?;
         }
-        Ok(Self { conn, session })
+        Ok(Self {
+            conn,
+            session,
+            registration: Default::default(),
+        })
     }
     pub fn create_company(&self, name: &str) -> Result<i64> {
         let name = required(name, "Company name")?;

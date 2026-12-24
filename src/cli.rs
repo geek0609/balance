@@ -407,6 +407,7 @@ struct Globals {
     dry_run: bool,
     with_held: bool,
     scenario: Option<String>,
+    registration: Option<String>,
     help: bool,
 }
 
@@ -545,6 +546,11 @@ fn run_command(
 ) -> std::result::Result<Output, Failure> {
     let mut context = Context::new(store, database, globals.company(), values);
     context.progress = std::io::stderr().is_terminal();
+    if let Some(name) = &globals.registration {
+        let company = context.company()?;
+        let id = context.store.find_gst_registration(company, name)?;
+        context.store.use_gst_registration(Some((company, id)))?;
+    }
     Ok((command.run)(&mut context)?)
 }
 
@@ -570,6 +576,7 @@ fn rehearse<T>(
     store.backup_to(&scratch.0)?;
     let mut copy = Store::open_existing(&scratch.0)?;
     copy.resume(store.signed_in());
+    copy.follow_registration(store)?;
     let result = work(&mut copy);
     drop(copy);
     result
@@ -622,6 +629,7 @@ fn take_globals(
             "--dry-run" => globals.dry_run = true,
             "--with-held" => globals.with_held = true,
             "--scenario" => globals.scenario = Some(value()?),
+            "--gst-registration" => globals.registration = Some(value()?),
             "--help" | "-h" => globals.help = true,
             _ => rest.push(word.clone()),
         }
@@ -860,6 +868,7 @@ const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
     --dry-run          Try a change on a temporary copy and report the result\n  \
     --with-held        Show a report as if held vouchers were posted. See held list\n  \
     --scenario NAME    The same with only the held vouchers of a scenario. See scenario save\n  \
+    --gst-registration NAME  Work under another GSTIN of the company. See gst registrations\n  \
     --help             Show the options of a command\n\n\
     \"balance-cli commands\" lists every command and option as JSON.\n\
     Exit codes: 0 done, 1 refused or failed, 2 wrong usage.\n";
@@ -935,7 +944,7 @@ fn catalogue() -> Value {
                 option
             }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held", "scenario"],
+        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held", "scenario", "gst-registration"],
     })
 }
 
@@ -4049,6 +4058,100 @@ mod tests {
     }
 
     #[test]
+    fn every_gstin_has_its_own_returns() {
+        let desk = gst_company("gstins");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let rows = |line: &str| run(line)["rows"].as_array().unwrap().clone();
+        run("gst set-registration Mumbai --gstin 27AAGCB7383J1Z8 --address \"9 Marine Drive, Mumbai\" --pincode 400020");
+        desk.refused(
+            &[
+                "gst",
+                "set-registration",
+                "Delhi",
+                "--gstin",
+                "07AAGCB7383J1Z4",
+            ],
+            1,
+            "not valid",
+        );
+        run("ledger create Bank --under \"Bank Accounts\"");
+        let bill = |number: &str, more: &str| {
+            run(&format!("invoice create --kind sale --party \"Mumbai Co\" --number {number} --date 2026-06-05 --line \"Lamp; qty=2; rate=500\" {more}"));
+        };
+        bill("K1", "");
+        bill("M1", "--gst-registration mumbai");
+        bill("M2", "--gst-registration 27AAGCB7383J1Z8");
+        run("invoice return --invoice M2 --number N1 --date 2026-06-20 --reason Broken --line \"Lamp; qty=1\"");
+        let total = |more: &str, column: &str| {
+            let rows = rows(&format!("gst gstr1 --month 2026-06 --show hsn {more}"));
+            rows.last().unwrap()[column]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        };
+        // From Karnataka it is interstate, from Mumbai it is not.
+        assert_eq!([total("", "igst"), total("", "cgst")], ["180.00", "0.00"]);
+        let mumbai = "--gst-registration Mumbai";
+        assert_eq!(
+            [
+                total(mumbai, "taxable_value"),
+                total(mumbai, "igst"),
+                total(mumbai, "cgst")
+            ],
+            ["1500.00", "0.00", "135.00"]
+        );
+        let file = run(&format!("gst gstr1-file --month 2026-06 {mumbai}"));
+        assert_eq!(file["gstin"], "27AAGCB7383J1Z8");
+        let page = run("invoice print M1 --format html");
+        let page = page.as_str().unwrap();
+        assert!(
+            page.contains("27AAGCB7383J1Z8") && page.contains("Marine Drive"),
+            "{page}"
+        );
+
+        // Both months can be filed, and each GSTIN pays its own tax.
+        for more in ["", mumbai] {
+            run(&format!(
+                "gst filed --return gstr1 --month 2026-06 --arn A1 --date 2026-07-10 {more}"
+            ));
+            run(&format!(
+                "gst pay --month 2026-06 --bank Bank --challan 77 --date 2026-07-18 {more}"
+            ));
+        }
+        assert_eq!(rows("gst filings").len(), 1);
+        assert_eq!(rows("gst registrations")[1]["vouchers"], 4);
+        for ledger in ["IGST", "\"Output CGST\"", "SGST"] {
+            let rows = rows(&format!("report ledger {ledger} --to 2026-07-31"));
+            assert_eq!(rows.last().unwrap()["balance"], "0.00", "{ledger}");
+        }
+        desk.refused(&["gst", "remove-registration", "Mumbai"], 1, "so it stays");
+        // A change keeps the GSTIN and its kind of tax.
+        run("invoice update M1 --line \"Lamp; qty=3; rate=500\"");
+        assert_eq!(total(mumbai, "cgst"), "180.00");
+        desk.refused(
+            &[
+                "invoice",
+                "update",
+                "M1",
+                "--narration",
+                "x",
+                "--gst-registration",
+                "main",
+            ],
+            1,
+            "another GSTIN",
+        );
+        let due = rows("report due-dates --from 2026-06-01 --to 2026-07-30 --all");
+        assert!(
+            due.iter().any(|row| row["for"] == "June 2026, Mumbai"),
+            "{due:?}"
+        );
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();
@@ -4065,6 +4168,7 @@ mod tests {
                 "dry-run",
                 "with-held",
                 "scenario",
+                "gst-registration",
                 "json",
                 "help",
             ];

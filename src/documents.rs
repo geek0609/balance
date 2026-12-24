@@ -657,7 +657,7 @@ impl Store {
             .ok_or_else(|| Error::Validation("Invoice not found in the selected company".into()))?;
         let draft = self.invoice_draft(company_id, invoice_id)?;
         let profile = self.ledger_profile(company_id, draft.party_ledger_id)?;
-        let business = self.company_profile(company_id)?;
+        let business = self.voucher_profile(company_id, invoice.voucher_id)?;
         let mut html = printable_html("Invoice record");
         let _ = write!(html, "<h1>{}</h1><p>", escape(&company.name));
         for value in [

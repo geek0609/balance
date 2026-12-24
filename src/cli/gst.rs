@@ -1,7 +1,10 @@
 //! GST rates, returns, e-invoices and e-way bills.
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, FROM, TO};
 use crate::{
-    gst::{parse_percent, GstPayment, Rate, RateOwner, Return, Section, TaxTotals, Transport},
+    gst::{
+        parse_percent, GstPayment, Rate, RateOwner, Registration, Return, Section, TaxTotals,
+        Transport,
+    },
     reports::Period,
     Error, Result, VoucherKind,
 };
@@ -69,6 +72,50 @@ pub(super) const COMMANDS: &[Command] = &[
             ),
         ],
         run: set_rate,
+    },
+    Command {
+        name: "gst registrations",
+        about: "GSTINs of the company. Choose one for any command with --gst-registration",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.gst_registrations_table(company)?))
+        },
+    },
+    Command {
+        name: "gst set-registration",
+        about: "Add another GSTIN of the company, or change it. Each has its own invoices, returns and payments",
+        writes: true,
+        args: &[
+            arg("name", Name, "Name such as Karnataka").must().bare(),
+            arg("gstin", Text, "GSTIN. Needed for a new one"),
+            arg("address", Text, "Address its invoices show. Defaults to the company's"),
+            arg("pincode", Text, "Postal code"),
+            arg("type", Choice(&["Regular", "Composition"]), "Defaults to Regular"),
+            arg("opening-igst", Amount, "IGST credit when the books were opened, out of the ledger's balance"),
+            arg("opening-cgst", Amount, "The same for CGST"),
+            arg("opening-sgst", Amount, "The same for SGST"),
+            arg("opening-cess", Amount, "The same for cess"),
+        ],
+        run: set_registration,
+    },
+    Command {
+        name: "gst remove-registration",
+        about: "Remove a GSTIN no voucher uses",
+        writes: true,
+        args: &[arg("name", Name, "Registration").must().bare()],
+        run: |c| {
+            let company = c.company()?;
+            let id = c.store.find_gst_registration(company, c.text("name"))?;
+            if id == crate::gst::MAIN {
+                return Err(Error::Validation(
+                    "This is the company's own registration".into(),
+                ));
+            }
+            c.store.remove_gst_registration(company, id)?;
+            done(id, "Registration removed")
+        },
     },
     Command {
         name: "gst gstr1",
@@ -715,6 +762,46 @@ pub(super) fn read_rate(
     };
     rate.check()?;
     Ok(Some(rate))
+}
+
+fn set_registration(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let name = c.text("name").trim().to_owned();
+    let mut r = c
+        .store
+        .gst_registrations(company)?
+        .into_iter()
+        .find(|r| r.name.eq_ignore_ascii_case(&name))
+        .unwrap_or_else(|| Registration {
+            name,
+            kind: "Regular".into(),
+            ..Registration::default()
+        });
+    if let Some(gstin) = c.given("gstin") {
+        gstin.clone_into(&mut r.gstin);
+        r.state.clear();
+    }
+    for (name, value) in [
+        ("address", &mut r.address),
+        ("pincode", &mut r.postal_code),
+        ("type", &mut r.kind),
+    ] {
+        if let Some(text) = c.given(name) {
+            text.clone_into(value);
+        }
+    }
+    for (name, value) in [
+        ("opening-igst", &mut r.opening.igst),
+        ("opening-cgst", &mut r.opening.cgst),
+        ("opening-sgst", &mut r.opening.sgst),
+        ("opening-cess", &mut r.opening.cess),
+    ] {
+        if let Some(amount) = c.amount(name)? {
+            *value = amount;
+        }
+    }
+    let id = c.store.set_gst_registration(company, &r)?;
+    done(id, format!("Registration {} saved", r.name))
 }
 
 fn set_rate(c: &mut Context<'_>) -> Result<Output> {

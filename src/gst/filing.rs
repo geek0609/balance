@@ -26,7 +26,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             filed_on TEXT NOT NULL,
             arn TEXT NOT NULL,
             contents TEXT NOT NULL,
-            UNIQUE(company_id, kind, from_date)
+            registration_id INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(company_id, registration_id, kind, from_date)
         );
         CREATE TABLE IF NOT EXISTS gst_filed_rows(
             id INTEGER PRIMARY KEY,
@@ -231,9 +232,9 @@ impl Store {
     pub fn gst_filings(&self, company: i64) -> Result<Vec<Filing>> {
         let mut statement = self.conn.prepare_cached(
             "SELECT id, kind, from_date, to_date, filed_on, arn FROM gst_filings
-             WHERE company_id = ?1 ORDER BY kind, from_date",
+             WHERE company_id = ?1 AND registration_id = ?2 ORDER BY kind, from_date",
         )?;
-        let rows = statement.query_map([company], |r| {
+        let rows = statement.query_map([company, self.current_registration()], |r| {
             Ok(Filing {
                 id: r.get(0)?,
                 kind: r.get(1)?,
@@ -249,7 +250,7 @@ impl Store {
     pub fn gst_filings_table(&self, company: i64) -> Result<ReportTable> {
         let mut table = ReportTable::new(
             "Filed GST returns",
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             "",
             &[
                 ("Return", Column::Text),
@@ -298,8 +299,15 @@ impl Store {
             .conn
             .query_row(
                 "SELECT contents FROM gst_filings
-                 WHERE company_id = ?1 AND kind = ?2 AND from_date = ?3 AND to_date = ?4",
-                params![company, kind.name(), period.from, period.to],
+                 WHERE company_id = ?1 AND kind = ?2 AND from_date = ?3 AND to_date = ?4
+                   AND registration_id = ?5",
+                params![
+                    company,
+                    kind.name(),
+                    period.from,
+                    period.to,
+                    self.current_registration()
+                ],
                 |r| r.get(0),
             )
             .optional()?;
@@ -316,10 +324,10 @@ impl Store {
     fn filed_rows(&self, company: i64) -> Result<BTreeMap<String, Listed>> {
         let mut statement = self.conn.prepare_cached(
             "SELECT r.key, r.section, r.party, r.value FROM gst_filed_rows r
-             JOIN gst_filings f ON f.id = r.filing_id WHERE f.company_id = ?1
+             JOIN gst_filings f ON f.id = r.filing_id WHERE f.company_id = ?1 AND f.registration_id = ?2
              ORDER BY f.from_date, r.id",
         )?;
-        let mut rows = statement.query([company])?;
+        let mut rows = statement.query([company, self.current_registration()])?;
         let mut filed = BTreeMap::new();
         while let Some(r) = rows.next()? {
             let text: String = r.get(3)?;
@@ -457,10 +465,11 @@ impl Store {
             }
             Return::Gstr3b => self.gstr3b(company, period)?.saved(),
         };
+        let registration = self.current_registration();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO gst_filings(company_id, kind, from_date, to_date, filed_on, arn, contents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO gst_filings(company_id, kind, from_date, to_date, filed_on, arn, contents, registration_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 company,
                 kind.name(),
@@ -468,7 +477,8 @@ impl Store {
                 period.to,
                 filed_on,
                 arn,
-                contents.to_string()
+                contents.to_string(),
+                registration
             ],
         )?;
         let id = tx.last_insert_rowid();

@@ -105,10 +105,11 @@ impl Store {
              FROM gst_credit_changes c JOIN vouchers v ON v.id = c.voucher_id
              WHERE c.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
                AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = v.id)
+               AND COALESCE((SELECT registration_id FROM voucher_registrations WHERE voucher_id = v.id), 0) = ?4
              GROUP BY c.kind",
         )?;
         let mut changes = CreditChanges::default();
-        let mut rows = statement.query(params![company, from, to])?;
+        let mut rows = statement.query(params![company, from, to, self.current_registration()])?;
         while let Some(r) = rows.next()? {
             let slot = match r.get::<_, String>(0)?.as_str() {
                 "rules" => &mut changes.rules,
@@ -188,8 +189,9 @@ impl Store {
                 "SELECT v.id, v.reference FROM gst_payments p JOIN vouchers v ON v.id = p.voucher_id
                  WHERE p.company_id = ?1 AND p.from_date <= ?3 AND p.to_date >= ?2
                    AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = v.id)
+                   AND COALESCE((SELECT registration_id FROM voucher_registrations WHERE voucher_id = v.id), 0) = ?4
                  LIMIT 1",
-                params![company, period.from, period.to],
+                params![company, period.from, period.to, self.current_registration()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
@@ -249,9 +251,13 @@ impl Store {
                         .conn
                         .prepare_cached(
                             "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
-                             WHERE p.ledger_id = ?1 AND v.date <= ?2",
+                             WHERE p.ledger_id = ?1 AND v.date <= ?2
+                               AND COALESCE((SELECT registration_id FROM voucher_registrations WHERE voucher_id = v.id), 0) = ?3",
                         )?
-                        .query_row(params![ledger, p.period.to], |r| r.get(0))?;
+                        .query_row(
+                            params![ledger, p.period.to, self.current_registration()],
+                            |r| r.get(0),
+                        )?;
                     let take = (-balance * side).clamp(0, left);
                     *postings.entry(ledger).or_default() += take * side;
                     left -= take;

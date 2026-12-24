@@ -48,7 +48,7 @@ impl Store {
     /// The bill on a till roll 80 mm wide.
     pub fn receipt_html(&self, company: i64, voucher: i64) -> Result<String> {
         let s = self.gst_supply(company, voucher)?;
-        let business = self.company_profile(company)?;
+        let business = self.voucher_profile(company, voucher)?;
         let name = self.company_name(company)?;
         let setup = self.print_setup(company)?;
         let mut h = format!(
@@ -118,7 +118,7 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
     /// The document as a page ready to print or save as PDF.
     pub fn tax_document_html(&self, company: i64, voucher: i64) -> Result<String> {
         let s = self.gst_supply(company, voucher)?;
-        let business = self.company_profile(company)?;
+        let business = self.voucher_profile(company, voucher)?;
         let name = self.company_name(company)?;
         let setup = self.print_setup(company)?;
         let details = self.voucher_details(company, voucher)?;

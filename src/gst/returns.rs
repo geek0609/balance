@@ -1383,16 +1383,17 @@ impl Store {
         supplies.extend(changes.late);
         let mut stmt = self.conn.prepare_cached(
             "SELECT voucher_type, reference FROM cancelled_vouchers
-             WHERE company_id = ?1 AND date BETWEEN ?2 AND ?3 AND reference != ''",
+             WHERE company_id = ?1 AND date BETWEEN ?2 AND ?3 AND reference != '' AND registration_id = ?4",
         )?;
         let cancelled = stmt
-            .query_map(rusqlite::params![company, period.from, period.to], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
+            .query_map(
+                rusqlite::params![company, period.from, period.to, self.current_registration()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Gstr1 {
-            company: self.company_name(company)?,
-            gstin: self.company_profile(company)?.tax_id.trim().to_uppercase(),
+            company: self.gst_name(company)?,
+            gstin: self.gst_profile(company)?.tax_id.trim().to_uppercase(),
             period: period.clone(),
             supplies,
             cancelled,
@@ -1404,12 +1405,12 @@ impl Store {
 
     pub fn gstr3b(&self, company: i64, period: &Period) -> Result<Gstr3b> {
         let mut r = Gstr3b {
-            company: self.company_name(company)?,
-            gstin: self.company_profile(company)?.tax_id.trim().to_uppercase(),
+            company: self.gst_name(company)?,
+            gstin: self.gst_profile(company)?.tax_id.trim().to_uppercase(),
             subtitle: period.label(),
             fp: return_period(period),
             without_credit: self
-                .company_profile(company)?
+                .gst_profile(company)?
                 .registration_type
                 .eq_ignore_ascii_case("composition"),
             ..Default::default()
@@ -1483,7 +1484,7 @@ impl Store {
     pub(super) fn month_figures(&self, company: i64, period: &Period) -> Result<Gstr3b> {
         let mut month = Gstr3b {
             without_credit: self
-                .company_profile(company)?
+                .gst_profile(company)?
                 .registration_type
                 .eq_ignore_ascii_case("composition"),
             changes: self.credit_changes(company, &period.from, &period.to)?,
@@ -1496,6 +1497,16 @@ impl Store {
 
     /// Credit in the input tax ledgers when the books were opened.
     fn opening_tax_credit(&self, company: i64, before: &str) -> Result<TaxTotals> {
+        let mut others = TaxTotals::default();
+        for r in self.gst_registrations(company)? {
+            if r.id == self.current_registration() {
+                return Ok(r.opening);
+            }
+            others.igst += r.opening.igst;
+            others.cgst += r.opening.cgst;
+            others.sgst += r.opening.sgst;
+            others.cess += r.opening.cess;
+        }
         let mut total = TaxTotals::default();
         let mut opening = self.conn.prepare_cached(
             "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
@@ -1516,6 +1527,11 @@ impl Store {
                 super::Head::Cess => total.cess += amount,
             }
         }
+        // The ledgers hold the credit of all registrations together.
+        total.igst = (total.igst - others.igst).max(0);
+        total.cgst = (total.cgst - others.cgst).max(0);
+        total.sgst = (total.sgst - others.sgst).max(0);
+        total.cess = (total.cess - others.cess).max(0);
         Ok(total)
     }
 
@@ -1523,7 +1539,7 @@ impl Store {
     pub fn gst_problems_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
         let mut table = ReportTable::new(
             "GST checks",
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             &period.label(),
             &[
                 ("Date", Date),
@@ -1533,7 +1549,7 @@ impl Store {
                 ("Voucher", Count),
             ],
         );
-        let profile = self.company_profile(company)?;
+        let profile = self.gst_profile(company)?;
         let own = profile.tax_id.trim().to_uppercase();
         let general = |table: &mut ReportTable, text: &str| {
             table.push(vec![

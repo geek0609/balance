@@ -95,7 +95,7 @@ impl Store {
             })
         };
         let (credit_notes, debit_notes) = (notes(-1), notes(1));
-        let mut table = figure_table("GSTR-9", &self.company_name(company)?, &year.label());
+        let mut table = figure_table("GSTR-9", &self.gst_name(company)?, &year.label());
         let heading = |table: &mut ReportTable, text: &str| {
             let mut row = vec![text.into()];
             row.extend((0..5).map(|_| Cell::Empty));
@@ -264,7 +264,7 @@ impl Store {
             } else {
                 "GSTR-9 table 18: purchases by HSN"
             },
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             &year.label(),
             &[
                 ("HSN", Column::Text),
@@ -296,7 +296,7 @@ impl Store {
         taxable_only: bool,
     ) -> Result<(Figures, Figures)> {
         if !self
-            .company_profile(company)?
+            .gst_profile(company)?
             .registration_type
             .eq_ignore_ascii_case("composition")
         {
@@ -344,7 +344,7 @@ impl Store {
         let (own, reverse) = self.composition_figures(company, period, rate, taxable_only)?;
         let mut table = figure_table(
             "Composition statement (CMP-08)",
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             &period.label(),
         );
         table.push(cells("Outward supplies, exempt ones included", own, true));

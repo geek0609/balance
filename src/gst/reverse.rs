@@ -82,9 +82,12 @@ impl Store {
         let mut gone = self.conn.prepare_cached(
             "SELECT DISTINCT v.id, v.date, v.reference FROM reverse_charge_postings r
              JOIN vouchers v ON v.id = r.supply_voucher_id
-             WHERE r.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 ORDER BY v.date, v.id",
+             WHERE r.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
+               AND COALESCE((SELECT registration_id FROM voucher_registrations WHERE voucher_id = v.id), 0) = ?4
+             ORDER BY v.date, v.id",
         )?;
-        let rows = gone.query_map(params![company, period.from, period.to], |r| {
+        let own = self.current_registration();
+        let rows = gone.query_map(params![company, period.from, period.to, own], |r| {
             Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?))
         })?;
         for row in rows {
@@ -112,7 +115,7 @@ impl Store {
     pub fn reverse_charge_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
         let mut table = ReportTable::new(
             "Reverse charge to post",
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             &period.label(),
             &[
                 ("Date", Column::Date),
@@ -162,7 +165,7 @@ impl Store {
     ) -> Result<(i64, i64)> {
         let date = parse_date(date)?.to_string();
         if self
-            .company_profile(company)?
+            .gst_profile(company)?
             .registration_type
             .eq_ignore_ascii_case("composition")
         {

@@ -9,6 +9,7 @@ mod payment;
 mod portal;
 mod print;
 mod rates;
+mod registrations;
 mod returns;
 mod reverse;
 mod supplies;
@@ -22,6 +23,11 @@ pub use payment::{CreditChanges, GstPayment, Paid};
 pub use portal::*;
 pub use print::*;
 pub use rates::*;
+pub(crate) use registrations::{
+    mark_voucher, migrate as migrate_registrations, registration_of, save_registration,
+    TABLES as REGISTRATION_TABLES,
+};
+pub use registrations::{Registration, MAIN};
 pub use returns::*;
 pub use reverse::ReverseCharge;
 pub(crate) use reverse::{migrate as migrate_reverse, TABLES as REVERSE_TABLES};

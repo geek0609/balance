@@ -87,8 +87,8 @@ fn plain_number(text: &str) -> String {
 }
 
 impl Store {
-    fn seller(&self, company: i64) -> Result<Address> {
-        let p = self.company_profile(company)?;
+    fn seller(&self, company: i64, voucher: i64) -> Result<Address> {
+        let p = self.voucher_profile(company, voucher)?;
         let (address, place) = split_address(&p.address);
         Ok(Address {
             name: self.company_name(company)?,
@@ -139,9 +139,9 @@ impl Store {
 
     /// Invoices and notes in the layout of the e-invoice schema, version 1.1.
     pub fn einvoice_json(&self, company: i64, vouchers: &[i64]) -> Result<Value> {
-        let seller = self.seller(company)?;
         let mut out = Vec::new();
         for voucher in vouchers {
+            let seller = self.seller(company, *voucher)?;
             let s = self.gst_supply(company, *voucher)?;
             out.push(self.einvoice(company, &seller, &s).map_err(|error| {
                 Error::Validation(format!("{} cannot be an e-invoice: {error}", s.number))
@@ -283,7 +283,6 @@ impl Store {
 
     /// The e-way bill portal's bulk file for some documents.
     pub fn eway_json(&self, company: i64, vouchers: &[i64], by: &Transport) -> Result<Value> {
-        let own = self.seller(company)?;
         let mode = match by.mode.to_lowercase().as_str() {
             "" | "road" => 1,
             "rail" => 2,
@@ -307,6 +306,7 @@ impl Store {
         }
         let mut bills = Vec::new();
         for voucher in vouchers {
+            let own = self.seller(company, *voucher)?;
             let s = self.gst_supply(company, *voucher)?;
             let other = self.buyer(company, &s)?;
             let goods: Vec<_> = s.lines.iter().filter(|l| !l.services).collect();
@@ -461,7 +461,7 @@ impl Store {
     /// Compare purchases in the books with a GSTR-2B file from the portal.
     pub fn match_gstr2b(&self, company: i64, file: &[u8], period: &Period) -> Result<ReportTable> {
         let theirs = read_gstr2b(file)?;
-        let own = self.company_profile(company)?.tax_id.trim().to_uppercase();
+        let own = self.gst_profile(company)?.tax_id.trim().to_uppercase();
         if !theirs.gstin.is_empty() && !own.is_empty() && theirs.gstin != own {
             return Err(Error::Validation(format!(
                 "This file is for {}, not for this company",
@@ -487,7 +487,7 @@ impl Store {
         }
         let mut table = ReportTable::new(
             "Purchases against GSTR-2B",
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             &period.label(),
             &[
                 ("Result", Text),

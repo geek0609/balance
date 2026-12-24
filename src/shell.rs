@@ -3,6 +3,7 @@
 
 use crate::theme::{self, Palette, Tone};
 use crate::{App, Page};
+use balance::gst::MAIN;
 use balance::inventory::InvoiceKind;
 use balance::{DayBookEntry, VoucherKind};
 use eframe::egui::{
@@ -710,6 +711,10 @@ impl App {
             self.message = "Save or discard the current edits before changing company.".into();
             return;
         }
+        if let Err(error) = self.store.use_gst_registration(None) {
+            self.message = error.to_string();
+            return;
+        }
         self.company = Some(company);
         self.reset_company_forms();
         self.message.clear();
@@ -912,6 +917,16 @@ impl App {
         );
         let avatar = egui::Pos2::new(rect.left() + 26.0, rect.center().y);
         let name = current.as_deref().unwrap_or("Choose a company");
+        let registrations = self
+            .company
+            .and_then(|id| self.store.gst_registrations(id).ok())
+            .unwrap_or_default();
+        let chosen_registration = self.store.chosen_gst_registration().unwrap_or(MAIN);
+        let caption = match registrations.iter().find(|r| r.id == chosen_registration) {
+            Some(r) => truncate(&format!("GSTIN  {}", r.name), 24),
+            None if registrations.is_empty() => "COMPANY".to_owned(),
+            None => "GSTIN  Main".to_owned(),
+        };
         painter.circle_filled(
             avatar,
             15.0,
@@ -939,7 +954,7 @@ impl App {
         painter.text(
             egui::Pos2::new(rect.left() + 50.0, rect.top() + 15.0),
             Align2::LEFT_CENTER,
-            "COMPANY",
+            &caption,
             theme::semibold(9.5),
             p.sidebar_muted,
         );
@@ -962,6 +977,7 @@ impl App {
             .on_hover_text("Switch company");
         let mut chosen = None;
         let mut manage = false;
+        let mut registration = None;
         egui::Popup::menu(&response).width(width).show(|ui| {
             ui.set_min_width(width - 12.0);
             if companies.is_empty() {
@@ -979,11 +995,35 @@ impl App {
                     chosen = Some(company.id);
                 }
             }
+            if !registrations.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("Work under GSTIN").weak());
+                let main = std::iter::once((MAIN, "Main"));
+                for (id, name) in main.chain(registrations.iter().map(|r| (r.id, r.name.as_str())))
+                {
+                    if ui
+                        .selectable_label(id == chosen_registration, name)
+                        .clicked()
+                    {
+                        registration = Some(id);
+                    }
+                }
+            }
             ui.separator();
             if ui.button("⚙  Manage companies…").clicked() {
                 manage = true;
             }
         });
+        if let (Some(id), Some(company)) = (registration, self.company) {
+            if self.has_unsaved_edits() {
+                self.message = "Save or discard the current edits before changing GSTIN.".into();
+            } else if let Err(error) = self.store.use_gst_registration(Some((company, id))) {
+                self.message = error.to_string();
+            } else {
+                self.shell.dashboard = None;
+                self.reset_company_forms();
+            }
+        }
         if let Some(id) = chosen {
             self.switch_company(id);
         }

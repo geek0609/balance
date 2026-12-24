@@ -1633,7 +1633,7 @@ impl Store {
                 format!("{count} vouchers").into(),
             ]);
         }
-        let supplies = self.gst_supplies(company, &period.from, &period.to)?;
+        let supplies = self.all_gst_supplies(company, &period.from, &period.to)?;
         let mut seen: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         let mut note = |number: &str| {
             let prefix = number.trim_end_matches(|c: char| c.is_ascii_digit());

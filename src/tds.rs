@@ -952,7 +952,7 @@ mod tests {
                 .find(|s| s.name == name)
                 .unwrap()
         };
-        let mut deduct = |store: &mut Store, name: &str, rupees: i64, date: &str| {
+        let deduct = |store: &mut Store, name: &str, rupees: i64, date: &str| {
             let section = section(store, name);
             let (working, _) = store
                 .deduct_tds(
@@ -1025,7 +1025,7 @@ mod tests {
             (60_000, 12_000)
         );
 
-        let mut deposit = |store: &mut Store, number: &str| {
+        let deposit = |store: &mut Store, number: &str| {
             store.deposit_tds(
                 company,
                 None,

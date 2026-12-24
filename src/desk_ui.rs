@@ -135,6 +135,8 @@ const GST: Menu = &[
         &[
             ("gst rates", "Rates"),
             ("gst set-rate", "Set a rate"),
+            ("gst registrations", "GSTINs of the company"),
+            ("gst set-registration", "Add a GSTIN"),
             ("invoice print", "Print a tax invoice"),
             ("company print-setup", "Logo, terms and UPI on invoices"),
         ],

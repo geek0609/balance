@@ -488,6 +488,8 @@ struct Run<'a, 'p> {
     data: &'a TallyData,
     books: Books<'a>,
     opening_date: String,
+    /// The company's registrations by GSTIN.
+    registrations: HashMap<String, i64>,
     counts: Vec<MigrationCount>,
     exceptions: Vec<(&'static str, String, Option<String>, String, String)>,
     progress: &'p mut dyn FnMut(Progress) -> bool,
@@ -621,6 +623,14 @@ fn parents_first<'a, T>(
         if waiting.is_empty() || waiting.len() == before {
             return (ordered, waiting);
         }
+    }
+}
+
+fn registration_kind(tally: &str) -> &'static str {
+    if tally.eq_ignore_ascii_case("composition") {
+        "Composition"
+    } else {
+        "Regular"
     }
 }
 
@@ -1779,9 +1789,9 @@ impl Run<'_, '_> {
         let meta = metadata(&v.guid, &v.alter_id);
         if v.cancelled {
             self.conn().execute(
-                "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
-                params![company, v.date, v.voucher_type, v.number, v.party, v.narration, v.voucher_type.to_lowercase(), v.number.to_lowercase()],
+                "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id, registration_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+                params![company, v.date, v.voucher_type, v.number, v.party, v.narration, v.voucher_type.to_lowercase(), v.number.to_lowercase(), self.registered_as(v)],
             )?;
             let id = self.conn().last_insert_rowid();
             return save_metadata(self.conn(), company, "cancelledvoucher", id, &meta);
@@ -2175,9 +2185,91 @@ impl Run<'_, '_> {
         }
     }
 
+    fn registered_as(&self, v: &VoucherRecord) -> i64 {
+        let found = self.registrations.get(&v.own_gstin);
+        found.copied().unwrap_or(gst::MAIN)
+    }
+
+    /// Tally names the company's GSTIN on every voucher. The company's details
+    /// may leave it out, and there may be several.
+    fn registrations(&mut self) -> Result<()> {
+        let company = self.books.company;
+        let mut seen: Vec<(source::RegistrationRecord, usize)> = Vec::new();
+        for r in &self.data.registrations {
+            if !seen.iter().any(|(s, _)| s.gstin == r.gstin) {
+                seen.push((r.clone(), 0));
+            }
+        }
+        for v in &self.data.vouchers {
+            if v.own_gstin.is_empty() {
+                continue;
+            }
+            match seen.iter_mut().find(|(s, _)| s.gstin == v.own_gstin) {
+                Some((_, count)) => *count += 1,
+                None => seen.push((
+                    source::RegistrationRecord {
+                        name: v.own_registration.clone(),
+                        gstin: v.own_gstin.clone(),
+                        state: v.own_state.clone(),
+                        ..Default::default()
+                    },
+                    1,
+                )),
+            }
+        }
+        let profile = self.store.company_profile(company)?;
+        let mut own = profile.tax_id.trim().to_uppercase();
+        if own.is_empty() {
+            let home = gst::state_code(&profile.region);
+            let best = seen.iter().max_by_key(|(r, count)| {
+                (home.is_some() && gst::state_code(&r.gstin) == home, *count)
+            });
+            if let Some((r, _)) = best {
+                own = r.gstin.clone();
+                self.conn().execute(
+                    "UPDATE company_profiles SET tax_id = ?2, registration_type = ?3 WHERE company_id = ?1",
+                    params![company, own, registration_kind(&r.kind)],
+                )?;
+            }
+        }
+        let mut known: HashMap<String, i64> = HashMap::new();
+        let mut names = HashSet::new();
+        for r in self.store.gst_registrations(company)? {
+            names.insert(r.name.to_lowercase());
+            known.insert(r.gstin, r.id);
+        }
+        known.insert(own, gst::MAIN);
+        for (r, _) in seen {
+            if known.contains_key(&r.gstin) {
+                continue;
+            }
+            let mut name = r.name.trim();
+            if name.is_empty() || !names.insert(name.to_lowercase()) {
+                name = &r.gstin;
+            }
+            let id = gst::save_registration(
+                self.conn(),
+                company,
+                &gst::Registration {
+                    name: name.to_owned(),
+                    gstin: r.gstin.clone(),
+                    state: r.state.clone(),
+                    address: r.address.clone(),
+                    postal_code: r.pincode.clone(),
+                    kind: registration_kind(&r.kind).into(),
+                    ..Default::default()
+                },
+            )?;
+            known.insert(r.gstin, id);
+        }
+        self.registrations = known;
+        Ok(())
+    }
+
     fn describe(&self, v: &VoucherRecord, row: &Planned, id: i64) -> Result<()> {
         let company = self.books.company;
         let conn = self.conn();
+        gst::mark_voucher(conn, company, id, self.registered_as(v))?;
         write_voucher_details(
             conn,
             company,
@@ -2548,6 +2640,7 @@ impl Store {
             data,
             books: load_books(&self.conn, self, company)?,
             opening_date,
+            registrations: HashMap::new(),
             counts: Vec::new(),
             exceptions: Vec::new(),
             progress,
@@ -2559,6 +2652,7 @@ impl Store {
         run.ledgers()?;
         run.units()?;
         run.stock_masters()?;
+        run.registrations()?;
         run.vouchers()?;
         run.payroll()?;
         run.budgets()?;
@@ -2970,6 +3064,53 @@ mod tests {
             ),
             4
         );
+    }
+
+    #[test]
+    fn every_gstin_arrives_with_its_vouchers() {
+        let under = |n: usize, gstin: &str, name: &str| {
+            sale(n, "Asha", true, 1, "100.00", 10_000).replace(
+                "<PARTYLEDGERNAME>",
+                &format!("<CMPGSTIN>{gstin}</CMPGSTIN><GSTREGISTRATION>{name}</GSTREGISTRATION><PARTYLEDGERNAME>"),
+            )
+        };
+        let (home, west, south) = ("29AAGCB7383J1Z4", "27AAGCB7383J1Z8", "33AAGCB7383J1ZF");
+        let xml = format!(
+            "<ENVELOPE>{}<TALLYMESSAGE><TAXUNIT NAME=\"Default Tax Unit\"></TAXUNIT><TAXUNIT NAME=\"Mumbai\"><GSTREGNUMBER>{west}</GSTREGNUMBER><PINCODE>400002</PINCODE><ADDRESS.LIST><ADDRESS>5 Marine Drive</ADDRESS></ADDRESS.LIST><GSTREGISTRATIONDETAILS.LIST><STATE>Maharashtra</STATE><REGISTRATIONTYPE>Regular</REGISTRATIONTYPE></GSTREGISTRATIONDETAILS.LIST></TAXUNIT></TALLYMESSAGE>{}{}{}{}</ENVELOPE>",
+            masters(),
+            under(1, home, "Karnataka Registration"),
+            under(2, home, "Karnataka Registration"),
+            under(3, west, "Mumbai"),
+            under(5, south, "Chennai").replace("<DATE>", "<ISCANCELLED>Yes</ISCANCELLED><DATE>"),
+        );
+        let mut data = TallyData::default();
+        data.read(xml.as_bytes()).unwrap();
+        let mut store = Store::memory().unwrap();
+        run(&mut store, &data, Target::New("Shop".into()));
+        let company = store.companies().unwrap()[0].id;
+        assert_eq!(store.company_profile(company).unwrap().tax_id, home);
+        // A second import leaves them as they are.
+        run(&mut store, &data, Target::Existing(company));
+        let all = store.gst_registrations(company).unwrap();
+        let found: Vec<_> = all
+            .iter()
+            .map(|r| (r.name.as_str(), r.gstin.as_str(), r.address.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [("Chennai", south, ""), ("Mumbai", west, "5 Marine Drive")]
+        );
+        let marked: String = store
+            .conn
+            .query_row(
+                "SELECT group_concat(v.reference || ' ' || r.name)
+                 FROM voucher_registrations m JOIN vouchers v ON v.id = m.voucher_id
+                 JOIN gst_registrations r ON r.id = m.registration_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, "3 Mumbai");
     }
 
     #[test]

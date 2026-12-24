@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn every_form_has_usable_fields() {
-        let mut store = Store::memory().unwrap();
+        let store = Store::memory().unwrap();
         let company = store.create_company("Forms").unwrap();
         for form in forms() {
             for field in &form.fields {

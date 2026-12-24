@@ -12,7 +12,7 @@ impl Store {
         let saved = self
             .voucher(company, voucher)?
             .ok_or_else(|| Error::Validation("There is no such voucher".into()))?;
-        let business = self.company_profile(company)?;
+        let business = self.voucher_profile(company, voucher)?;
         let names: std::collections::HashMap<i64, String> = self
             .ledgers(company)?
             .into_iter()

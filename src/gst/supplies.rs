@@ -1,6 +1,7 @@
 //! The sales, purchases and notes a GST return is made from.
 use super::{
     rates::{state_code, Head, TaxBook},
+    registrations::MAIN,
     spread_tax, write_lines, GstLine, TaxTotals,
 };
 use crate::{
@@ -17,6 +18,8 @@ use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 #[derive(Debug, Clone, Default)]
 pub struct Supply {
     pub voucher: i64,
+    /// Which of the company's registrations made it.
+    pub registered_as: i64,
     pub outward: bool,
     /// 1 for an invoice, 1 or -1 for a note.
     pub sign: i64,
@@ -112,9 +115,9 @@ impl Store {
         })
     }
 
+    /// The state of the registration work is done under.
     pub(super) fn company_state(&self, company: i64) -> Result<Option<&'static str>> {
-        let profile = self.company_profile(company)?;
-        Ok(state_code(&profile.region).or_else(|| state_code(&profile.tax_id)))
+        Ok(self.state_of(&self.gst_profile(company)?))
     }
 
     /// Work out GST from the rates in the books, then save the invoice with
@@ -143,6 +146,31 @@ impl Store {
     /// Change an invoice. With choices the tax is worked out again, otherwise
     /// the draft's tax and the saved return details stay.
     pub fn update_gst_invoice(
+        &mut self,
+        company: i64,
+        invoice: i64,
+        draft: &InvoiceDraft,
+        choices: Option<&GstChoices>,
+    ) -> Result<()> {
+        let voucher: i64 = self.conn.query_row(
+            "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
+            params![invoice, company],
+            |r| r.get(0),
+        )?;
+        let chosen = self.chosen_gst_registration();
+        let own = self.voucher_registration(voucher)?;
+        if chosen.is_some_and(|id| id != own) {
+            return Err(Error::Validation(
+                "This invoice belongs to another GSTIN. Work under that one to change it".into(),
+            ));
+        }
+        self.registration.set(Some(own));
+        let result = self.rewrite_gst_invoice(company, invoice, draft, choices);
+        self.registration.set(chosen);
+        result
+    }
+
+    fn rewrite_gst_invoice(
         &mut self,
         company: i64,
         invoice: i64,
@@ -211,7 +239,7 @@ impl Store {
         let mut draft = draft.clone();
         let date = crate::parse_date(&draft.date)?.to_string();
         let sale = draft.kind == InvoiceKind::Sale;
-        let business = self.company_profile(company)?;
+        let business = self.gst_profile(company)?;
         let party = self.gst_party(company, draft.party_ledger_id)?;
         let regular = |registration: &str, gstin: &str| {
             !gstin.trim().is_empty()
@@ -401,7 +429,21 @@ impl Store {
     }
 
     /// Everything supplied and received in a period, oldest first.
+    ///
+    /// Those of one registration, as each files its own returns.
     pub fn gst_supplies(&self, company: i64, from: &str, to: &str) -> Result<Vec<Supply>> {
+        let own = self.current_registration();
+        let mut supplies = self.all_gst_supplies(company, from, to)?;
+        supplies.retain(|s| s.registered_as == own);
+        Ok(supplies)
+    }
+
+    pub(crate) fn all_gst_supplies(
+        &self,
+        company: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<Supply>> {
         self.collect_supplies(
             company,
             "v.date BETWEEN ?2 AND ?3",
@@ -422,7 +464,11 @@ impl Store {
         values: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<Supply>> {
         let book = TaxBook::load(&self.conn, company)?;
-        let home = self.company_state(company)?;
+        let marked = self.voucher_registrations(company)?;
+        let mut homes = HashMap::from([(MAIN, self.state_of(&self.company_profile(company)?))]);
+        for r in self.gst_registrations(company)? {
+            homes.insert(r.id, state_code(&r.state));
+        }
         // The journal that undoes a note or a plain voucher counts too.
         let mut stmt = self.conn.prepare(&format!(
             "SELECT v.id, v.kind, v.reference, v.date,
@@ -474,6 +520,8 @@ impl Store {
         for f in found {
             let postings = self.gst_postings(f.id)?;
             let source = f.undoes.unwrap_or(f.id);
+            let registered_as = marked.get(&f.id).copied().unwrap_or(MAIN);
+            let home = homes.get(&registered_as).copied().flatten();
             let original_kind: String =
                 self.conn
                     .query_row("SELECT kind FROM vouchers WHERE id = ?1", [source], |r| {
@@ -549,6 +597,7 @@ impl Store {
             };
             let mut supply = Supply {
                 voucher: f.id,
+                registered_as,
                 outward,
                 sign,
                 note: f.undoes.is_some()

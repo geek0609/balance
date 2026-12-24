@@ -103,7 +103,7 @@ impl Store {
         if rate <= 0 {
             return Err(Error::Validation("Give the GST rate of the service".into()));
         }
-        let home = self.company_state(company)?;
+        let home = self.state_of(&self.voucher_profile(company, voucher)?);
         let place = match place {
             Some(text) => Some(
                 state_code(text)
@@ -129,9 +129,11 @@ impl Store {
             "SELECT g.voucher_id, v.date, v.reference, l.name, g.place, g.interstate, g.rate
              FROM gst_advances g JOIN vouchers v ON v.id = g.voucher_id
              JOIN advance_vouchers h ON h.voucher_id = v.id JOIN ledgers l ON l.id = h.party_ledger_id
-             WHERE g.company_id = ?1 ORDER BY v.date, v.id",
+             WHERE g.company_id = ?1
+               AND COALESCE((SELECT registration_id FROM voucher_registrations WHERE voucher_id = v.id), 0) = ?2
+             ORDER BY v.date, v.id",
         )?;
-        let rows = statement.query_map([company], |r| {
+        let rows = statement.query_map([company, self.current_registration()], |r| {
             Ok(Marked {
                 voucher: r.get(0)?,
                 date: r.get(1)?,
@@ -200,8 +202,9 @@ impl Store {
             "SELECT COALESCE(SUM(p.igst), 0), COALESCE(SUM(p.cgst), 0), COALESCE(SUM(p.sgst), 0)
              FROM gst_advance_postings p JOIN vouchers v ON v.id = p.voucher_id
              WHERE p.company_id = ?1 AND v.date <= ?2
-               AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = v.id)",
-            params![company, day],
+               AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = v.id)
+               AND COALESCE((SELECT registration_id FROM voucher_registrations WHERE voucher_id = v.id), 0) = ?3",
+            params![company, day, self.current_registration()],
             |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
         )?;
         total.igst -= posted[0];
@@ -270,7 +273,7 @@ impl Store {
     pub fn advance_tax_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
         let mut table = ReportTable::new(
             "GST on advances",
-            &self.company_name(company)?,
+            &self.gst_name(company)?,
             &period.label(),
             &[
                 ("Table", Column::Text),

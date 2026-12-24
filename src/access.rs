@@ -75,6 +75,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("companies", "Company"),
     ("job_orders", "Job work order"),
     ("company_profiles", "Company details"),
+    ("gst_registrations", "GST registration"),
     ("account_groups", "Account group"),
     ("ledgers", "Ledger"),
     ("ledger_profiles", "Ledger details"),
@@ -398,6 +399,7 @@ fn allowed(role: Option<Role>, context: &AuthContext<'_>) -> bool {
                         | "period_lock_events"
                         | "companies"
                         | "company_profiles"
+                        | "gst_registrations"
                         | "account_groups"
                         | "opening_balances"
                 ) && !table.contains("revers")

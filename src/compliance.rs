@@ -55,30 +55,32 @@ fn gst_interest(cash: i64, due: NaiveDate, paid: NaiveDate) -> i64 {
 }
 
 impl Store {
-    /// Duties of the months from a day on, as they stand on another day.
-    pub fn due_dates_table(
+    /// Returns and tax of one registration, named when there are several.
+    fn gst_duties(
         &self,
         company: i64,
-        period: &Period,
-        with_done: bool,
-    ) -> Result<ReportTable> {
-        let as_of = parse_date(&period.to)?;
-        let start = parse_date(&period.from)?;
-        let start = start.with_day(1).unwrap_or(start);
-        // What falls due soon is worth knowing too.
-        let horizon = as_of + Days::new(31);
-        let mut duties = Vec::new();
-        let profile = self.company_profile(company)?;
-        let registered = !profile.tax_id.trim().is_empty()
-            && !profile
+        named: &str,
+        start: NaiveDate,
+        as_of: NaiveDate,
+        duties: &mut Vec<Duty>,
+    ) -> Result<()> {
+        let profile = self.gst_profile(company)?;
+        if profile.tax_id.trim().is_empty()
+            || profile
                 .registration_type
-                .eq_ignore_ascii_case("composition");
+                .eq_ignore_ascii_case("composition")
+        {
+            return Ok(());
+        }
         let filings = self.gst_filings(company)?;
         let mut month = start;
         while month <= as_of {
             let last = month + Months::new(1) - Days::new(1);
-            let label = month.format("%B %Y").to_string();
-            if registered {
+            let mut label = month.format("%B %Y").to_string();
+            if !named.is_empty() {
+                label = format!("{label}, {named}");
+            }
+            {
                 let whole = Period::new(&month.to_string(), &last.to_string())?;
                 let filed = |kind: &str| {
                     filings
@@ -127,6 +129,32 @@ impl Store {
                 });
             }
             month = month + Months::new(1);
+        }
+        Ok(())
+    }
+
+    /// Duties of the months from a day on, as they stand on another day.
+    pub fn due_dates_table(
+        &self,
+        company: i64,
+        period: &Period,
+        with_done: bool,
+    ) -> Result<ReportTable> {
+        let as_of = parse_date(&period.to)?;
+        let start = parse_date(&period.from)?;
+        let start = start.with_day(1).unwrap_or(start);
+        // What falls due soon is worth knowing too.
+        let horizon = as_of + Days::new(31);
+        let mut duties = Vec::new();
+        let others = self.gst_registrations(company)?;
+        self.under_registration(crate::gst::MAIN, |store| {
+            let own = if others.is_empty() { "" } else { "Main" };
+            store.gst_duties(company, own, start, as_of, &mut duties)
+        })?;
+        for r in &others {
+            self.under_registration(r.id, |store| {
+                store.gst_duties(company, &r.name, start, as_of, &mut duties)
+            })?;
         }
         self.tds_duties(company, start, as_of, &mut duties)?;
         self.payroll_duties(company, start, as_of, &mut duties)?;

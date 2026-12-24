@@ -23,6 +23,7 @@ pub struct TallyData {
     /// Attendance types by lower-case name, with their kind and unit.
     pub attendance_types: std::collections::HashMap<String, (String, String)>,
     pub budgets: Vec<BudgetRecord>,
+    pub registrations: Vec<RegistrationRecord>,
     /// Closing balances reported by Tally, debit positive, used for checking.
     pub ledger_closings: Vec<(String, i64)>,
     /// Closing quantity text and value reported by Tally.
@@ -46,6 +47,17 @@ pub struct CompanyInfo {
     pub phone: String,
     pub books_from: Option<String>,
     pub year_from: Option<String>,
+}
+
+/// One of the company's GSTINs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistrationRecord {
+    pub name: String,
+    pub gstin: String,
+    pub state: String,
+    pub address: String,
+    pub pincode: String,
+    pub kind: String,
 }
 
 /// An amount of a pay head, debit positive.
@@ -341,6 +353,10 @@ pub struct VoucherRecord {
     pub items: Vec<StockRecord>,
     pub gstin: String,
     pub registration: String,
+    /// The company's own GSTIN on it, and what Tally calls that registration.
+    pub own_gstin: String,
+    pub own_registration: String,
+    pub own_state: String,
     pub place_of_supply: String,
     pub reverse_charge: bool,
     pub consignee: String,
@@ -1203,6 +1219,9 @@ fn voucher(node: Node<'_, '_>) -> Result<VoucherRecord> {
         items,
         gstin: text(node, "PARTYGSTIN"),
         registration: chosen(text(node, "GSTREGISTRATIONTYPE")),
+        own_gstin: text(node, "CMPGSTIN").to_uppercase(),
+        own_registration: text(node, "GSTREGISTRATION"),
+        own_state: chosen(text(node, "CMPGSTSTATE")),
         place_of_supply: chosen(first(node, &["PLACEOFSUPPLY", "STATENAME"])),
         reverse_charge: yes(node, "ISREVERSECHARGEAPPLICABLE"),
         consignee: consignee
@@ -1436,6 +1455,21 @@ impl TallyData {
                         parent: chosen(text(node, "PARENT")),
                         guid: text(node, "GUID"),
                         rates: rate_records(node),
+                        name,
+                    });
+                }
+            }
+            "TAXUNIT" => {
+                let gstin = text(node, "GSTREGNUMBER").to_uppercase();
+                if !gstin.is_empty() && self.new_master("registration", &name) {
+                    let latest = children(node, "GSTREGISTRATIONDETAILS.LIST").last();
+                    let detail = |field| latest.map_or_else(String::new, |n| text(n, field));
+                    self.registrations.push(RegistrationRecord {
+                        gstin,
+                        state: chosen(detail("STATE")),
+                        kind: chosen(detail("REGISTRATIONTYPE")),
+                        address: join_lines(node, "ADDRESS.LIST", "ADDRESS"),
+                        pincode: text(node, "PINCODE"),
                         name,
                     });
                 }

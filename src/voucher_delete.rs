@@ -29,6 +29,7 @@ const OWNED: &[(&str, &str)] = &[
     ("gst_advances", "voucher_id"),
     ("gst_advance_postings", "voucher_id"),
     ("gst_blocked", "voucher_id"),
+    ("voucher_registrations", "voucher_id"),
     ("gst_credit_changes", "voucher_id"),
     ("tds_entries", "voucher_id"),
     ("asset_depreciation", "voucher_id"),
@@ -230,6 +231,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        let registration = crate::gst::registration_of(&tx, voucher)?;
         let party: Option<String> = tx
             .query_row(
                 "SELECT l.name FROM postings p JOIN ledgers l ON l.id = p.ledger_id
@@ -304,8 +306,8 @@ impl Store {
                 None => crate::voucher_types::base_name(VoucherKind::parse(&kind)?).to_owned(),
             };
             tx.execute(
-                "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+                "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id, registration_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
                 params![
                     company,
                     date,
@@ -314,7 +316,8 @@ impl Store {
                     party.unwrap_or_default(),
                     narration,
                     name.to_lowercase(),
-                    number.to_lowercase()
+                    number.to_lowercase(),
+                    registration
                 ],
             )?;
         }
