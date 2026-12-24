@@ -135,6 +135,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("name", "budget") => Source::Budget,
         ("name", "recipe") => Source::Recipe,
         ("into", _) => Source::Company,
+        ("line", "salary") => Source::PayHead,
         ("item" | "component" | "line", _) => Source::StockItem,
         ("unit", _) => Source::Unit,
         ("godown" | "from" | "to", _) | ("under", "godown") => Source::Godown,
@@ -263,7 +264,12 @@ mod tests {
                 let source = match &field.input {
                     Input::Name(source) | Input::Pairs(source, _) => *source,
                     Input::Rows(source, keys) => {
-                        assert!(keys.contains(&"qty"), "{} {}", form.name, field.name);
+                        assert!(
+                            keys.contains(&"qty") || keys.contains(&"percent"),
+                            "{} {}",
+                            form.name,
+                            field.name
+                        );
                         *source
                     }
                     _ => continue,

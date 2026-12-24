@@ -56,6 +56,8 @@ const REPORTS: Menu = &[
             ("centre report", "Cost centres"),
             ("budget report", "Budget"),
             ("payroll list", "Salaries"),
+            ("payroll sheet", "Pay sheet"),
+            ("payroll slip", "Payslip"),
         ],
     ),
 ];
@@ -203,10 +205,14 @@ impl Desk {
                         .iter()
                         .filter(|row| row.iter().any(|cell| !cell.trim().is_empty()))
                         .map(|row| match input {
-                            Input::Rows(_, keys) => {
+                            Input::Rows(source, keys) => {
                                 let mut object = Map::new();
-                                // Every structured row starts with an item.
-                                let first = "item";
+                                // The key the command knows the first column by.
+                                let first = if *source == Source::PayHead {
+                                    "head"
+                                } else {
+                                    "item"
+                                };
                                 for (key, cell) in std::iter::once(&first).chain(keys).zip(row) {
                                     if !cell.trim().is_empty() {
                                         object.insert((*key).into(), json!(cell.trim()));

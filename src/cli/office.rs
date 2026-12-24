@@ -1,8 +1,8 @@
 //! Bank reconciliation, budgets, cost centres, payroll and the
 //! other routines of an accounts office.
 use super::{
-    amount, arg, done, lookup::pick, pair, read_input, Arg, Command, Context, Kind::*, Output,
-    AS_OF, FROM, TO,
+    amount, arg, done, field, fields, lookup::pick, pair, read_input, Arg, Command, Context,
+    Kind::*, Output, AS_OF, FROM, TO,
 };
 use crate::{
     budgets::{BudgetDraft, BudgetTarget},
@@ -13,6 +13,7 @@ use crate::{
     payroll::{EmployeeDraft, PayAmount, PayHeadDraft, PayHeadKind, PayrollDraft},
     payroll_payments::PayrollPaymentDraft,
     reorder::ReorderRule,
+    salaries::{parse_days, Pay, Rounding, SalaryLine},
     stock_counts::{CountLine, StockCountDraft},
     tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
     terms::LedgerTerms,
@@ -392,6 +393,77 @@ pub(super) const COMMANDS: &[Command] = &[
             };
             let id = c.store.create_pay_head(company, &draft)?;
             done(id, format!("Pay head {} created", draft.name))
+        },
+    },
+    Command {
+        name: "salary set",
+        about: "Set what an employee is paid every month from a date",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("from", Date, "First day it applies").must(),
+            arg("line", Fields, "Pay head; amount=20000; percent=12; of=Basic+DA or gross; ceiling=15000; only-to=21000; round=nearest, up or exact").must().many(),
+        ],
+        run: salary_set,
+    },
+    Command {
+        name: "salary show",
+        about: "What an employee is paid every month",
+        writes: false,
+        args: &[EMPLOYEE.bare(), AS_OF],
+        run: salary_show,
+    },
+    Command {
+        name: "attendance set",
+        about: "Record the days an employee is paid for in a month. Without it the whole month is paid",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("month", Text, "Month such as 2026-04").must(),
+            arg("days", Text, "Days paid, such as 27.5").must(),
+            arg("out-of", Text, "Days a full month counts as. Defaults to its calendar days"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let who = employee(c, company)?;
+            let days = parse_days(c.text("days"))?;
+            let of = c.optional("out-of").map(parse_days).transpose()?;
+            let month = c.text("month").to_owned();
+            c.store.set_attendance(company, who, &month, days, of)?;
+            done(who, "Attendance saved")
+        },
+    },
+    Command {
+        name: "payroll run",
+        about: "Work out and post a month's salaries for everyone who has not been paid for it",
+        writes: true,
+        args: &[
+            arg("month", Text, "Month such as 2026-04").must().bare(),
+            arg("employee", Name, "One employee only"),
+            arg("date", Date, "Voucher date. Defaults to the last day of the month"),
+        ],
+        run: payroll_run,
+    },
+    Command {
+        name: "payroll sheet",
+        about: "Every pay head by employee, with the totals to pay over",
+        writes: false,
+        args: &[FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(c.store.pay_sheet(company, &period.from, &period.to)?))
+        },
+    },
+    Command {
+        name: "payroll slip",
+        about: "Payslip to print. Add --output FILE.html",
+        writes: false,
+        args: &[arg("salary", Number, "Id from payroll list").must().bare()],
+        run: |c| {
+            let company = c.company()?;
+            let salary = c.number("salary")?.unwrap_or(0);
+            Ok(Output::Page(c.store.payslip_html(company, salary)?))
         },
     },
     Command {
@@ -995,4 +1067,153 @@ fn centre_report(c: &mut Context<'_>) -> Result<Output> {
     row("Not allocated".into(), report.unallocated, RowStyle::Normal);
     row("Total".into(), report.total, RowStyle::Total);
     Ok(Output::Table(table))
+}
+
+fn salary_set(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let who = employee(c, company)?;
+    let from = c.date_or_today("from")?;
+    let heads: Vec<_> = c
+        .store
+        .pay_heads(company)?
+        .into_iter()
+        .map(|h| (h.id, h.details.name))
+        .collect();
+    let mut lines = Vec::new();
+    for value in c.list("line") {
+        let map = fields(
+            value,
+            "head",
+            &["amount", "percent", "of", "ceiling", "only-to", "round"],
+        )?;
+        let money = |key: &str| field(&map, key).map(amount).transpose();
+        let name = field(&map, "head").unwrap_or_default();
+        let pay = match (money("amount")?, field(&map, "percent")) {
+            (Some(amount), None) => Pay::Fixed(amount),
+            (None, Some(percent)) => Pay::Percent(crate::gst::parse_percent(percent)?),
+            _ => {
+                return Err(Error::Validation(format!(
+                    "Give {name} either an amount or a percent"
+                )))
+            }
+        };
+        let base = match field(&map, "of") {
+            None => Vec::new(),
+            Some(all) if all.eq_ignore_ascii_case("gross") => Vec::new(),
+            Some(names) => names
+                .split('+')
+                .map(|name| pick("pay head", name, &heads))
+                .collect::<Result<_>>()?,
+        };
+        if matches!(pay, Pay::Percent(_)) && field(&map, "of").is_none() {
+            return Err(Error::Validation(format!(
+                "Say what {name} is a percentage of, such as of=Basic or of=gross"
+            )));
+        }
+        lines.push(SalaryLine {
+            head_id: pick("pay head", name, &heads)?,
+            pay,
+            base,
+            ceiling: money("ceiling")?,
+            only_to: money("only-to")?,
+            rounding: field(&map, "round").map_or(Ok(Rounding::Nearest), Rounding::parse)?,
+        });
+    }
+    c.store.set_salary(company, who, &from, &lines)?;
+    done(who, format!("Salary saved from {from}"))
+}
+
+fn salary_show(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let who = employee(c, company)?;
+    let on = c.date_or_today("as-of")?;
+    let heads: HashMap<i64, String> = c
+        .store
+        .pay_heads(company)?
+        .into_iter()
+        .map(|h| (h.id, h.details.name))
+        .collect();
+    let name = |id: &i64| heads.get(id).cloned().unwrap_or_default();
+    let (from, lines) = c
+        .store
+        .salary(company, who, &on)?
+        .ok_or_else(|| Error::Validation("No salary is set for this employee yet".into()))?;
+    let mut table = new_table(
+        c,
+        company,
+        "Salary",
+        &[
+            ("Pay head", Column::Text),
+            ("Amount", Column::Money),
+            ("Percent", Column::Percent),
+            ("Of", Column::Text),
+            ("Ceiling", Column::Money),
+            ("Only up to", Column::Money),
+            ("Rounding", Column::Text),
+        ],
+    )?;
+    table.subtitle = format!("From {from}");
+    for line in lines {
+        let (fixed, percent) = match line.pay {
+            Pay::Fixed(amount) => (Some(amount), None),
+            Pay::Percent(percent) => (None, Some(percent)),
+        };
+        table.push(vec![
+            name(&line.head_id).into(),
+            fixed.into(),
+            percent.into(),
+            if percent.is_none() {
+                Cell::Empty
+            } else if line.base.is_empty() {
+                "All earnings".into()
+            } else {
+                line.base
+                    .iter()
+                    .map(name)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+                    .into()
+            },
+            line.ceiling.into(),
+            line.only_to.into(),
+            line.rounding.as_str().into(),
+        ]);
+    }
+    Ok(Output::Table(table))
+}
+
+fn payroll_run(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let month = c.text("month").to_owned();
+    let only = c
+        .optional("employee")
+        .map(|_| employee(c, company))
+        .transpose()?;
+    let date = c.date("date")?;
+    let slips = c.store.plan_payroll(company, &month, only)?;
+    let ids = c
+        .store
+        .post_payroll(company, &month, date.as_deref(), &slips)?;
+    let posted: HashMap<i64, _> = c
+        .store
+        .payroll_register(company, None, None, None)?
+        .into_iter()
+        .map(|salary| (salary.id, salary))
+        .collect();
+    Ok(Output::Value(json!({
+        "message": if ids.is_empty() {
+            format!("Nobody is left to pay for {month}")
+        } else {
+            format!("{} salaries posted for {month}", ids.len())
+        },
+        "salaries": ids.iter().filter_map(|id| posted.get(id)).map(|s| json!({
+            "id": s.id,
+            "employee": s.employee,
+            "number": s.reference,
+            "gross": format_amount(s.gross),
+            "deductions": format_amount(s.deductions),
+            "net": format_amount(s.net),
+            "employer": format_amount(s.employer_contributions),
+        })).collect::<Vec<_>>(),
+    })))
 }

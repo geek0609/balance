@@ -94,6 +94,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("bank_clearances", "Bank clearance"),
     ("payroll_employees", "Employee"),
     ("payroll_accruals", "Salary"),
+    ("salary_lines", "Salary structure"),
+    ("attendance", "Attendance"),
     ("period_lock_events", "Period lock"),
     ("users", "User"),
 ];
@@ -193,7 +195,9 @@ pub(crate) fn record_changes(conn: &Connection) -> Result<()> {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         if columns.is_empty() {
-            return Err(Error::Validation(format!("The database has no {table}")));
+            // It comes with a later upgrade step, and the triggers are
+            // created again after the last one.
+            continue;
         }
         // Signing in is not a change to the books, and hashes stay private.
         let columns: Vec<&String> = columns
