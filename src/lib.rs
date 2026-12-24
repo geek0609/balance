@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod access;
 pub mod actual_cost;
 pub mod advances;
+pub mod analysis;
 pub mod bank_statements;
 pub mod banking;
 pub mod bill_note_credits;

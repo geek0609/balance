@@ -1,0 +1,490 @@
+//! Reports worked out from other reports: several companies together, funds
+//! flow, interest on late bills and the age of stock.
+use crate::{
+    parse_date,
+    reports::{Detail, Period},
+    tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
+    Error, Result, Store,
+};
+use chrono::Days;
+
+/// Which statement to combine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Statement {
+    TrialBalance,
+    ProfitAndLoss,
+    BalanceSheet,
+}
+
+#[derive(Default)]
+struct Node {
+    name: String,
+    style: RowStyle,
+    values: Vec<i128>,
+    children: Vec<Node>,
+}
+
+impl Node {
+    /// The child with this name, added after the one matched before it when it
+    /// is new. Repeated names in one table stay apart.
+    fn child(&mut self, name: &str, width: usize, used: &mut Vec<usize>, style: RowStyle) -> usize {
+        let known = self
+            .children
+            .iter()
+            .enumerate()
+            .find(|(index, node)| node.name.eq_ignore_ascii_case(name) && !used.contains(index))
+            .map(|(index, _)| index);
+        let index = known.unwrap_or_else(|| {
+            let at = used.last().map_or(0, |last| last + 1);
+            self.children.insert(
+                at,
+                Node {
+                    name: name.to_owned(),
+                    style,
+                    values: vec![0; width],
+                    children: Vec::new(),
+                },
+            );
+            for place in used.iter_mut().filter(|place| **place >= at) {
+                *place += 1;
+            }
+            at
+        });
+        used.push(index);
+        index
+    }
+
+    fn write(&self, table: &mut ReportTable, depth: u8) {
+        for node in &self.children {
+            let mut cells: Vec<Cell> = vec![node.name.as_str().into()];
+            cells.extend(node.values.iter().map(|value| Cell::Number(*value)));
+            cells.push(Cell::Number(node.values.iter().sum()));
+            table.push_styled(cells, node.style, depth, None);
+            node.write(table, depth + 1);
+        }
+    }
+}
+
+/// Lay statements with the same shape side by side. The last column of each is
+/// used, and rows are matched by their place and name.
+fn side_by_side(tables: &[ReportTable]) -> Node {
+    let width = tables.len();
+    let mut root = Node::default();
+    for (index, table) in tables.iter().enumerate() {
+        // The way down to the last row, and the children seen at each level.
+        let mut path: Vec<usize> = Vec::new();
+        let mut used: Vec<Vec<usize>> = vec![Vec::new()];
+        for row in &table.rows {
+            let depth = usize::from(row.indent).min(path.len());
+            path.truncate(depth);
+            used.truncate(depth + 1);
+            let mut parent = &mut root;
+            for step in &path {
+                parent = &mut parent.children[*step];
+            }
+            let name = match row.cells.first() {
+                Some(Cell::Text(name)) => name.as_str(),
+                _ => "",
+            };
+            let at = parent.child(name, width, &mut used[depth], row.style);
+            if let Some(Cell::Number(value)) = row.cells.last() {
+                parent.children[at].values[index] += value;
+            }
+            path.push(at);
+            used.push(Vec::new());
+        }
+    }
+    root
+}
+
+impl Store {
+    /// One statement for several companies, with a column for each and their
+    /// total.
+    pub fn combined_table(
+        &self,
+        companies: &[i64],
+        statement: Statement,
+        period: &Period,
+        detail: Detail,
+    ) -> Result<ReportTable> {
+        if companies.len() < 2 {
+            return Err(Error::Validation("Choose at least two companies".into()));
+        }
+        let mut tables = Vec::new();
+        let mut names = Vec::new();
+        for (index, company) in companies.iter().enumerate() {
+            if companies[..index].contains(company) {
+                return Err(Error::Validation("Give each company once".into()));
+            }
+            tables.push(match statement {
+                Statement::TrialBalance => {
+                    self.trial_balance_table(*company, period, detail, None)?
+                }
+                Statement::ProfitAndLoss => {
+                    self.profit_and_loss_table(*company, std::slice::from_ref(period), detail)?
+                }
+                Statement::BalanceSheet => {
+                    self.balance_sheet_table(*company, std::slice::from_ref(&period.to), detail)?
+                }
+            });
+            names.push(self.company_name(*company)?);
+        }
+        let mut columns = vec![("Particulars", Column::Text)];
+        columns.extend(names.iter().map(|name| (name.as_str(), Column::Money)));
+        columns.push(("Total", Column::Money));
+        let subtitle = if statement == Statement::BalanceSheet {
+            format!("As at {}", period.to)
+        } else {
+            period.label()
+        };
+        let title = format!("Combined {}", tables[0].title.to_lowercase());
+        let mut table = ReportTable::new(&title, &names.join(", "), &subtitle, &columns);
+        table.indian_digits = tables.iter().any(|t| t.indian_digits);
+        side_by_side(&tables).write(&mut table, 0);
+        for (name, one) in names.iter().zip(&tables) {
+            for note in &one.notes {
+                let note = format!("{name}: {note}");
+                if !table.notes.contains(&note) {
+                    table.notes.push(note);
+                }
+            }
+        }
+        table.notes.push(
+            "Amounts between these companies are not cancelled out. All must keep their books in the same currency.".into(),
+        );
+        Ok(table)
+    }
+
+    /// Where money came from in a period and what it was used for, from the
+    /// change in each main group of the balance sheet.
+    pub fn funds_flow_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
+        let before = (parse_date(&period.from)? - Days::new(1)).to_string();
+        let sheet =
+            self.balance_sheet_table(company, &[period.to.clone(), before], Detail::Groups)?;
+        let mut table = ReportTable::new(
+            "Funds flow",
+            &self.company_name(company)?,
+            &period.label(),
+            &[
+                ("Particulars", Column::Text),
+                ("Opening", Column::Money),
+                ("Closing", Column::Money),
+                ("Source", Column::Money),
+                ("Use", Column::Money),
+            ],
+        );
+        table.indian_digits = sheet.indian_digits;
+        table.notes = sheet.notes;
+        let mut liabilities = true;
+        let mut totals = (0_i128, 0_i128);
+        for row in &sheet.rows {
+            let (Some(Cell::Text(name)), Some(Cell::Number(closing)), Some(Cell::Number(opening))) =
+                (row.cells.first(), row.cells.get(1), row.cells.get(2))
+            else {
+                continue;
+            };
+            if row.style == RowStyle::Total {
+                liabilities = name == "Liabilities";
+                continue;
+            }
+            let change = closing - opening;
+            // The details below a main group are already part of it.
+            if row.indent > 0 || change == 0 {
+                continue;
+            }
+            // More owed brings money in, and more owned uses it.
+            let source = if liabilities { change } else { -change };
+            totals.0 += source.max(0);
+            totals.1 += (-source).max(0);
+            table.push(vec![
+                name.as_str().into(),
+                (*opening).into(),
+                (*closing).into(),
+                (source > 0).then_some(source).into(),
+                (source < 0).then_some(-source).into(),
+            ]);
+        }
+        table.push_styled(
+            vec![
+                "Total".into(),
+                Cell::Empty,
+                Cell::Empty,
+                totals.0.into(),
+                totals.1.into(),
+            ],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        Ok(table)
+    }
+
+    /// Simple interest on bills past their due date. The rate is in
+    /// thousandths of a percent a year; without one, each ledger's own is used.
+    pub fn interest_table(
+        &self,
+        company: i64,
+        as_of: &str,
+        rate: Option<i64>,
+        party: Option<i64>,
+    ) -> Result<ReportTable> {
+        let day = parse_date(as_of)?;
+        let mut table = ReportTable::new(
+            "Interest on overdue bills",
+            &self.company_name(company)?,
+            &format!("Up to {day}"),
+            &[
+                ("Party", Column::Text),
+                ("Bill", Column::Text),
+                ("Due", Column::Date),
+                ("Days", Column::Count),
+                ("Outstanding", Column::Money),
+                ("Rate", Column::Percent),
+                ("To receive", Column::Money),
+                ("To pay", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        let mut totals = (0_i128, 0_i128);
+        let mut without = false;
+        for bill in self.open_bills(company, as_of)? {
+            if bill.on_account || party.is_some_and(|party| party != bill.party_id) {
+                continue;
+            }
+            let Some(due) = bill.due_date.as_ref().or(bill.date.as_ref()) else {
+                continue;
+            };
+            let days = (day - parse_date(due)?).num_days();
+            if days <= 0 {
+                continue;
+            }
+            let own = match rate {
+                Some(rate) => Some(rate),
+                None => self.ledger_details(company, bill.party_id)?.interest_rate,
+            };
+            let Some(rate) = own.filter(|rate| *rate > 0) else {
+                without = true;
+                continue;
+            };
+            let bottom = 100_000 * 365;
+            let top = bill.amount.abs() * i128::from(rate) * i128::from(days);
+            let interest = (top + bottom / 2) / bottom;
+            let receive = bill.amount > 0;
+            if receive {
+                totals.0 += interest;
+            } else {
+                totals.1 += interest;
+            }
+            table.push_styled(
+                vec![
+                    bill.party.into(),
+                    bill.reference.into(),
+                    due.as_str().into(),
+                    days.into(),
+                    bill.amount.abs().into(),
+                    rate.into(),
+                    receive.then_some(interest).into(),
+                    (!receive).then_some(interest).into(),
+                ],
+                RowStyle::Normal,
+                0,
+                Some(bill.party_id),
+            );
+        }
+        let mut total: Vec<Cell> = vec!["Total".into()];
+        total.extend((0..5).map(|_| Cell::Empty));
+        total.extend([totals.0.into(), totals.1.into()]);
+        table.push_styled(total, RowStyle::Total, 0, None);
+        table.notes.push(
+            "Simple interest from the due date on the amount still open, for a year of 365 days. Nothing is posted."
+                .into(),
+        );
+        if without {
+            table
+                .notes
+                .push("Overdue bills of parties without a rate are left out".into());
+        }
+        Ok(table)
+    }
+
+    /// Stock on hand by how long ago it came in, taking the newest receipts as
+    /// what is left. The limits are days in rising order.
+    pub fn stock_ageing_table(
+        &self,
+        company: i64,
+        as_of: &str,
+        limits: &[i64],
+    ) -> Result<ReportTable> {
+        if limits.is_empty() || limits[0] <= 0 || limits.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Validation(
+                "Give the days in rising order, such as 30,60,90".into(),
+            ));
+        }
+        let day = parse_date(as_of)?;
+        let mut names = Vec::new();
+        let mut start = 0;
+        for limit in limits {
+            names.push(format!("{start} to {limit} days"));
+            start = limit + 1;
+        }
+        names.push(format!("Over {} days", start - 1));
+        let mut columns = vec![
+            ("Item", Column::Text),
+            ("Unit", Column::Text),
+            ("Quantity", Column::Quantity),
+            ("Value", Column::Money),
+            ("Last issue", Column::Date),
+        ];
+        columns.extend(names.iter().map(|name| (name.as_str(), Column::Quantity)));
+        let mut table = ReportTable::new(
+            "Stock ageing",
+            &self.company_name(company)?,
+            &format!("As at {day}"),
+            &columns,
+        );
+        let worth = self.stock_worth(company, &day.to_string())?;
+        for item in self.stock_items(company)? {
+            let register = self.stock_register(company, item.id, None, Some(&day.to_string()))?;
+            let mut left = register.closing_quantity;
+            if left <= 0 {
+                continue;
+            }
+            // A transfer between godowns goes out and in on one day, so only
+            // the net of each day counts.
+            let mut daily: Vec<(String, i128)> = Vec::new();
+            for movement in register.movements {
+                let quantity = i128::from(movement.quantity);
+                match daily.last_mut() {
+                    Some((date, sum)) if *date == movement.date => *sum += quantity,
+                    _ => daily.push((movement.date, quantity)),
+                }
+            }
+            let issued = daily.iter().rev().find(|(_, sum)| *sum < 0);
+            let issued = issued.map(|(date, _)| date.clone());
+            let mut ages = vec![0_i128; limits.len() + 1];
+            for (date, sum) in daily.iter().rev() {
+                if left == 0 {
+                    break;
+                }
+                let part = (*sum).clamp(0, left);
+                let days = (day - parse_date(date)?).num_days();
+                let slot = limits
+                    .iter()
+                    .position(|limit| days <= *limit)
+                    .unwrap_or(limits.len());
+                ages[slot] += part;
+                left -= part;
+            }
+            // Whatever has no receipt is as old as can be.
+            ages[limits.len()] += left;
+            let mut cells: Vec<Cell> = vec![
+                item.name.into(),
+                item.unit.into(),
+                register.closing_quantity.into(),
+                worth.get(&item.id).and_then(|w| w.value).into(),
+                issued.into(),
+            ];
+            cells.extend(ages.into_iter().map(Cell::Number));
+            table.push_styled(cells, RowStyle::Normal, 0, Some(item.id));
+        }
+        Ok(table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Category, Posting};
+
+    fn books(store: &mut Store, name: &str, expense: &str, amount: i64) -> i64 {
+        let company = store.create_company(name).unwrap();
+        let bank = store
+            .create_ledger(company, "Current", Category::Asset)
+            .unwrap();
+        let owner = store
+            .create_ledger(company, "Owner", Category::Equity)
+            .unwrap();
+        let spent = store
+            .create_ledger(company, expense, Category::Expense)
+            .unwrap();
+        for (debit, credit, amount, date) in [
+            (bank, owner, amount * 10, "2026-04-05"),
+            (spent, bank, amount, "2026-05-05"),
+        ] {
+            store
+                .post_voucher(
+                    company,
+                    date,
+                    "",
+                    &[
+                        Posting {
+                            ledger_id: debit,
+                            amount,
+                        },
+                        Posting {
+                            ledger_id: credit,
+                            amount: -amount,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        company
+    }
+
+    #[test]
+    fn statements_of_several_companies_add_up() {
+        let mut store = Store::memory().unwrap();
+        let north = books(&mut store, "North", "Fuel", 100);
+        let south = books(&mut store, "South", "Alpha", 7);
+        let period = Period::new("2026-04-01", "2026-06-30").unwrap();
+        let get = |table: &ReportTable, name: &str| -> Vec<i128> {
+            let row = table
+                .rows
+                .iter()
+                .find(|row| row.cells[0] == name.into())
+                .unwrap_or_else(|| panic!("{name}"));
+            row.cells[1..]
+                .iter()
+                .map(|cell| match cell {
+                    Cell::Number(value) => *value,
+                    _ => 0,
+                })
+                .collect()
+        };
+        let both = [north, south];
+        for statement in [Statement::BalanceSheet, Statement::TrialBalance] {
+            let table = store
+                .combined_table(&both, statement, &period, Detail::Ledgers)
+                .unwrap();
+            assert_eq!(get(&table, "Current"), [900, 63, 963]);
+            assert_eq!(
+                table
+                    .rows
+                    .iter()
+                    .filter(|r| r.cells[0] == "Current".into())
+                    .count(),
+                1
+            );
+        }
+        let profit = store
+            .combined_table(&both, Statement::ProfitAndLoss, &period, Detail::Ledgers)
+            .unwrap();
+        assert_eq!(get(&profit, "Fuel"), [100, 0, 100]);
+        assert_eq!(get(&profit, "Alpha"), [0, 7, 7]);
+        assert!(store
+            .combined_table(
+                &[north, north],
+                Statement::BalanceSheet,
+                &period,
+                Detail::Ledgers
+            )
+            .is_err());
+
+        let flow = store
+            .funds_flow_table(north, &Period::new("2026-05-01", "2026-05-31").unwrap())
+            .unwrap();
+        let total = get(&flow, "Total");
+        assert_eq!((total[2], total[3]), (100, 100));
+    }
+}

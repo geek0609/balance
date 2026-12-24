@@ -1,6 +1,7 @@
 //! Financial and stock reports.
 use super::{arg, lookup::invoice_kind, Arg, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
+    analysis::Statement,
     reports::{Detail, Period},
     Error, Result,
 };
@@ -152,15 +153,7 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| {
             let company = c.company()?;
             let as_of = c.date_or_today("as-of")?;
-            let limits = c
-                .optional("days")
-                .unwrap_or("30,60,90")
-                .split(',')
-                .map(|part| part.trim().parse())
-                .collect::<std::result::Result<Vec<i64>, _>>()
-                .map_err(|_| {
-                    Error::Validation("Write --days as numbers such as 30,60,90".into())
-                })?;
+            let limits = day_limits(c)?;
             let side = side(c).unwrap_or(crate::InvoiceKind::Sale);
             Ok(Output::Table(
                 c.store.ageing_table(company, &as_of, side, &limits)?,
@@ -213,7 +206,120 @@ pub(super) const COMMANDS: &[Command] = &[
             Ok(Output::Table(c.store.exception_table(company, &period)?))
         },
     },
+    Command {
+        name: "report funds-flow",
+        about: "Where money came from and what it was used for",
+        writes: false,
+        args: &[FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(c.store.funds_flow_table(company, &period)?))
+        },
+    },
+    Command {
+        name: "report interest",
+        about: "Interest on overdue bills",
+        writes: false,
+        args: &[
+            AS_OF,
+            arg(
+                "rate",
+                Text,
+                "Percent a year. Defaults to the rate of each ledger",
+            ),
+            arg("party", Name, "One party"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let day = c.date_or_today("as-of")?;
+            let rate = c
+                .optional("rate")
+                .map(crate::gst::parse_percent)
+                .transpose()?;
+            let party = c
+                .optional("party")
+                .map(|_| c.ledger(company, "party"))
+                .transpose()?;
+            Ok(Output::Table(
+                c.store.interest_table(company, &day, rate, party)?,
+            ))
+        },
+    },
+    Command {
+        name: "report stock-ageing",
+        about: "Stock on hand by how long ago it came in",
+        writes: false,
+        args: &[AS_OF, arg("days", Text, "Limits, by default 30,60,90")],
+        run: |c| {
+            let company = c.company()?;
+            let day = c.date_or_today("as-of")?;
+            let limits = day_limits(c)?;
+            Ok(Output::Table(
+                c.store.stock_ageing_table(company, &day, &limits)?,
+            ))
+        },
+    },
+    Command {
+        name: "combined report",
+        about: "One statement for several companies, with a column for each",
+        writes: false,
+        args: &[
+            arg(
+                "statement",
+                Choice(&["balance-sheet", "profit-loss", "trial-balance"]),
+                "Defaults to balance-sheet",
+            ),
+            arg(
+                "companies",
+                Text,
+                "Names separated by commas. Defaults to all",
+            ),
+            FROM,
+            TO,
+            DETAIL,
+        ],
+        run: |c| {
+            let all: Vec<(i64, String)> = c
+                .store
+                .companies()?
+                .into_iter()
+                .map(|company| (company.id, company.name))
+                .collect();
+            let chosen: Vec<i64> = match c.optional("companies") {
+                None => all.iter().map(|(id, _)| *id).collect(),
+                Some(names) => names
+                    .split(',')
+                    .map(|name| super::lookup::pick("company", name.trim(), &all))
+                    .collect::<Result<_>>()?,
+            };
+            let first = *chosen
+                .first()
+                .ok_or_else(|| Error::Validation("There are no companies yet".into()))?;
+            let period = c.period(first)?;
+            let statement = match c.text("statement") {
+                "profit-loss" => Statement::ProfitAndLoss,
+                "trial-balance" => Statement::TrialBalance,
+                _ => Statement::BalanceSheet,
+            };
+            Ok(Output::Table(c.store.combined_table(
+                &chosen,
+                statement,
+                &period,
+                detail(c),
+            )?))
+        },
+    },
 ];
+
+fn day_limits(c: &Context<'_>) -> Result<Vec<i64>> {
+    c.optional("days")
+        .unwrap_or("30,60,90")
+        .split(',')
+        .map(|part| part.trim().parse())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Error::Validation("Write --days as numbers such as 30,60,90".into()))
+}
 
 fn detail(c: &Context<'_>) -> Detail {
     match c.text("detail") {

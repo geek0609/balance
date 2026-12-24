@@ -20,7 +20,9 @@ const REPORTS: Menu = &[
             ("report profit-loss", "Profit and loss"),
             ("report trial-balance", "Trial balance"),
             ("report cash-flow", "Cash flow"),
+            ("report funds-flow", "Funds flow"),
             ("report ratios", "Ratios"),
+            ("combined report", "Several companies"),
         ],
     ),
     (
@@ -38,6 +40,7 @@ const REPORTS: Menu = &[
         &[
             ("report outstanding", "Outstanding bills"),
             ("report ageing", "Ageing"),
+            ("report interest", "Interest on late bills"),
             ("advance list", "Advances"),
         ],
     ),
@@ -45,6 +48,7 @@ const REPORTS: Menu = &[
         "Stock",
         &[
             ("report stock", "Stock summary"),
+            ("report stock-ageing", "Stock ageing"),
             ("item movements", "Item movements"),
             ("item list", "Quantities"),
             ("order pending", "Pending orders"),
