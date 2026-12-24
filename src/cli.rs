@@ -18,6 +18,7 @@ mod office;
 mod reporting;
 mod stock;
 mod tally;
+mod taxes;
 mod trade;
 mod vouchers;
 
@@ -327,6 +328,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         office::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
+        taxes::COMMANDS,
         tally::COMMANDS,
         admin::COMMANDS,
     ]

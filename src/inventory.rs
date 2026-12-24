@@ -1745,7 +1745,9 @@ pub(crate) fn insert_settlement_on_connection(
     if allocations.is_empty() {
         return Err(Error::Validation("Select at least one invoice".into()));
     }
-    if ledger_category(conn, company_id, bank_ledger_id)? != Category::Asset {
+    if ledger_category(conn, company_id, bank_ledger_id)? != Category::Asset
+        && !crate::tds::is_tax_ledger(conn, company_id, bank_ledger_id)?
+    {
         return Err(Error::Validation(
             "Select an asset ledger for cash or bank".into(),
         ));

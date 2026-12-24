@@ -210,6 +210,23 @@ pub(super) const COMMANDS: &[Command] = &[
         run: invoice_settle,
     },
     Command {
+        name: "invoice unsettle",
+        about: "Reverse a receipt, payment or tax deduction recorded against an invoice",
+        writes: true,
+        args: &[VOUCHER, REASON, DATE, NUMBER],
+        run: |c| {
+            let company = c.company()?;
+            let id = voucher_id(c)?;
+            let date = c.date_or_today("date")?;
+            let number = number(c, company, crate::VoucherKind::Journal, &date)?;
+            let reason = c.text("reason").to_owned();
+            let reversal = c
+                .store
+                .reverse_settlement(company, id, &date, &number, &reason)?;
+            done(reversal, format!("Voucher {id} reversed. The invoice is open again"))
+        },
+    },
+    Command {
         name: "invoice print",
         about: "Tax invoice, bill of supply or note as a page to print",
         writes: false,

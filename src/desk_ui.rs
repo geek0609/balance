@@ -84,6 +84,17 @@ const GST: Menu = &[
         ],
     ),
     (
+        "TDS and TCS",
+        &[
+            ("tds list", "Tax deducted or collected"),
+            ("tds deduct", "Record a bill"),
+            ("tds deposit", "Deposit with a challan"),
+            ("tds sections", "Sections and rates"),
+            ("tds section", "Change a section"),
+            ("tds setup", "Add common sections"),
+        ],
+    ),
+    (
         "Setup",
         &[
             ("gst rates", "Rates"),

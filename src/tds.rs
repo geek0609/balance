@@ -1,0 +1,721 @@
+//! Income tax deducted from payments (TDS) or collected with sales (TCS).
+//! The rates, limits and codes are the company's own settings.
+use crate::{
+    insert_voucher_draft,
+    inventory::{
+        insert_settlement_on_connection, ledger_category, BillSettlementAllocation,
+        BillSettlementTarget, InvoiceSummary,
+    },
+    parse_date, required,
+    tables::{ColumnKind as Column, ReportTable, RowStyle},
+    Category, Error, Posting, Result, Store, VoucherDraft, VoucherKind,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub(crate) const TABLES: &[&str] = &["tds_sections", "tds_deposits", "tds_entries"];
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tds_sections(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            name TEXT NOT NULL COLLATE NOCASE,
+            collected INTEGER NOT NULL CHECK(collected IN (0, 1)),
+            code_individual TEXT NOT NULL,
+            code_other TEXT NOT NULL,
+            rate_individual INTEGER NOT NULL CHECK(rate_individual BETWEEN 0 AND 100000),
+            rate_other INTEGER NOT NULL CHECK(rate_other BETWEEN 0 AND 100000),
+            rate_no_pan INTEGER NOT NULL CHECK(rate_no_pan BETWEEN 0 AND 100000),
+            single_limit INTEGER CHECK(single_limit >= 0),
+            month_limit INTEGER CHECK(month_limit >= 0),
+            year_limit INTEGER CHECK(year_limit >= 0),
+            excess_only INTEGER NOT NULL CHECK(excess_only IN (0, 1)),
+            ledger_id INTEGER NOT NULL REFERENCES ledgers(id),
+            UNIQUE(company_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS tds_deposits(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            voucher_id INTEGER NOT NULL UNIQUE REFERENCES vouchers(id),
+            challan TEXT NOT NULL,
+            branch_code TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tds_entries(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            section_id INTEGER NOT NULL REFERENCES tds_sections(id),
+            party_ledger_id INTEGER NOT NULL REFERENCES ledgers(id),
+            invoice_id INTEGER REFERENCES invoices(id),
+            voucher_id INTEGER UNIQUE REFERENCES vouchers(id),
+            deposit_id INTEGER REFERENCES tds_deposits(id),
+            date TEXT NOT NULL,
+            base INTEGER NOT NULL CHECK(base > 0),
+            taxed_base INTEGER NOT NULL CHECK(taxed_base >= 0),
+            rate INTEGER NOT NULL,
+            tax INTEGER NOT NULL CHECK(tax >= 0),
+            code TEXT NOT NULL,
+            pan TEXT NOT NULL,
+            CHECK((tax > 0) = (voucher_id IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS tds_entries_party ON tds_entries(company_id, party_ledger_id, date);",
+    )?;
+    Ok(())
+}
+
+/// Entries whose deduction, and the invoice behind it, still stand.
+const LIVE: &str = "NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = e.voucher_id)
+    AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.settlement_voucher_id = e.voucher_id)
+    AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = e.invoice_id)";
+/// The deposit of an entry, unless its payment was reversed.
+const DEPOSIT: &str = "LEFT JOIN tds_deposits d ON d.id = e.deposit_id
+        AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = d.voucher_id)";
+
+#[derive(Debug, Clone)]
+pub struct Section {
+    pub id: i64,
+    pub name: String,
+    /// Tax collected from customers instead of deducted from suppliers.
+    pub collected: bool,
+    pub code_individual: String,
+    pub code_other: String,
+    /// Thousandths of a percent.
+    pub rate_individual: i64,
+    pub rate_other: i64,
+    pub rate_no_pan: i64,
+    /// Nothing is due until one bill, a month or a year goes above these.
+    pub single_limit: Option<i64>,
+    pub month_limit: Option<i64>,
+    pub year_limit: Option<i64>,
+    /// Only the part above the yearly limit is taxed.
+    pub excess_only: bool,
+    pub ledger_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Working {
+    pub taxed_base: i64,
+    pub rate: i64,
+    pub tax: i64,
+    pub code: String,
+    pub pan: String,
+}
+
+pub struct Deduction<'a> {
+    pub section: &'a Section,
+    pub party: i64,
+    pub base: i64,
+    pub date: &'a str,
+    pub invoice: Option<&'a InvoiceSummary>,
+    /// Replaces the tax worked out.
+    pub tax: Option<i64>,
+    pub number: &'a str,
+    pub narration: &'a str,
+}
+
+/// Common sections as published for payments from 1 April 2026. A starting
+/// point to be checked by the user.
+pub fn common_sections(ledger_id: i64) -> Vec<Section> {
+    const RUPEES: i64 = 100;
+    let section = |name: &str, codes: (&str, &str), rates: (i64, i64)| Section {
+        id: 0,
+        name: name.into(),
+        collected: false,
+        code_individual: codes.0.into(),
+        code_other: codes.1.into(),
+        rate_individual: rates.0,
+        rate_other: rates.1,
+        rate_no_pan: 20_000,
+        single_limit: None,
+        month_limit: None,
+        year_limit: None,
+        excess_only: false,
+        ledger_id,
+    };
+    let yearly = |name, code, rate, limit: i64| Section {
+        year_limit: Some(limit * RUPEES),
+        ..section(name, (code, code), (rate, rate))
+    };
+    let monthly = |name, code, rate, limit: i64| Section {
+        month_limit: Some(limit * RUPEES),
+        ..section(name, (code, code), (rate, rate))
+    };
+    vec![
+        Section {
+            single_limit: Some(30_000 * RUPEES),
+            year_limit: Some(100_000 * RUPEES),
+            ..section("Contracts", ("1023", "1024"), (1_000, 2_000))
+        },
+        yearly("Professional fees", "1027", 10_000, 50_000),
+        yearly("Technical fees", "1026", 2_000, 50_000),
+        yearly("Commission", "1006", 2_000, 20_000),
+        yearly("Interest", "1022", 10_000, 10_000),
+        monthly("Rent of machinery", "1008", 2_000, 50_000),
+        monthly("Rent of premises", "1009", 10_000, 50_000),
+        Section {
+            excess_only: true,
+            rate_no_pan: 5_000,
+            ..yearly("Purchase of goods", "1031", 100, 5_000_000)
+        },
+    ]
+}
+
+fn valid_pan(pan: &str) -> bool {
+    pan.len() == 10
+        && pan.bytes().enumerate().all(|(index, b)| match index {
+            5..=8 => b.is_ascii_digit(),
+            _ => b.is_ascii_uppercase(),
+        })
+}
+
+/// How much of the payments so far, with this one, is taxed now. Earlier
+/// amounts are pairs of a base and the part already taxed.
+fn newly_taxed(section: &Section, base: i64, month: (i128, i128), year: (i128, i128)) -> i128 {
+    let base = i128::from(base);
+    let limits = [
+        section.single_limit,
+        section.month_limit,
+        section.year_limit,
+    ];
+    if limits.iter().all(Option::is_none) {
+        return base;
+    }
+    let over = |total: i128, limit: Option<i64>| limit.is_some_and(|l| total > i128::from(l));
+    let mut due = 0;
+    if over(base, section.single_limit) {
+        due = base;
+    }
+    if over(month.0 + base, section.month_limit) {
+        due = due.max(month.0 + base - month.1);
+    }
+    if over(year.0 + base, section.year_limit) {
+        let floor = if section.excess_only {
+            i128::from(section.year_limit.unwrap_or(0))
+        } else {
+            0
+        };
+        due = due.max(year.0 + base - floor - year.1);
+    }
+    due.max(0)
+}
+
+impl Store {
+    pub fn tds_sections(&self, company: i64) -> Result<Vec<Section>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT id, name, collected, code_individual, code_other, rate_individual, rate_other, rate_no_pan,
+                        single_limit, month_limit, year_limit, excess_only, ledger_id
+                 FROM tds_sections WHERE company_id = ?1 ORDER BY name",
+            )?
+            .query_map([company], |r| {
+                Ok(Section {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    collected: r.get(2)?,
+                    code_individual: r.get(3)?,
+                    code_other: r.get(4)?,
+                    rate_individual: r.get(5)?,
+                    rate_other: r.get(6)?,
+                    rate_no_pan: r.get(7)?,
+                    single_limit: r.get(8)?,
+                    month_limit: r.get(9)?,
+                    year_limit: r.get(10)?,
+                    excess_only: r.get(11)?,
+                    ledger_id: r.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add sections, or replace those with the same name, all together.
+    pub fn save_tds_sections(&mut self, company: i64, sections: &[Section]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for s in sections {
+            let name = required(&s.name, "Section name")?;
+            if ledger_category(&tx, company, s.ledger_id)? != Category::Liability {
+                return Err(Error::Validation(
+                    "Choose a liability ledger, such as TDS Payable under Duties & Taxes".into(),
+                ));
+            }
+            if s.excess_only && s.year_limit.is_none() {
+                return Err(Error::Validation(
+                    "Taxing only the excess needs a yearly limit".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO tds_sections(company_id, name, collected, code_individual, code_other, rate_individual, rate_other, rate_no_pan, single_limit, month_limit, year_limit, excess_only, ledger_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(company_id, name) DO UPDATE SET collected = excluded.collected, code_individual = excluded.code_individual, code_other = excluded.code_other,
+                    rate_individual = excluded.rate_individual, rate_other = excluded.rate_other, rate_no_pan = excluded.rate_no_pan, single_limit = excluded.single_limit,
+                    month_limit = excluded.month_limit, year_limit = excluded.year_limit, excess_only = excluded.excess_only, ledger_id = excluded.ledger_id",
+                params![company, name, s.collected, s.code_individual.trim(), s.code_other.trim(), s.rate_individual, s.rate_other, s.rate_no_pan, s.single_limit, s.month_limit, s.year_limit, s.excess_only, s.ledger_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Work out the tax on a payment or bill, given everything recorded for
+    /// the party before it.
+    pub fn work_out_tds(
+        &self,
+        company: i64,
+        section: &Section,
+        party: i64,
+        base: i64,
+        date: &str,
+    ) -> Result<Working> {
+        let day = parse_date(date)?.to_string();
+        if base <= 0 {
+            return Err(Error::Validation("The amount must be above zero".into()));
+        }
+        // The income tax year always starts in April.
+        let year = crate::reports::financial_year(&day, "2000-04-01")?;
+        let sums = |from: &str, to: &str| -> Result<(i128, i128)> {
+            let (all, taxed): (i64, i64) = self.conn.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(base), 0), COALESCE(SUM(taxed_base), 0) FROM tds_entries e
+                     WHERE company_id = ?1 AND section_id = ?2 AND party_ledger_id = ?3 AND date BETWEEN ?4 AND ?5 AND {LIVE}"
+                ),
+                params![company, section.id, party, from, to],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((all.into(), taxed.into()))
+        };
+        let month = &day[..7];
+        let taxed_base = newly_taxed(
+            section,
+            base,
+            sums(&format!("{month}-01"), &format!("{month}-31"))?,
+            sums(&year.from, &year.to)?,
+        );
+        let mut pan = self.ledger_details(company, party)?.pan;
+        if pan.is_empty() {
+            // Characters 3 to 12 of a GSTIN are the PAN.
+            let gstin = self.ledger_profile(company, party)?.tax_id.to_uppercase();
+            pan = gstin.get(2..12).unwrap_or_default().to_owned();
+        }
+        if !valid_pan(&pan) {
+            pan.clear();
+        }
+        let individual = matches!(pan.as_bytes().get(3), Some(b'P' | b'H'));
+        let (usual, code) = if individual {
+            (section.rate_individual, &section.code_individual)
+        } else {
+            (section.rate_other, &section.code_other)
+        };
+        let rate = if pan.is_empty() {
+            usual.max(section.rate_no_pan)
+        } else {
+            usual
+        };
+        // Hundredths times thousandths of a percent, to the nearest rupee.
+        let tax = (taxed_base * i128::from(rate) + 5_000_000) / 10_000_000 * 100;
+        let fit = |value: i128| {
+            i64::try_from(value).map_err(|_| Error::Validation("The amount is too large".into()))
+        };
+        Ok(Working {
+            taxed_base: fit(taxed_base)?,
+            rate,
+            tax: fit(tax)?,
+            code: code.clone(),
+            pan,
+        })
+    }
+
+    /// Record a payment or bill and post the tax on it, if any is due.
+    /// Returns the working and the voucher.
+    pub fn deduct_tds(
+        &mut self,
+        company: i64,
+        d: &Deduction<'_>,
+    ) -> Result<(Working, Option<i64>)> {
+        let mut working = self.work_out_tds(company, d.section, d.party, d.base, d.date)?;
+        let date = parse_date(d.date)?.to_string();
+        if let Some(tax) = d.tax {
+            if tax < 0 || tax > d.base {
+                return Err(Error::Validation(
+                    "The tax must be between zero and the amount".into(),
+                ));
+            }
+            working.tax = tax;
+            if tax > 0 && working.taxed_base == 0 {
+                working.taxed_base = d.base;
+            }
+        }
+        if working.tax == 0 {
+            working.taxed_base = 0;
+        }
+        let tx = self.conn.transaction()?;
+        if let Some(invoice) = d.invoice {
+            let known: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM tds_entries e WHERE company_id = ?1 AND invoice_id = ?2 AND section_id = ?3 AND {LIVE})"),
+                params![company, invoice.id, d.section.id],
+                |r| r.get(0),
+            )?;
+            if known {
+                return Err(Error::Validation(format!(
+                    "{} was already recorded for invoice {}",
+                    d.section.name, invoice.reference
+                )));
+            }
+        }
+        let voucher = if working.tax == 0 {
+            None
+        } else if let Some(invoice) = d.invoice.filter(|_| !d.section.collected) {
+            // The tax is paid on the supplier's behalf, so it settles the bill.
+            let allocation = BillSettlementAllocation {
+                target: BillSettlementTarget {
+                    invoice_id: invoice.id,
+                    split_id: None,
+                },
+                amount: working.tax,
+            };
+            let (voucher, _) = insert_settlement_on_connection(
+                &tx,
+                company,
+                d.section.ledger_id,
+                &date,
+                d.number,
+                &[allocation],
+                d.narration,
+                None,
+                &[],
+                0,
+            )?;
+            Some(voucher)
+        } else {
+            Some(insert_voucher_draft(
+                &tx,
+                company,
+                VoucherDraft {
+                    kind: VoucherKind::Journal,
+                    reference: d.number,
+                    date: &date,
+                    narration: d.narration,
+                    postings: &[
+                        Posting {
+                            ledger_id: d.party,
+                            amount: working.tax,
+                        },
+                        Posting {
+                            ledger_id: d.section.ledger_id,
+                            amount: -working.tax,
+                        },
+                    ],
+                    party_lines: &[0],
+                },
+            )?)
+        };
+        tx.execute(
+            "INSERT INTO tds_entries(company_id, section_id, party_ledger_id, invoice_id, voucher_id, date, base, taxed_base, rate, tax, code, pan)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![company, d.section.id, d.party, d.invoice.map(|i| i.id), voucher, date, d.base, working.taxed_base, working.rate, working.tax, working.code, working.pan],
+        )?;
+        tx.commit()?;
+        Ok((working, voucher))
+    }
+
+    /// Pay the tax recorded up to a day to the government. Returns the voucher
+    /// and the amount.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deposit_tds(
+        &mut self,
+        company: i64,
+        section: Option<i64>,
+        up_to: &str,
+        bank: i64,
+        date: &str,
+        number: &str,
+        challan: &str,
+        branch_code: &str,
+    ) -> Result<(i64, i64)> {
+        let up_to = parse_date(up_to)?.to_string();
+        let challan = required(challan, "Challan number")?;
+        let tx = self.conn.transaction()?;
+        let found: Vec<(i64, i64, i64)> = tx
+            .prepare(&format!(
+                "SELECT e.id, s.ledger_id, e.tax FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id {DEPOSIT}
+                 WHERE e.company_id = ?1 AND (?2 IS NULL OR s.id = ?2) AND e.date <= ?3 AND e.tax > 0 AND d.id IS NULL AND {LIVE}"
+            ))?
+            .query_map(params![company, section, up_to], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut postings: Vec<Posting> = Vec::new();
+        for (_, ledger_id, tax) in &found {
+            match postings.iter_mut().find(|p| p.ledger_id == *ledger_id) {
+                Some(posting) => posting.amount += tax,
+                None => postings.push(Posting {
+                    ledger_id: *ledger_id,
+                    amount: *tax,
+                }),
+            }
+        }
+        let total: i64 = postings.iter().map(|p| p.amount).sum();
+        if total == 0 {
+            return Err(Error::Validation(format!(
+                "No tax recorded up to {up_to} is waiting to be deposited"
+            )));
+        }
+        postings.push(Posting {
+            ledger_id: bank,
+            amount: -total,
+        });
+        let voucher = insert_voucher_draft(
+            &tx,
+            company,
+            VoucherDraft {
+                kind: VoucherKind::Payment,
+                reference: number,
+                date,
+                narration: &format!("Tax deposited, challan {challan}"),
+                postings: &postings,
+                party_lines: &[],
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO tds_deposits(company_id, voucher_id, challan, branch_code) VALUES (?1, ?2, ?3, ?4)",
+            params![company, voucher, challan, branch_code.trim()],
+        )?;
+        let deposit = tx.last_insert_rowid();
+        for (entry, ..) in &found {
+            tx.execute(
+                "UPDATE tds_entries SET deposit_id = ?2 WHERE id = ?1",
+                params![entry, deposit],
+            )?;
+        }
+        tx.commit()?;
+        Ok((voucher, total))
+    }
+
+    /// Each deduction with its challan: what the quarterly statement asks for.
+    pub fn tds_table(
+        &self,
+        company: i64,
+        from: &str,
+        to: &str,
+        collected: bool,
+        unpaid_only: bool,
+        with_untaxed: bool,
+    ) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            if collected {
+                "Tax collected (TCS)"
+            } else {
+                "Tax deducted (TDS)"
+            },
+            &self.company_name(company)?,
+            &format!("{from} to {to}"),
+            &[
+                ("Date", Column::Date),
+                ("Party", Column::Text),
+                ("PAN", Column::Text),
+                ("Section", Column::Text),
+                ("Code", Column::Text),
+                ("Bill", Column::Text),
+                ("Amount", Column::Money),
+                ("Taxed amount", Column::Money),
+                ("Rate", Column::Percent),
+                ("Tax", Column::Money),
+                ("Challan", Column::Text),
+                ("Branch code", Column::Text),
+                ("Deposited", Column::Date),
+            ],
+        );
+        table.indian_digits = true;
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT e.date, l.name, e.pan, s.name, e.code, COALESCE(iv.reference, ''), e.base, e.taxed_base, e.rate, e.tax,
+                    d.challan, d.branch_code, dv.date, e.voucher_id
+             FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id JOIN ledgers l ON l.id = e.party_ledger_id
+             LEFT JOIN invoices i ON i.id = e.invoice_id LEFT JOIN vouchers iv ON iv.id = i.voucher_id
+             {DEPOSIT} LEFT JOIN vouchers dv ON dv.id = d.voucher_id
+             WHERE e.company_id = ?1 AND e.date BETWEEN ?2 AND ?3 AND s.collected = ?4 AND (e.tax > 0 OR ?5) AND {LIVE}
+             ORDER BY e.date, e.id"
+        ))?;
+        let mut rows = statement.query(params![company, from, to, collected, with_untaxed])?;
+        let mut sums = [0_i128; 3];
+        let mut unknown = 0;
+        while let Some(r) = rows.next()? {
+            let text = |index| {
+                r.get::<_, Option<String>>(index)
+                    .map(Option::unwrap_or_default)
+            };
+            if unpaid_only && r.get::<_, Option<String>>(12)?.is_some() {
+                continue;
+            }
+            let pan = text(2)?;
+            let tax: i64 = r.get(9)?;
+            unknown += usize::from(pan.is_empty() && tax > 0);
+            let (base, taxed): (i64, i64) = (r.get(6)?, r.get(7)?);
+            for (sum, value) in sums.iter_mut().zip([base, taxed, tax]) {
+                *sum += i128::from(value);
+            }
+            table.push_styled(
+                vec![
+                    text(0)?.into(),
+                    text(1)?.into(),
+                    pan.into(),
+                    text(3)?.into(),
+                    text(4)?.into(),
+                    text(5)?.into(),
+                    base.into(),
+                    taxed.into(),
+                    r.get::<_, i64>(8)?.into(),
+                    tax.into(),
+                    text(10)?.into(),
+                    text(11)?.into(),
+                    text(12)?.into(),
+                ],
+                RowStyle::Normal,
+                0,
+                r.get(13)?,
+            );
+        }
+        let mut total = vec!["Total".into()];
+        total.extend((0..5).map(|_| "".into()));
+        total.extend([sums[0].into(), sums[1].into(), "".into(), sums[2].into()]);
+        total.extend((0..3).map(|_| "".into()));
+        table.push_styled(total, RowStyle::Total, 0, None);
+        if unknown > 0 {
+            table.notes.push(format!(
+                "{unknown} entries have no valid PAN and use the higher rate"
+            ));
+        }
+        Ok(table)
+    }
+}
+
+/// Tax ledgers can settle a supplier's bill, as the tax is paid for them.
+pub(crate) fn is_tax_ledger(conn: &Connection, company: i64, ledger: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM tds_sections WHERE company_id = ?1 AND ledger_id = ?2 AND collected = 0 LIMIT 1",
+            params![company, ledger],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_rates_and_deposits() {
+        let mut store = Store::memory().unwrap();
+        let company = store.create_company("Tax").unwrap();
+        let payable = store
+            .create_ledger(company, "TDS", Category::Liability)
+            .unwrap();
+        let bank = store
+            .create_ledger(company, "Current", Category::Asset)
+            .unwrap();
+        let party = store
+            .create_ledger(company, "Builder", Category::Liability)
+            .unwrap();
+        store
+            .save_tds_sections(company, &common_sections(payable))
+            .unwrap();
+        let section = |store: &Store, name: &str| {
+            store
+                .tds_sections(company)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap()
+        };
+        let mut deduct = |store: &mut Store, name: &str, rupees: i64, date: &str| {
+            let section = section(store, name);
+            let (working, _) = store
+                .deduct_tds(
+                    company,
+                    &Deduction {
+                        section: &section,
+                        party,
+                        base: rupees * 100,
+                        date,
+                        invoice: None,
+                        tax: None,
+                        number: "J1",
+                        narration: "",
+                    },
+                )
+                .unwrap();
+            (working.taxed_base / 100, working.tax / 100)
+        };
+        let mut details = store.ledger_details(company, party).unwrap();
+        details.pan = "ABCPK1234F".into();
+        store.save_ledger_details(company, party, &details).unwrap();
+        // One bill above the limit is taxed by itself.
+        assert_eq!(
+            deduct(&mut store, "Contracts", 25_000, "2026-04-10"),
+            (0, 0)
+        );
+        assert_eq!(
+            deduct(&mut store, "Contracts", 40_000, "2026-05-10"),
+            (40_000, 400)
+        );
+        // Above the yearly limit the earlier bill is caught up.
+        assert_eq!(
+            deduct(&mut store, "Contracts", 50_000, "2026-06-10"),
+            (75_000, 750)
+        );
+        // A new year starts again in April.
+        assert_eq!(
+            deduct(&mut store, "Contracts", 25_000, "2027-04-01"),
+            (0, 0)
+        );
+        // Exactly at the limit nothing is due.
+        assert_eq!(
+            deduct(&mut store, "Rent of premises", 50_000, "2026-05-01"),
+            (0, 0)
+        );
+        assert_eq!(
+            deduct(&mut store, "Rent of premises", 50_001, "2026-06-01"),
+            (50_001, 5_000)
+        );
+        // Only the excess for goods.
+        assert_eq!(
+            deduct(&mut store, "Purchase of goods", 4_900_000, "2026-05-01"),
+            (0, 0)
+        );
+        assert_eq!(
+            deduct(&mut store, "Purchase of goods", 300_000, "2026-05-02"),
+            (200_000, 200)
+        );
+        assert_eq!(
+            deduct(&mut store, "Purchase of goods", 100_000, "2026-05-03"),
+            (100_000, 100)
+        );
+        // Without a PAN the higher rate applies.
+        details.pan = "UNKNOWN".into();
+        store.save_ledger_details(company, party, &details).unwrap();
+        assert_eq!(
+            deduct(&mut store, "Professional fees", 60_000, "2026-05-03"),
+            (60_000, 12_000)
+        );
+
+        let mut deposit = |store: &mut Store, number: &str| {
+            store.deposit_tds(
+                company,
+                None,
+                "2026-05-31",
+                bank,
+                "2026-06-07",
+                number,
+                "00012",
+                "0510001",
+            )
+        };
+        let (voucher, total) = deposit(&mut store, "P1").unwrap();
+        assert_eq!(total, (400 + 200 + 100 + 12_000) * 100);
+        assert!(deposit(&mut store, "P2").is_err());
+        // A reversed payment leaves the tax waiting again.
+        store
+            .reverse_voucher(company, voucher, "2026-06-08", "R1", "Bounced")
+            .unwrap();
+        assert_eq!(deposit(&mut store, "P3").unwrap().1, total);
+    }
+}
