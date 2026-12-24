@@ -1,9 +1,9 @@
 //! Refundable credit and cash movements against posted invoice notes.
 
-use crate::inventory::{ledger_category, InvoiceKind};
+use crate::inventory::InvoiceKind;
 use crate::{
-    insert_voucher_draft, parse_date, required, Category, Error, Posting, Result, Store,
-    VoucherDraft, VoucherKind,
+    insert_voucher_draft, parse_date, required, Error, Posting, Result, Store, VoucherDraft,
+    VoucherKind,
 };
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -256,9 +256,9 @@ impl Store {
                 "Enter a positive refund within the remaining credit".into(),
             ));
         }
-        if bank == party || ledger_category(&tx, company, bank)? != Category::Asset {
+        if bank == party || !crate::banking::holds_money(&tx, company, bank)? {
             return Err(Error::Validation(
-                "Select a cash or bank asset ledger different from the party".into(),
+                "Select a cash or bank ledger different from the party".into(),
             ));
         }
         let (kind, cash_amount) = match kind {

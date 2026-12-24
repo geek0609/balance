@@ -142,6 +142,13 @@ impl Context<'_> {
             .collect();
         pick("stock item", name, &list)
     }
+    /// The number given, or the next one.
+    pub fn document_number(&self, company: i64, papers: crate::reports::Papers) -> Result<String> {
+        match self.optional("number") {
+            Some(number) => Ok(number.to_owned()),
+            None => self.store.next_document_number(company, papers),
+        }
+    }
     /// The named godown, or the only one there is.
     pub fn godown(&self, company: i64, name: Option<&str>) -> Result<i64> {
         let list: Vec<_> = self

@@ -132,6 +132,51 @@ impl Store {
         Ok(invoice)
     }
 
+    /// Change an invoice. With choices the tax is worked out again, otherwise
+    /// the draft's tax and the saved return details stay.
+    pub fn update_gst_invoice(
+        &mut self,
+        company: i64,
+        invoice: i64,
+        draft: &InvoiceDraft,
+        choices: Option<&GstChoices>,
+    ) -> Result<()> {
+        let Some(choices) = choices else {
+            let voucher: i64 = self.conn.query_row(
+                "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
+                params![invoice, company],
+                |r| r.get(0),
+            )?;
+            let kept = self.saved_gst_lines(voucher)?;
+            let same = self.invoice_draft(company, invoice)?.total()? == draft.total()?;
+            self.update_invoice(company, invoice, draft)?;
+            if same && !kept.is_empty() {
+                let tx = self.conn.transaction()?;
+                write_lines(&tx, company, voucher, &kept)?;
+                tx.commit()?;
+            }
+            return Ok(());
+        };
+        let mut taxed = self.apply_gst(company, draft, choices)?;
+        let voucher: i64 = self.conn.query_row(
+            "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
+            params![invoice, company],
+            |r| r.get(0),
+        )?;
+        // Transport and portal details do not come from the lines.
+        let old = self.voucher_details(company, voucher)?;
+        taxed.details = VoucherDetails {
+            party_name: taxed.details.party_name,
+            party_gstin: taxed.details.party_gstin,
+            party_registration: taxed.details.party_registration,
+            place_of_supply: taxed.details.place_of_supply,
+            reverse_charge: taxed.details.reverse_charge,
+            ..old
+        };
+        self.update_invoice(company, invoice, &taxed.draft)?;
+        self.record_gst(company, invoice, &taxed)
+    }
+
     /// Keep the return details of an invoice made from an order or a note.
     pub fn record_gst(&mut self, company: i64, invoice: i64, taxed: &TaxedInvoice) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -268,7 +313,7 @@ impl Store {
             draft.tax_calculation = None;
         }
         if let Some(ledger) = choices.round_off {
-            let total: i128 = lines_total(&draft)?;
+            let total: i128 = draft.total()?;
             let difference = (total + 50).div_euclid(100) * 100 - total;
             if difference != 0 {
                 draft.adjustments.push(InvoiceAdjustment {
@@ -810,28 +855,4 @@ fn rated(rate: super::Rate, taxable: i64) -> GstLine {
         cess: rate.cess,
         ..Default::default()
     }
-}
-
-fn lines_total(draft: &InvoiceDraft) -> Result<i128> {
-    let mut total = i128::from(draft.tax_amount);
-    for line in &draft.lines {
-        let (amount, _) = inventory::discounted_line_amount_with_basis(
-            line.billed_quantity.unwrap_or(line.quantity),
-            line.unit_price,
-            &line.discount,
-            line.rate_basis.as_ref(),
-        )?;
-        total += i128::from(amount);
-    }
-    total += draft
-        .additional_taxes
-        .iter()
-        .map(|tax| i128::from(tax.amount))
-        .sum::<i128>();
-    total += draft
-        .adjustments
-        .iter()
-        .map(|charge| i128::from(charge.amount))
-        .sum::<i128>();
-    Ok(total)
 }

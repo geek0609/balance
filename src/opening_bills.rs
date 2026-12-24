@@ -248,6 +248,7 @@ pub(crate) fn insert_opening_bill(
         draft.party_ledger_id,
         reference,
         &[reference],
+        &opening.to_string(),
         None,
     )?;
     let control = opening::ensure_control(conn, company)?;

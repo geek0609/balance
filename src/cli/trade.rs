@@ -265,7 +265,12 @@ fn voucher_id(c: &Context<'_>) -> Result<i64> {
         .ok_or_else(|| Error::Validation("Enter the voucher id".into()))
 }
 
-fn number(c: &Context<'_>, company: i64, kind: crate::VoucherKind, date: &str) -> Result<String> {
+pub(super) fn number(
+    c: &Context<'_>,
+    company: i64,
+    kind: crate::VoucherKind,
+    date: &str,
+) -> Result<String> {
     let own = c
         .optional("voucher-type")
         .map(|name| own_type(c, company, name, kind))
@@ -738,7 +743,7 @@ pub(super) fn invoice_draft(
             let (ledger, value) = pair(entry)?;
             Ok(InvoiceAdjustment {
                 ledger_id: c.ledger_named(company, &ledger)?,
-                amount: amount(&value)?,
+                amount: super::signed_amount(&value)?,
                 description: ledger,
             })
         })

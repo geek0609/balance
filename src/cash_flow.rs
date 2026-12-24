@@ -1,6 +1,6 @@
 //! Cash movement reporting with explicit ledger and voucher classifications.
 use crate::inventory::ledger_category;
-use crate::{parse_date, required, Category, Error, Result, Store, VoucherKind};
+use crate::{parse_date, required, Error, Result, Store, VoucherKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -143,9 +143,11 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let category = ledger_category(&tx, company, ledger)?;
-        if role == CashRole::Cash && category != Category::Asset {
-            return Err(Error::Validation("A cash ledger must be an asset".into()));
+        ledger_category(&tx, company, ledger)?;
+        if role == CashRole::Cash && !crate::banking::holds_money(&tx, company, ledger)? {
+            return Err(Error::Validation(
+                "A cash ledger must be an asset or a bank account".into(),
+            ));
         }
         let previous: Option<String> = tx.query_row(
             "SELECT role FROM cash_flow_ledger_rules WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC LIMIT 1",

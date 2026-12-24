@@ -156,7 +156,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("employee", _) => Source::Employee,
         ("pay", _) => Source::PayHead,
         ("list", _) => Source::PriceList,
-        ("invoice", _) => Source::Invoice,
+        ("invoice" | "bill", _) => Source::Invoice,
         ("order", _) => Source::Order,
         ("quotation", _) => Source::Quotation,
         ("note", _) => Source::Note,

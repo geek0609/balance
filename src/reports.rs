@@ -64,6 +64,44 @@ pub fn financial_year(date: &str, starts: &str) -> Result<Period> {
     Period::new(&start.to_string(), &end.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Papers {
+    Orders,
+    Quotations,
+    Notes,
+}
+
+/// The number after the highest one, with the same letters and zeros in front.
+fn following(references: &[String]) -> String {
+    let mut best: Option<(u64, &str, usize)> = None;
+    for reference in references {
+        let prefix = reference.trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = reference.len() - prefix.len();
+        if let Ok(number) = reference[prefix.len()..].parse::<u64>() {
+            if best.is_none_or(|(top, ..)| number > top) {
+                best = Some((number, prefix, digits));
+            }
+        }
+    }
+    best.map_or("1".into(), |(number, prefix, digits)| {
+        format!("{prefix}{:0digits$}", number.saturating_add(1))
+    })
+}
+
+/// The financial year of a date in a company. Document numbers start again
+/// every year, so the same number may be used once in each.
+pub(crate) fn year_of(conn: &rusqlite::Connection, company: i64, date: &str) -> Result<Period> {
+    use rusqlite::OptionalExtension;
+    let starts: Option<Option<String>> = conn
+        .query_row(
+            "SELECT financial_year_start FROM company_profiles WHERE company_id = ?1",
+            [company],
+            |r| r.get(0),
+        )
+        .optional()?;
+    financial_year(date, &starts.flatten().unwrap_or_default())
+}
+
 /// Account groups and ledgers arranged for printing.
 struct Tree {
     groups: HashMap<i64, AccountGroup>,
@@ -1505,27 +1543,29 @@ impl Store {
              WHERE v.company_id = ?1 AND v.kind = ?2 AND v.date BETWEEN ?3 AND ?4
                AND v.reference NOT GLOB 'MJ-[0-9]*' AND COALESCE(t.prefix || t.suffix, '') = ''",
         )?;
-        let mut best: Option<(u64, String, usize)> = None;
         let rows = statement
             .query_map(params![company, kind.as_str(), year.from, year.to], |r| {
                 r.get::<_, String>(0)
-            })?;
-        for reference in rows {
-            let reference = reference?;
-            let digits = reference.len()
-                - reference
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .len();
-            let (prefix, number) = reference.split_at(reference.len() - digits);
-            if let Ok(number) = number.parse::<u64>() {
-                if best.as_ref().is_none_or(|(top, ..)| number > *top) {
-                    best = Some((number, prefix.to_owned(), digits));
-                }
-            }
-        }
-        Ok(best.map_or("1".into(), |(number, prefix, digits)| {
-            format!("{prefix}{:0digits$}", number.saturating_add(1))
-        }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(following(&rows))
+    }
+
+    /// The number after the highest one on orders, quotations or notes.
+    pub fn next_document_number(&self, company: i64, papers: Papers) -> Result<String> {
+        let table = match papers {
+            Papers::Orders => "orders",
+            Papers::Quotations => "quotations",
+            Papers::Notes => "stock_notes",
+        };
+        let rows = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT reference FROM {table} WHERE company_id = ?1"
+            ))?
+            .query_map([company], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(following(&rows))
     }
 
     /// Run a read-only SQL query.

@@ -15,6 +15,7 @@ use crate::{
     invoice_returns::StockReturnDraft,
     orders::{OrderDraft, OrderLine},
     parse_quantity,
+    reports::Papers,
     stock_notes::{StockNoteDraft, StockNoteLineDraft},
     tables::{ColumnKind as Column, ReportTable},
     Error, InvoiceKind, Result, VoucherKind,
@@ -22,7 +23,7 @@ use crate::{
 use serde_json::json;
 
 const DATE: Arg = arg("date", Date, "Defaults to today");
-const NUMBER: Arg = arg("number", Text, "Number of the document").must();
+const NUMBER: Arg = arg("number", Text, "Defaults to the next one");
 const REASON: Arg = arg("reason", Text, "Reason").must();
 const SIDE: Arg = arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must();
 const PARTY: Arg = arg("party", Name, "Customer or supplier ledger").must();
@@ -61,7 +62,7 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[SIDE, PARTY, NUMBER, DATE, EXPECTED, LINE, NOTES],
         run: |c| {
             let company = c.company()?;
-            let draft = order_draft(c, company)?;
+            let draft = order_draft(c, company, Papers::Orders)?;
             let id = c.store.create_order(company, &draft)?;
             done(id, format!("Order {} created", draft.reference))
         },
@@ -202,7 +203,7 @@ pub(super) const COMMANDS: &[Command] = &[
         ],
         run: |c| {
             let company = c.company()?;
-            let draft = order_draft(c, company)?;
+            let draft = order_draft(c, company, Papers::Quotations)?;
             let valid = c.date("valid-through")?;
             let id = c.store.create_quotation(company, &draft, valid.as_deref())?;
             done(id, format!("Quotation {} created", draft.reference))
@@ -214,7 +215,7 @@ pub(super) const COMMANDS: &[Command] = &[
         writes: true,
         args: &[
             QUOTE,
-            arg("number", Text, "Order number").must(),
+            arg("number", Text, "Order number. Defaults to the next one"),
             DATE,
             EXPECTED,
         ],
@@ -223,7 +224,7 @@ pub(super) const COMMANDS: &[Command] = &[
             let quote = find_quote(c, company)?;
             let date = c.date_or_today("date")?;
             let expected = c.date("expected")?;
-            let number = c.text("number").to_owned();
+            let number = c.document_number(company, Papers::Orders)?;
             let id = c
                 .store
                 .convert_quotation(company, quote, &number, &date, expected.as_deref())?;
@@ -588,7 +589,7 @@ fn find_note(c: &Context<'_>, company: i64) -> Result<crate::stock_notes::StockN
     Ok(notes.swap_remove(at))
 }
 
-fn order_draft(c: &Context<'_>, company: i64) -> Result<OrderDraft> {
+fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDraft> {
     let lines = c
         .list("line")
         .iter()
@@ -608,7 +609,7 @@ fn order_draft(c: &Context<'_>, company: i64) -> Result<OrderDraft> {
     Ok(OrderDraft {
         kind: invoice_kind(c.text("kind")),
         party_ledger_id: c.ledger(company, "party")?,
-        reference: c.text("number").to_owned(),
+        reference: c.document_number(company, papers)?,
         date: c.date_or_today("date")?,
         expected_on: c.date("expected")?,
         notes: c.text("notes").to_owned(),
@@ -774,7 +775,7 @@ fn note_create(c: &mut Context<'_>) -> Result<Output> {
     let draft = StockNoteDraft {
         kind,
         date: c.date_or_today("date")?,
-        reference: c.text("number").to_owned(),
+        reference: c.document_number(company, Papers::Notes)?,
         party_ledger_id: party,
         order_id: order,
         narration: c.text("narration").to_owned(),
@@ -878,7 +879,18 @@ fn invoice_return(c: &mut Context<'_>) -> Result<Output> {
         };
         taxes = share_of_tax(c, company, &invoice, &returned, value)?;
     }
-    let (number, reason) = (c.text("number").to_owned(), c.text("reason").to_owned());
+    let number = match c.optional("number") {
+        Some(number) => number.to_owned(),
+        None => {
+            let kind = if invoice.kind == InvoiceKind::Sale {
+                VoucherKind::CreditNote
+            } else {
+                VoucherKind::DebitNote
+            };
+            c.store.next_voucher_number(company, kind, &date)?
+        }
+    };
+    let reason = c.text("reason").to_owned();
     let id = if returned.is_empty() {
         reductions.extend(taxes);
         c.store

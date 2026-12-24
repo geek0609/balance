@@ -1,9 +1,9 @@
 //! Cash receipts and payments that use named note credit.
 use crate::bill_note_credits::read_credits;
-use crate::inventory::{ledger_category, InvoiceKind};
+use crate::inventory::InvoiceKind;
 use crate::settlement_discounts::postings;
 use crate::{
-    insert_voucher_draft, params, parse_date, required, Category, Connection, Error, Result, Store,
+    insert_voucher_draft, params, parse_date, required, Connection, Error, Result, Store,
     VoucherDraft, VoucherKind,
 };
 use chrono::NaiveDate;
@@ -109,9 +109,9 @@ pub(crate) fn post_refund_voucher(
     narration: &str,
     total: i64,
 ) -> Result<i64> {
-    if bank == party || ledger_category(conn, company, bank)? != Category::Asset {
+    if bank == party || !crate::banking::holds_money(conn, company, bank)? {
         return Err(Error::Validation(
-            "Select a cash or bank asset ledger different from the party".into(),
+            "Select a cash or bank ledger different from the party".into(),
         ));
     }
     let kind = match cash_kind {

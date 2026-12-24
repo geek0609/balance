@@ -49,6 +49,7 @@ pub mod opening;
 pub mod opening_bills;
 mod order_lots;
 pub mod orders;
+pub mod party_money;
 pub mod payroll;
 pub mod payroll_payments;
 pub mod periods;
@@ -1903,6 +1904,19 @@ fn seed_groups(conn: &Connection, company_id: i64) -> Result<()> {
             Category::Liability,
             Some("Loans (Liability)"),
         ),
+        (
+            "Bank OD A/c",
+            Category::Liability,
+            Some("Loans (Liability)"),
+        ),
+        (
+            "Bank OCC A/c",
+            Category::Liability,
+            Some("Loans (Liability)"),
+        ),
+        ("Branch / Divisions", Category::Liability, Some("Liability")),
+        ("Suspense A/c", Category::Liability, Some("Liability")),
+        ("Misc. Expenses (ASSET)", Category::Asset, Some("Asset")),
         ("Capital Account", Category::Equity, Some("Equity")),
         ("Reserves & Surplus", Category::Equity, Some("Equity")),
         ("Sales Accounts", Category::Income, Some("Income")),

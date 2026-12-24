@@ -11,6 +11,7 @@ use std::{
 mod admin;
 mod books;
 mod documents;
+pub mod entry;
 pub mod forms;
 mod gst;
 mod lookup;
@@ -224,6 +225,13 @@ impl Context<'_> {
     }
 }
 
+/// An amount that may be below zero.
+pub(crate) fn signed_amount(text: &str) -> Result<i64> {
+    match text.trim().strip_prefix('-') {
+        Some(rest) => amount(rest).map(|value| -value),
+        None => amount(text),
+    }
+}
 pub(crate) fn amount(text: &str) -> Result<i64> {
     crate::parse_amount(&text.replace(',', ""))
 }
@@ -322,6 +330,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
     [
         books::COMMANDS,
         trade::COMMANDS,
+        entry::COMMANDS,
         vouchers::COMMANDS,
         documents::COMMANDS,
         stock::COMMANDS,
@@ -1085,7 +1094,100 @@ mod tests {
     impl Drop for Desk {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("db.lock"));
         }
+    }
+
+    #[test]
+    fn money_from_a_party_settles_bills_and_numbers_restart_every_year() {
+        let desk = Desk::new("party");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str, reason: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                reason,
+            );
+        };
+        run(r#"ledger create "Axis OD" --under "Bank OD A/c""#);
+        run(r#"ledger create Discount --under "Indirect Expenses""#);
+        for year in ["2026", "2027"] {
+            for day in ["05", "06"] {
+                run(&format!(
+                    r#"invoice create --kind sale --party Asha --date {year}-05-{day} --line "Bolt; qty=1; rate=100""#
+                ));
+            }
+            let money = run(&format!(
+                r#"party receive --party Asha --bank "Axis OD" --amount 145 --date {year}-05-07 --discount Discount=5 --oldest"#
+            ));
+            assert_eq!(money["number"], "1");
+            assert_eq!(money["against_bills"], "150.00");
+            let money = run(&format!(
+                r#"party receive --party Asha --bank Bank --amount 60 --date {year}-05-08 --bill 2=50 --narration "By NEFT""#
+            ));
+            assert_eq!(money["on_account"], "10.00");
+            let shown = run(&format!("voucher show {}", money["id"]));
+            assert_eq!(shown["narration"], "By NEFT");
+            let money = run(&format!(
+                "party receive --party Asha --bank Bank --amount 7 --date {year}-05-08"
+            ));
+            assert_eq!(money["on_account"], "7.00");
+        }
+        no(
+            "party receive --party Asha --bank Bank --bill 9=5",
+            "no open bill 9",
+        );
+        for (date, number) in [("2026-05-09", "Order 1 "), ("2027-05-09", "Order 2 ")] {
+            let order = run(&format!(
+                r#"order create --kind sale --party Asha --date {date} --line "Bolt; qty=1; rate=100""#
+            ));
+            assert!(order["message"].as_str().unwrap().contains(number));
+        }
+        let owed = desk.row(&["ledger", "list"], "name", "Asha");
+        assert_eq!(owed["balance"], "-17.00");
+    }
+
+    #[test]
+    fn a_settled_invoice_can_still_be_corrected() {
+        let desk = Desk::new("correct");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str, reason: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                reason,
+            );
+        };
+        run(
+            r#"invoice create --kind sale --party Asha --number A1 --date 2026-05-05 --line "Bolt; qty=2; rate=100" --supplier-number X9"#,
+        );
+        run("invoice settle A1 --bank Bank --amount 150 --date 2026-05-06");
+        no(
+            r#"invoice update A1 --line "Bolt; qty=1; rate=100""#,
+            "less than the 150.00",
+        );
+        no("invoice update A1 --date 2026-05-07", "first settled");
+        no("invoice update A1 --party Metro", "Give all the lines");
+        let changed = run(
+            r#"invoice update A1 --line "Bolt; qty=3; rate=100" --charge Rent=-20 --number A2"#,
+        );
+        assert_eq!(changed["total"], "280.00");
+        run("invoice update A2 --narration Checked");
+        let shown = run("invoice show A2");
+        assert_eq!(shown["outstanding"], "130.00");
+        assert_eq!(shown["supplier_number"], "X9");
+        let stock = desk.row(&["item", "list"], "name", "Bolt");
+        assert_eq!(stock["quantity"], "97");
     }
 
     #[test]

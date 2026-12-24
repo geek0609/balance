@@ -1,5 +1,5 @@
 //! Manual clearance of cash and bank ledger postings.
-use crate::{parse_amount, parse_date, required, Category, Error, Result, Store};
+use crate::{parse_amount, parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
@@ -127,20 +127,47 @@ pub(crate) fn ensure_no_bank_clearance(
     }
     Ok(())
 }
-fn asset_ledger(conn: &Connection, company: i64, ledger: i64) -> Result<()> {
-    let category: Option<String> = conn
+/// Groups at and below the bank groups, as `bank(id)` for company ?1.
+pub(crate) const BANKS: &str = "WITH RECURSIVE bank(id) AS (
+        SELECT id FROM account_groups WHERE company_id = ?1 AND name IN ('Bank Accounts', 'Bank OD A/c', 'Bank OCC A/c')
+        UNION SELECT g.id FROM account_groups g JOIN bank b ON g.parent_id = b.id)";
+
+/// Money can be received in and paid from assets and bank borrowing accounts.
+pub(crate) fn holds_money(conn: &Connection, company: i64, ledger: i64) -> Result<bool> {
+    let found: Option<bool> = conn
         .query_row(
-            "SELECT category FROM ledgers WHERE id = ?1 AND company_id = ?2",
-            params![ledger, company],
+            &format!(
+                "{BANKS} SELECT category = 'Asset' OR COALESCE(group_id IN (SELECT id FROM bank), 0)
+                 FROM ledgers WHERE id = ?2 AND company_id = ?1"
+            ),
+            params![company, ledger],
             |r| r.get(0),
         )
         .optional()?;
-    if category.as_deref() != Some(Category::Asset.as_str()) {
+    found.ok_or_else(|| Error::Validation("Ledger not found in the selected company".into()))
+}
+fn asset_ledger(conn: &Connection, company: i64, ledger: i64) -> Result<()> {
+    if !holds_money(conn, company, ledger)? {
         return Err(Error::Validation(
-            "Select an asset ledger in the selected company".into(),
+            "Select an asset or bank ledger in the selected company".into(),
         ));
     }
     Ok(())
+}
+impl Store {
+    /// Cash, bank and overdraft ledgers, which receipts and payments go through.
+    pub fn money_ledgers(&self, company: i64) -> Result<Vec<(i64, String)>> {
+        let mut statement = self.conn.prepare_cached(
+            "WITH RECURSIVE bank(id) AS (
+                SELECT id FROM account_groups WHERE company_id = ?1
+                    AND name IN ('Bank Accounts', 'Bank OD A/c', 'Bank OCC A/c', 'Cash-in-Hand')
+                UNION SELECT g.id FROM account_groups g JOIN bank b ON g.parent_id = b.id)
+             SELECT id, name FROM ledgers
+             WHERE company_id = ?1 AND group_id IN (SELECT id FROM bank) ORDER BY name",
+        )?;
+        let rows = statement.query_map([company], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 fn record_clearance(
     conn: &Connection,

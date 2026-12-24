@@ -387,17 +387,17 @@ fn insert_advance_voucher(
         {
             return Err(Error::Validation("The opening advance needs an original date on or before its opening date and the opening difference ledger".into()));
         }
-    } else if ledger_category(conn, company, draft.bank_ledger_id)? != Category::Asset {
-        return Err(Error::Validation(
-            "The cash or bank ledger must be an asset".into(),
-        ));
+    } else if !crate::banking::holds_money(conn, company, draft.bank_ledger_id)? {
+        return Err(Error::Validation("Choose a cash or bank ledger".into()));
     }
     if draft.party_ledger_id == draft.bank_ledger_id {
         return Err(Error::Validation(
             "Choose a different ledger for cash or bank".into(),
         ));
     }
-    let key = reference.to_lowercase();
+    // Numbers start again every year.
+    let year = crate::reports::year_of(conn, company, &date.to_string())?;
+    let key = format!("{} {}", &year.from[..4], reference.to_lowercase());
     let duplicate: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM advance_vouchers
                        WHERE company_id = ?1 AND kind = ?2 AND party_ledger_id = ?3 AND reference_key = ?4)",

@@ -281,6 +281,30 @@ pub struct InvoiceDraft {
     pub lines: Vec<InvoiceLine>,
     pub adjustments: Vec<InvoiceAdjustment>,
 }
+impl InvoiceDraft {
+    /// What the party owes: lines, taxes and charges.
+    pub fn total(&self) -> Result<i128> {
+        let mut total = i128::from(self.tax_amount);
+        for line in &self.lines {
+            total += i128::from(line.net_amount()?);
+        }
+        let taxes = self.additional_taxes.iter().map(|tax| tax.amount);
+        let charges = self.adjustments.iter().map(|charge| charge.amount);
+        Ok(total + taxes.chain(charges).map(i128::from).sum::<i128>())
+    }
+}
+impl InvoiceLine {
+    /// The billed quantity at its rate, less the discount.
+    pub fn net_amount(&self) -> Result<i64> {
+        let (amount, _) = discounted_line_amount_with_basis(
+            self.billed_quantity.unwrap_or(self.quantity),
+            self.unit_price,
+            &self.discount,
+            self.rate_basis.as_ref(),
+        )?;
+        Ok(amount)
+    }
+}
 #[derive(Debug, Clone)]
 pub struct InvoiceSummary {
     pub id: i64,
@@ -407,6 +431,18 @@ pub struct OutstandingInvoice {
     pub age_days: i64,
     /// Days after the due date, if one is set. Zero means not overdue yet.
     pub overdue_days: Option<i64>,
+}
+/// One receipt from or payment to a party. The cash is what the bills and the
+/// amount on account add up to, less the discounts.
+#[derive(Debug, Clone, Copy)]
+pub struct PartyMoney<'a> {
+    pub bank_ledger_id: i64,
+    pub date: &'a str,
+    pub reference: &'a str,
+    pub narration: &'a str,
+    pub bills: &'a [BillSettlementAllocation],
+    pub on_account: i64,
+    pub discounts: &'a [crate::settlement_discounts::SettlementDiscount],
 }
 #[derive(Debug, Clone, Default)]
 pub struct PartyOutstanding {
@@ -834,6 +870,7 @@ fn prepare_invoice(
         draft.party_ledger_id,
         &reference,
         &bill_references,
+        &date,
         excluding,
     )?;
     let direction = if draft.kind == InvoiceKind::Sale {
@@ -951,24 +988,34 @@ pub(crate) fn check_invoice_references(
     party: i64,
     reference: &str,
     bill_references: &[&str],
+    date: &str,
     excluding: Option<i64>,
 ) -> Result<()> {
+    let year = crate::reports::year_of(conn, company_id, date)?;
     let mut stmt = conn.prepare_cached(
         "SELECT v.reference, CASE WHEN EXISTS(SELECT 1 FROM postings p WHERE p.voucher_id = v.id)
                 THEN COALESCE(b.reference, i.bill_reference, v.reference) END
          FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
          LEFT JOIN invoice_bill_splits b ON b.invoice_id = i.id
          WHERE i.company_id = ?1 AND i.kind = ?2 AND i.party_ledger_id = ?3
-               AND (?4 IS NULL OR i.id != ?4)",
+               AND (?4 IS NULL OR i.id != ?4) AND v.date BETWEEN ?5 AND ?6",
     )?;
     let key = reference.to_lowercase();
     let bill_keys: HashSet<_> = bill_references
         .iter()
         .map(|reference| reference.to_lowercase())
         .collect();
-    for existing in stmt.query_map(params![company_id, kind.as_str(), party, excluding], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-    })? {
+    for existing in stmt.query_map(
+        params![
+            company_id,
+            kind.as_str(),
+            party,
+            excluding,
+            year.from,
+            year.to
+        ],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    )? {
         let (reference, bill_reference) = existing?;
         if reference.trim().to_lowercase() == key {
             return Err(Error::Validation(
@@ -1322,6 +1369,59 @@ fn read_invoice_lines(
             .push(complete_line(line, terms, stock)?);
     }
     Ok(lines)
+}
+/// Receipts, payments and advances stay on an invoice that is changed, so it
+/// must still cover them.
+fn check_settled_edit(
+    conn: &Connection,
+    company: i64,
+    invoice: i64,
+    draft: &InvoiceDraft,
+) -> Result<()> {
+    let (first, applied): (Option<String>, i64) = conn.query_row(
+        "SELECT MIN(date), COALESCE(SUM(amount), 0) FROM (
+             SELECT v.date, CASE WHEN r.settlement_voucher_id IS NULL THEN s.amount ELSE 0 END AS amount
+             FROM invoice_settlements s JOIN vouchers v ON v.id = s.voucher_id
+             LEFT JOIN settlement_reversals r ON r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id
+             WHERE s.company_id = ?1 AND s.invoice_id = ?2
+             UNION ALL SELECT date, CASE WHEN released_on IS NULL THEN amount ELSE 0 END
+             FROM advance_allocations WHERE company_id = ?1 AND invoice_id = ?2)",
+        params![company, invoice],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(first) = first else {
+        return Ok(());
+    };
+    let refuse = |reason: String| Err(Error::Validation(reason));
+    let (kind, party): (String, i64) = conn.query_row(
+        "SELECT kind, party_ledger_id FROM invoices WHERE company_id = ?1 AND id = ?2",
+        params![company, invoice],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if kind != draft.kind.as_str() || party != draft.party_ledger_id {
+        return refuse(
+            "The party of an invoice with receipts or payments cannot be changed".into(),
+        );
+    }
+    if !draft.bill_splits.is_empty() || !crate::bill_splits::read(conn, invoice, None)?.is_empty() {
+        return refuse(
+            "An invoice split into several bills cannot be edited after receipts or payments"
+                .into(),
+        );
+    }
+    if parse_date(&draft.date)? > parse_date(&first)? {
+        return refuse(format!(
+            "The invoice date cannot be after {first}, when it was first settled"
+        ));
+    }
+    let total = draft.total()?;
+    if total < i128::from(applied) {
+        return refuse(format!(
+            "The invoice cannot be less than the {} already settled",
+            crate::format_amount(applied)
+        ));
+    }
+    Ok(())
 }
 fn copy_invoice_line_revisions(conn: &Connection, invoice: i64, revision: i64) -> Result<()> {
     let mut stmt = conn.prepare_cached("SELECT id, item_id, quantity, unit_price, amount, location_id, batch_id, trade_ledger_id, discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity FROM invoice_lines WHERE invoice_id = ?1 ORDER BY id")?;
@@ -1847,12 +1947,10 @@ pub(crate) fn insert_settlement_on_connection(
     if allocations.is_empty() {
         return Err(Error::Validation("Select at least one invoice".into()));
     }
-    if ledger_category(conn, company_id, bank_ledger_id)? != Category::Asset
+    if !crate::banking::holds_money(conn, company_id, bank_ledger_id)?
         && !crate::tds::is_tax_ledger(conn, company_id, bank_ledger_id)?
     {
-        return Err(Error::Validation(
-            "Select an asset ledger for cash or bank".into(),
-        ));
+        return Err(Error::Validation("Select a cash or bank ledger".into()));
     }
     let mut seen = HashSet::new();
     let mut positions = HashMap::new();
@@ -1938,15 +2036,17 @@ pub(crate) fn insert_settlement_on_connection(
             ));
         }
         let mut paid = 0_i128;
-        let mut previous = conn.prepare_cached("SELECT s.amount, v.reference, rv.date FROM invoice_settlements s JOIN vouchers v ON v.id = s.voucher_id LEFT JOIN settlement_reversals r ON r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id LEFT JOIN vouchers rv ON rv.id = r.reversal_voucher_id WHERE s.invoice_id = ?1 AND s.company_id = ?2")?;
-        for row in previous.query_map(params![invoice_id, company_id], |r| {
+        let mut previous = conn.prepare_cached("SELECT s.amount, v.reference, rv.date, v.date BETWEEN ?3 AND ?4 FROM invoice_settlements s JOIN vouchers v ON v.id = s.voucher_id LEFT JOIN settlement_reversals r ON r.company_id = s.company_id AND r.settlement_voucher_id = s.voucher_id LEFT JOIN vouchers rv ON rv.id = r.reversal_voucher_id WHERE s.invoice_id = ?1 AND s.company_id = ?2")?;
+        let year = crate::reports::year_of(conn, company_id, &date)?;
+        for row in previous.query_map(params![invoice_id, company_id, year.from, year.to], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })? {
-            let (value, old_reference, reversal_date) = row?;
+            let (value, old_reference, reversal_date, same_year) = row?;
             if let Some(reversal_date) = reversal_date {
                 if parsed_date < parse_date(&reversal_date)? {
                     return Err(Error::Validation(
@@ -1957,7 +2057,7 @@ pub(crate) fn insert_settlement_on_connection(
             } else {
                 paid += i128::from(value);
             }
-            if old_reference.trim().to_lowercase() == reference.to_lowercase() {
+            if same_year && old_reference.trim().to_lowercase() == reference.to_lowercase() {
                 return Err(Error::Validation(
                     "Settlement reference already exists for an invoice".into(),
                 ));
@@ -3352,12 +3452,7 @@ impl Store {
                 "A reversed invoice cannot be edited".into(),
             ));
         }
-        let settled: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements WHERE company_id = ?1 AND invoice_id = ?2)", params![company_id, invoice_id], |r| r.get(0))?;
-        if settled {
-            return Err(Error::Validation(
-                "An invoice with receipts or payments cannot yet be edited".into(),
-            ));
-        }
+        check_settled_edit(&tx, company_id, invoice_id, draft)?;
         if crate::orders::linked_order(&tx, invoice_id)?.is_some() {
             return Err(Error::Validation(
                 "An invoice linked to an order cannot yet be edited".into(),
@@ -3377,12 +3472,6 @@ impl Store {
         )? {
             return Err(Error::Validation(
                 "An invoice with imported stock tracking references cannot be edited".into(),
-            ));
-        }
-        if crate::advances::invoice_allocation_state(&tx, company_id, invoice_id, None)?.has_history
-        {
-            return Err(Error::Validation(
-                "An invoice with advance allocation history cannot yet be edited".into(),
             ));
         }
         if crate::invoice_credits::state(&tx, company_id, invoice_id, None)?.has_history {
@@ -3888,6 +3977,7 @@ impl Store {
             allocations,
             parts,
             &[],
+            "",
         )
     }
 
@@ -3940,9 +4030,32 @@ impl Store {
             allocations,
             &parts,
             discounts,
+            "",
         )
     }
 
+    /// Money received from or paid to a party: bills settled, an amount kept
+    /// on account and discounts, all on one voucher.
+    pub fn settle_party(&mut self, company: i64, money: &PartyMoney<'_>) -> Result<i64> {
+        let on_account = [(money.on_account, None)];
+        let (voucher, _) = self.settle_bills_with_parts(
+            company,
+            money.bank_ledger_id,
+            money.date,
+            money.reference,
+            money.bills,
+            if money.on_account > 0 {
+                &on_account
+            } else {
+                &[]
+            },
+            money.discounts,
+            money.narration,
+        )?;
+        Ok(voucher)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn settle_bills_with_parts(
         &mut self,
         company_id: i64,
@@ -3952,7 +4065,12 @@ impl Store {
         allocations: &[BillSettlementAllocation],
         parts: &[(i64, Option<&crate::advances::AdvanceSourceBill>)],
         discounts: &[crate::settlement_discounts::SettlementDiscount],
+        narration: &str,
     ) -> Result<(i64, Vec<i64>)> {
+        let narrate = |usual: &'static str| match narration.trim() {
+            "" => usual.to_owned(),
+            own => own.to_owned(),
+        };
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -3993,7 +4111,7 @@ impl Store {
                     date: date.into(),
                     reference: reference.into(),
                     amount: advance,
-                    narration: "Invoice settlement and advance".into(),
+                    narration: narrate("Invoice settlement and advance"),
                 },
                 parts,
                 settled,
@@ -4011,7 +4129,7 @@ impl Store {
             date,
             reference,
             allocations,
-            "Invoice settlement",
+            &narrate("Invoice settlement"),
             advance_voucher,
             discounts,
             0,
@@ -4086,6 +4204,15 @@ impl Store {
         company_id: i64,
         as_of: &str,
     ) -> Result<Vec<OutstandingInvoice>> {
+        self.outstanding_bills(company_id, as_of, None)
+    }
+    /// Open bills, of one party if given.
+    pub fn outstanding_bills(
+        &self,
+        company_id: i64,
+        as_of: &str,
+        party: Option<i64>,
+    ) -> Result<Vec<OutstandingInvoice>> {
         let end = parse_date(as_of)?;
         let end_text = end.to_string();
         let mut result = Vec::new();
@@ -4095,6 +4222,7 @@ impl Store {
             None
         };
         let filter = InvoiceFilter {
+            party,
             to: Some(&end_text),
             ..InvoiceFilter::default()
         };

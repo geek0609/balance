@@ -1,5 +1,6 @@
 //! Cheque details of bank payments, and printing them on bank cheque leaves.
 use crate::{
+    banking::BANKS,
     details::{add_bank_instrument, BankInstrument},
     parse_date, required,
     tables::{escape, grouped, rupees_in_words, ColumnKind as Column, ReportTable},
@@ -7,11 +8,6 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension};
 use std::fmt::Write as _;
-
-/// Ledgers in or below the bank groups.
-const BANKS: &str = "WITH RECURSIVE bank(id) AS (
-        SELECT id FROM account_groups WHERE company_id = ?1 AND name IN ('Bank Accounts', 'Bank OD A/c', 'Bank OCC A/c')
-        UNION SELECT g.id FROM account_groups g JOIN bank b ON g.parent_id = b.id)";
 
 #[derive(Debug, Clone, Default)]
 pub struct Cheque {

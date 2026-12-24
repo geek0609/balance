@@ -126,11 +126,11 @@ impl Store {
                 "Payment date cannot precede the accrual date".into(),
             ));
         }
-        if ledger_category(&tx, company, draft.bank_ledger_id)? != Category::Asset
+        if !crate::banking::holds_money(&tx, company, draft.bank_ledger_id)?
             || ledger_category(&tx, company, payable)? != Category::Liability
         {
             return Err(Error::Validation(
-                "Choose an asset ledger for the payment".into(),
+                "Choose a cash or bank ledger for the payment".into(),
             ));
         }
         let state = payment_state(&tx, company, accrual, None)?;
