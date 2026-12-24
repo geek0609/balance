@@ -406,6 +406,7 @@ struct Globals {
     output: Option<PathBuf>,
     dry_run: bool,
     with_held: bool,
+    scenario: Option<String>,
     help: bool,
 }
 
@@ -517,14 +518,16 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
             object.insert("dry_run".into(), json!(true));
         }
         output
-    } else if globals.with_held {
+    } else if globals.with_held || globals.scenario.is_some() {
         if command.writes {
-            return Err(usage("--with-held is for reports"));
+            return Err(usage("--with-held and --scenario are for reports"));
         }
         rehearse(&store, |copy| {
             let context = Context::new(copy, &database, globals.company(), values.clone());
             let (company, day) = (context.company()?, last_day(&context)?);
-            copy.unrestricted(|copy| copy.include_held(company, &day))?;
+            copy.unrestricted(|copy| {
+                copy.include_held(company, &day, globals.scenario.as_deref())
+            })?;
             run_command(command, values, copy, &database, globals)
         })?
     } else {
@@ -618,6 +621,7 @@ fn take_globals(
             "--json" => globals.format = Some("json".into()),
             "--dry-run" => globals.dry_run = true,
             "--with-held" => globals.with_held = true,
+            "--scenario" => globals.scenario = Some(value()?),
             "--help" | "-h" => globals.help = true,
             _ => rest.push(word.clone()),
         }
@@ -855,6 +859,7 @@ const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
     --output FILE      Save the result to a new file\n  \
     --dry-run          Try a change on a temporary copy and report the result\n  \
     --with-held        Show a report as if held vouchers were posted. See held list\n  \
+    --scenario NAME    The same with only the held vouchers of a scenario. See scenario save\n  \
     --help             Show the options of a command\n\n\
     \"balance-cli commands\" lists every command and option as JSON.\n\
     Exit codes: 0 done, 1 refused or failed, 2 wrong usage.\n";
@@ -930,7 +935,7 @@ fn catalogue() -> Value {
                 option
             }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held"],
+        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held", "scenario"],
     })
 }
 
@@ -3561,6 +3566,42 @@ mod tests {
         assert!(report("2026-05-31", true));
         assert!(!report("2026-05-31", false));
         assert!(!report("2026-06-01", true));
+        let words = |scenario: &str| {
+            let args = [
+                "report",
+                "ledger",
+                "Rent",
+                "--from",
+                "2026-05-01",
+                "--to",
+                "2026-05-31",
+                "--scenario",
+                scenario,
+            ];
+            desk.ok(&args).to_string().contains("700.00")
+        };
+        desk.ok(&["scenario", "save", "Month end", "--count", "reversing"]);
+        desk.ok(&[
+            "scenario",
+            "save",
+            "Drafts",
+            "--count",
+            "optional",
+            "--count",
+            "memorandum",
+        ]);
+        desk.ok(&["scenario", "save", "Payments", "--voucher-type", "Payment"]);
+        assert!(words("month end"));
+        assert!(!words("Drafts"));
+        assert!(!words("Payments"));
+        desk.ok(&["scenario", "remove", "Drafts"]);
+        assert_eq!(
+            desk.ok(&["scenario", "list"])["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         desk.refused(&["held", "post", "1"], 1, "only counts in reports");
         desk.refused(&["held", "drop", "1", "--with-held"], 2, "for reports");
     }
@@ -3581,6 +3622,7 @@ mod tests {
                 "output",
                 "dry-run",
                 "with-held",
+                "scenario",
                 "json",
                 "help",
             ];

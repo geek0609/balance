@@ -8,6 +8,33 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub(crate) const TABLES: &[&str] = &["held_vouchers", "held_voucher_lines"];
+pub(crate) const SCENARIO_TABLES: &[&str] = &["scenarios"];
+
+pub(crate) fn migrate_scenarios(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scenarios(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            name TEXT NOT NULL,
+            name_key TEXT NOT NULL,
+            holds TEXT NOT NULL,
+            types TEXT NOT NULL,
+            UNIQUE(company_id, name_key)
+        );",
+    )?;
+    Ok(())
+}
+
+/// Which held vouchers a report counts.
+#[derive(Debug, Clone, Default)]
+pub struct Scenario {
+    pub id: i64,
+    pub name: String,
+    /// Empty for all kinds.
+    pub holds: Vec<Hold>,
+    /// Names of voucher types. Empty for all.
+    pub types: Vec<String>,
+}
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -281,13 +308,91 @@ impl Store {
             .ok_or_else(|| Error::Validation("It was posted meanwhile".into()))
     }
 
+    pub fn save_scenario(&mut self, company: i64, scenario: &Scenario) -> Result<i64> {
+        let name = crate::required(&scenario.name, "Scenario name")?;
+        let known = self.voucher_types(company)?;
+        for wanted in &scenario.types {
+            let base = VoucherKind::ALL
+                .into_iter()
+                .any(|kind| kind.as_str().eq_ignore_ascii_case(wanted));
+            if !base && !known.iter().any(|t| t.name.eq_ignore_ascii_case(wanted)) {
+                return Err(Error::Validation(format!(
+                    "There is no voucher type \"{wanted}\""
+                )));
+            }
+        }
+        let holds: Vec<_> = scenario.holds.iter().map(|h| h.as_str()).collect();
+        Ok(self.conn.query_row(
+            "INSERT INTO scenarios(company_id, name, name_key, holds, types) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(company_id, name_key) DO UPDATE SET holds = excluded.holds, types = excluded.types
+             RETURNING id",
+            params![company, name, name.to_lowercase(), holds.join("\n"), scenario.types.join("\n")],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn scenarios(&self, company: i64) -> Result<Vec<Scenario>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, name, holds, types FROM scenarios WHERE company_id = ?1 ORDER BY name",
+        )?;
+        let mut rows = statement.query([company])?;
+        let mut found = Vec::new();
+        while let Some(r) = rows.next()? {
+            found.push(Scenario {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                holds: r
+                    .get::<_, String>(2)?
+                    .lines()
+                    .map(Hold::parse)
+                    .collect::<Result<_>>()?,
+                types: r.get::<_, String>(3)?.lines().map(str::to_owned).collect(),
+            });
+        }
+        Ok(found)
+    }
+
+    pub fn remove_scenario(&mut self, company: i64, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM scenarios WHERE company_id = ?1 AND id = ?2",
+            [company, id],
+        )?;
+        Ok(())
+    }
+
     /// Enter the held vouchers that count on a day. For a temporary copy of
     /// the books only, to see what a report would show with them.
-    pub(crate) fn include_held(&mut self, company: i64, on: &str) -> Result<usize> {
+    pub(crate) fn include_held(
+        &mut self,
+        company: i64,
+        on: &str,
+        scenario: Option<&str>,
+    ) -> Result<usize> {
         let on = parse_date(on)?.to_string();
+        let scenario = match scenario {
+            Some(name) => self
+                .scenarios(company)?
+                .into_iter()
+                .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| Error::Validation(format!("There is no scenario \"{name}\"")))?,
+            None => Scenario::default(),
+        };
+        let types = self.voucher_types(company)?;
+        let type_name = |held: &HeldVoucher| {
+            types
+                .iter()
+                .find(|t| Some(t.id) == held.voucher_type_id)
+                .map_or(held.kind.as_str().to_owned(), |t| t.name.clone())
+        };
         let counting: Vec<_> = self
             .held_vouchers(company)?
             .into_iter()
+            .filter(|held| scenario.holds.is_empty() || scenario.holds.contains(&held.hold))
+            .filter(|held| {
+                let name = type_name(held);
+                scenario.types.is_empty()
+                    || scenario.types.iter().any(|t| t.eq_ignore_ascii_case(&name))
+            })
             .filter(|held| {
                 held.open() && held.date <= on && held.until.as_ref().is_none_or(|u| *u >= on)
             })
@@ -370,7 +475,7 @@ mod tests {
             "2026-05-02"
         );
         // The accrual counts on its last day and not afterwards.
-        assert_eq!(store.include_held(company, "2026-06-01").unwrap(), 0);
-        assert_eq!(store.include_held(company, "2026-05-31").unwrap(), 1);
+        assert_eq!(store.include_held(company, "2026-06-01", None).unwrap(), 0);
+        assert_eq!(store.include_held(company, "2026-05-31", None).unwrap(), 1);
     }
 }

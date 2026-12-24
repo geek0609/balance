@@ -2,7 +2,7 @@
 use super::{arg, done, lookup::*, trade, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
     cheques::Cheque,
-    held::{HeldVoucher, Hold},
+    held::{HeldVoucher, Hold, Scenario},
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     voucher_types::{base_name, VoucherType},
     Error, Result, VoucherKind,
@@ -39,6 +39,83 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("active", Choice(&["yes", "no"]), "Whether it can still be used"),
         ],
         run: type_save,
+    },
+    Command {
+        name: "scenario save",
+        about: "Name a choice of held vouchers, for reports with --scenario",
+        writes: true,
+        args: &[
+            arg("name", Text, "Scenario name. One that exists is replaced").must().bare(),
+            arg("count", Choice(HOLDS), "Kind of held vouchers to count. Defaults to all").many(),
+            arg("voucher-type", Name, "Only vouchers of this type").many(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let texts = |name: &str| -> Vec<String> {
+                c.list(name)
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|v| v.trim().to_owned()))
+                    .collect()
+            };
+            let scenario = Scenario {
+                id: 0,
+                name: c.text("name").to_owned(),
+                holds: texts("count")
+                    .iter()
+                    .map(|text| Hold::parse(text))
+                    .collect::<Result<_>>()?,
+                types: texts("voucher-type"),
+            };
+            let id = c.store.save_scenario(company, &scenario)?;
+            done(id, format!("Scenario {} saved", scenario.name))
+        },
+    },
+    Command {
+        name: "scenario list",
+        about: "Scenarios and the held vouchers they count",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            let mut table = ReportTable::new(
+                "Scenarios",
+                &c.store.company_name(company)?,
+                "",
+                &[
+                    ("Name", Column::Text),
+                    ("Counts", Column::Text),
+                    ("Voucher types", Column::Text),
+                ],
+            );
+            for s in c.store.scenarios(company)? {
+                let holds: Vec<_> = s.holds.iter().map(|h| h.as_str()).collect();
+                let or_all = |text: String| if text.is_empty() { "All".into() } else { text };
+                table.push(vec![
+                    s.name.into(),
+                    or_all(holds.join(", ")).into(),
+                    or_all(s.types.join(", ")).into(),
+                ]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
+        name: "scenario remove",
+        about: "Remove a scenario. The held vouchers stay",
+        writes: true,
+        args: &[arg("name", Name, "Scenario").must().bare()],
+        run: |c| {
+            let company = c.company()?;
+            let list: Vec<_> = c
+                .store
+                .scenarios(company)?
+                .into_iter()
+                .map(|s| (s.id, s.name))
+                .collect();
+            let id = super::lookup::pick("scenario", c.text("name"), &list)?;
+            c.store.remove_scenario(company, id)?;
+            done(id, "Scenario removed")
+        },
     },
     Command {
         name: "held list",

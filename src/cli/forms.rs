@@ -32,6 +32,7 @@ pub enum Source {
     StockJournal,
     Dispatch,
     Job,
+    Scenario,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +92,7 @@ fn hidden(name: &str) -> bool {
 
 /// An option every report has, on top of the arguments of its command.
 const WITH_HELD: &str = "with-held";
+const SCENARIO: &str = "scenario";
 
 pub fn forms() -> Vec<Form> {
     commands()
@@ -108,6 +110,12 @@ pub fn forms() -> Vec<Form> {
                     input: input(command, arg),
                     required: arg.required,
                 })
+                .chain(command.name.starts_with("report ").then_some(Field {
+                    name: SCENARIO,
+                    help: "Count only the held vouchers of this scenario",
+                    input: Input::Name(Source::Scenario),
+                    required: false,
+                }))
                 .chain(command.name.starts_with("report ").then_some(Field {
                     name: WITH_HELD,
                     help: "Also count held vouchers",
@@ -156,6 +164,7 @@ fn source(command: &str, arg: &str) -> Source {
     match (arg, group) {
         ("name", "budget") => Source::Budget,
         ("name", "recipe") => Source::Recipe,
+        ("name", "scenario") => Source::Scenario,
         ("into", _) => Source::Company,
         ("type" | "voucher-type", _) => Source::VoucherType,
         ("line", "salary") => Source::PayHead,
@@ -210,6 +219,7 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
             .into_iter()
             .map(|j| (j.id, j.reference))
             .collect(),
+        Source::Scenario => names!(store.scenarios(company)),
         Source::Job => store
             .job_orders(company)?
             .into_iter()
@@ -298,7 +308,12 @@ pub fn submit(
         .find(|command| command.name == name)
         .ok_or_else(|| plain(format!("There is no command {name}")))?;
     let mut values = values.clone();
-    let held = values.remove(WITH_HELD) == Some(Value::Bool(true)) && !command.writes;
+    let scenario = values
+        .remove(SCENARIO)
+        .and_then(|name| name.as_str().map(str::to_owned))
+        .filter(|name| !name.trim().is_empty());
+    let held = values.remove(WITH_HELD) == Some(Value::Bool(true)) || scenario.is_some();
+    let held = held && !command.writes;
     let values = parse_json(command, &values).map_err(|failure| plain(failure.message))?;
     let play = |store: &mut Store| {
         let mut context = Context::new(store, database, Some(format!("#{company}")), values);
@@ -306,7 +321,7 @@ pub fn submit(
             let day = last_day(&context)?;
             context
                 .store
-                .unrestricted(|copy| copy.include_held(company, &day))?;
+                .unrestricted(|copy| copy.include_held(company, &day, scenario.as_deref()))?;
         }
         (command.run)(&mut context).map_err(super::Failure::from)
     };
