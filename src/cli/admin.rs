@@ -112,6 +112,40 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "database encrypt",
+        about: "Encrypt the books with a passphrase, or change it. Without the passphrase nobody can open them again",
+        writes: true,
+        args: &[arg(
+            "passphrase",
+            Secret,
+            "At least 8 characters. Better set as BALANCE_NEW_PASSPHRASE, because other programs can see options",
+        )],
+        run: |c| {
+            let passphrase = c
+                .given_exactly("passphrase")
+                .map(str::to_owned)
+                .or_else(|| std::env::var("BALANCE_NEW_PASSPHRASE").ok())
+                .ok_or_else(|| {
+                    Error::Validation("Give a passphrase, or set BALANCE_NEW_PASSPHRASE".into())
+                })?;
+            c.store.set_passphrase(Some(&passphrase))?;
+            Ok(Output::Value(json!({
+                "message": "The books are encrypted. Keep the passphrase safe: nobody can open them without it",
+                "note": "Backups made before keep their earlier passphrase, or none. Delete them once a new one is made.",
+            })))
+        },
+    },
+    Command {
+        name: "database decrypt",
+        about: "Remove the encryption, so that the books open without a passphrase",
+        writes: true,
+        args: &[],
+        run: |c| {
+            c.store.set_passphrase(None)?;
+            Ok(Output::Value(json!({ "message": "The books are no longer encrypted" })))
+        },
+    },
+    Command {
         name: "audit list",
         about: "Who changed what and when, newest first",
         writes: false,

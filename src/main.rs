@@ -50,6 +50,7 @@ mod stock_transit_ui;
 mod table_ui;
 mod tax_ui;
 mod theme;
+mod unlock_ui;
 #[cfg(all(windows, target_arch = "x86_64", feature = "windows-updater"))]
 mod updates;
 mod valuation_ui;
@@ -6711,10 +6712,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dirs.data_local_dir())?;
         dirs.data_local_dir().join("balance.db")
     };
-    let store = if explicit_database {
-        Store::open_existing(&database_path)?
-    } else {
-        Store::open(&database_path)?
+    if let Ok(passphrase) = std::env::var("BALANCE_PASSPHRASE") {
+        balance::encryption::give_passphrase(&passphrase);
+    }
+    let open = move |path: &std::path::Path| {
+        if explicit_database {
+            Store::open_existing(path)
+        } else {
+            Store::open(path)
+        }
+    };
+    let store = match open(&database_path) {
+        Err(_) if balance::encryption::is_encrypted(&database_path) => None,
+        opened => Some(opened?),
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -6732,6 +6742,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
+            let Some(store) = store else {
+                return Ok(Box::new(unlock_ui::Locked::new(
+                    database_path,
+                    Box::new(open),
+                )));
+            };
             let mut app = App::new(store, database_path);
             app.start_backups(&cc.egui_ctx);
             Ok(Box::new(app))

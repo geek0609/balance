@@ -483,6 +483,9 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
         Some(path) => path.clone(),
         None => default_database()?,
     };
+    if let Ok(passphrase) = std::env::var("BALANCE_PASSPHRASE") {
+        crate::encryption::give_passphrase(&passphrase);
+    }
     let mut store = if globals.database.is_some() && command.name != "database create" {
         Store::open_existing(&database)?
     } else {
@@ -844,7 +847,8 @@ const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
     --as-user NAME     Who is working, when the books have users, or set BALANCE_USER. The
                        password is read from BALANCE_PASSWORD
   \
-    --database PATH    Another database file, or set BALANCE_DATABASE\n  \
+    --database PATH    Another database file, or set BALANCE_DATABASE. Encrypted books read
+                       their passphrase from BALANCE_PASSPHRASE\n  \
     --format FORMAT    table, json, csv, html or xlsx. Default: table in a terminal, json otherwise\n  \
     --output FILE      Save the result to a new file\n  \
     --dry-run          Try a change on a temporary copy and report the result\n  \

@@ -14,6 +14,21 @@ fn main() {
             "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
             manifest.display()
         );
+        // An object without contents, in place of OpenSSL. See .cargo/config.toml.
+        let library =
+            std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("libcrypto.lib");
+        let machine: u16 = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("aarch64") => 0xAA64,
+            Ok("x86") => 0x014C,
+            _ => 0x8664,
+        };
+        let mut empty = [0; 20];
+        empty[..2].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(&library, empty).expect("write the empty library");
+        println!(
+            "cargo:rustc-link-search=native={}",
+            library.parent().unwrap().display()
+        );
         println!("cargo:rerun-if-changed=assets/balance.ico");
         let icon = std::fs::read("assets/balance.ico").expect("assets/balance.ico");
         let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("icon.res");

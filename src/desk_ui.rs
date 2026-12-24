@@ -161,6 +161,13 @@ const ACCESS: Menu = &[
             ("audit verify", "Check for tampering"),
         ],
     ),
+    (
+        "Encryption",
+        &[
+            ("database encrypt", "Encrypt or change the passphrase"),
+            ("database decrypt", "Remove the encryption"),
+        ],
+    ),
 ];
 
 enum Draft {

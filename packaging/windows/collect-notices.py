@@ -59,6 +59,8 @@ def collect(package):
             f'fonts/{path.name}': path.read_bytes()
             for path in sorted((source / 'fonts').glob('*.txt'))
         })
+    if name == 'libsqlite3-sys':
+        notices['sqlcipher/LICENSE'] = (source / 'sqlcipher' / 'LICENSE').read_bytes()
     if not any('/' not in file for file in notices):
         if package['repository'].startswith('https://github.com/emilk/egui'):
             repository, files = ('emilk/egui', ('LICENSE-APACHE', 'LICENSE-MIT'))

@@ -80,7 +80,11 @@ pub enum Answer {
 /// in a window.
 fn hidden(name: &str) -> bool {
     let group = name.split(' ').next().unwrap_or_default();
-    matches!(group, "database" | "query" | "batch" | "tally")
+    let shown = matches!(
+        name,
+        "database auto-backup" | "database encrypt" | "database decrypt"
+    );
+    matches!(group, "database" | "query" | "batch" | "tally") && !shown
         || matches!(name, "company list" | "company create")
 }
 

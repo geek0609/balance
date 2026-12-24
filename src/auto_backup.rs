@@ -140,7 +140,7 @@ fn stem(database: &Path) -> String {
 /// set, and delete the ones beyond the number to keep. It opens the database
 /// itself, so it can run beside the work.
 pub fn backup_if_due(database: &Path, now: bool) -> Result<Option<PathBuf>> {
-    let conn = Connection::open_with_flags(
+    let conn = crate::encryption::open(
         database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;

@@ -1,4 +1,9 @@
 # Connections then share no page cache or memory counters, which lets the tests
 # run side by side instead of waiting for each other.
 [env]
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLCIPHER_CRYPTO_LIBTOMCRYPT -DSQLCIPHER_OMIT_DEFAULT_LOGGING"
+# On Windows, SQLCipher takes its cryptography from the system through a small
+# header. libsqlite3-sys asks for OpenSSL all the same: it finds that header
+# here, and build.rs makes the empty library it wants to link.
+OPENSSL_INCLUDE_DIR = { value = "packaging/windows/crypto", relative = true }
+OPENSSL_LIB_DIR = { value = "packaging/windows/crypto", relative = true }

@@ -35,5 +35,9 @@ debug = "line-tables-only"
 opt-level = 3
 debug = false
 
+# Encrypted books.
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher"] }
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 libloading = { version = "0.8.9", optional = true }

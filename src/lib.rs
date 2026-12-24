@@ -31,6 +31,7 @@ pub mod costs;
 pub mod currencies;
 pub mod details;
 pub mod documents;
+pub mod encryption;
 pub mod entry_reads;
 pub mod exchange;
 pub mod foreign_trade;
@@ -385,7 +386,8 @@ fn check_database_signature(conn: &Connection) -> Result<()> {
 }
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_connection(Connection::open(path)?)?.lock_for_users()
+        Self::from_connection(encryption::open(path.as_ref(), OpenFlags::default())?)?
+            .lock_for_users()
     }
     pub fn memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
@@ -397,7 +399,7 @@ impl Store {
                 "Choose an existing absolute database path".into(),
             ));
         }
-        let conn = Connection::open_with_flags(
+        let conn = encryption::open(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
@@ -419,7 +421,7 @@ impl Store {
                 "Choose an existing absolute backup path".into(),
             ));
         }
-        let conn = Connection::open_with_flags(
+        let conn = encryption::open(
             source,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
@@ -429,8 +431,8 @@ impl Store {
         check_database_signature(&conn)?;
         snapshot_to(&conn, destination.as_ref())?;
         drop(conn);
-        let restored = Connection::open_with_flags(
-            destination,
+        let restored = encryption::open(
+            destination.as_ref(),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         restored.execute_batch("PRAGMA trusted_schema = OFF;")?;
