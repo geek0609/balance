@@ -1,0 +1,427 @@
+//! GST rates, returns, e-invoices and e-way bills.
+use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, FROM, TO};
+use crate::{
+    gst::{parse_percent, Rate, RateOwner, Section, Transport},
+    reports::Period,
+    Error, Result,
+};
+use serde_json::json;
+
+const MONTH: Arg = arg(
+    "month",
+    Text,
+    "Return month such as 2026-04. Defaults to last month. --from and --to give another period",
+);
+pub(super) const HSN: Arg = arg("hsn", Text, "HSN or SAC code");
+pub(super) const GST_RATE: Arg = arg("gst-rate", Text, "GST rate such as 18");
+pub(super) const CESS_RATE: Arg = arg("cess-rate", Text, "Cess rate by value");
+pub(super) const TAXABILITY: Arg = arg(
+    "taxability",
+    Choice(&["Taxable", "Exempt", "Nil Rated", "Non-GST"]),
+    "Defaults to Taxable",
+);
+const DOCUMENTS: Arg = arg("invoice", Name, "Invoice or voucher number, or voucher id")
+    .must()
+    .bare()
+    .many();
+
+pub(super) const COMMANDS: &[Command] = &[
+    Command {
+        name: "gst rates",
+        about: "List the HSN codes and rates in the books",
+        writes: false,
+        args: &[],
+        run: |c| Ok(Output::Table(c.store.gst_rates_table(c.company()?)?)),
+    },
+    Command {
+        name: "gst set-rate",
+        about: "Set the HSN and rate of an item, group, ledger or the whole company from a date",
+        writes: true,
+        args: &[
+            arg("item", Name, "Stock item"),
+            arg(
+                "stock-group",
+                Name,
+                "Stock group, for items without their own rate",
+            ),
+            arg("ledger", Name, "Service, income or expense ledger"),
+            arg("group", Name, "Account group"),
+            HSN,
+            GST_RATE,
+            CESS_RATE,
+            TAXABILITY,
+            arg("reverse-charge", Flag, "The buyer pays the tax"),
+            arg(
+                "from",
+                Date,
+                "First day of the rate. Defaults to the start of the financial year",
+            ),
+        ],
+        run: set_rate,
+    },
+    Command {
+        name: "gst gstr1",
+        about: "Outward supplies for GSTR-1",
+        writes: false,
+        args: &[
+            MONTH,
+            FROM,
+            TO,
+            arg(
+                "show",
+                Choice(&[
+                    "summary",
+                    "documents",
+                    "hsn",
+                    "series",
+                    "b2b",
+                    "b2cl",
+                    "exports",
+                    "b2cs",
+                    "cdnr",
+                    "cdnur",
+                ]),
+                "Defaults to summary",
+            ),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            let r = c.store.gstr1(company, &period)?;
+            Ok(Output::Table(match c.text("show") {
+                "" | "summary" => r.summary_table(),
+                "documents" => r.documents_table(None),
+                "hsn" => r.hsn_table(),
+                "series" => r.series_table(),
+                "b2b" => r.documents_table(Some(Section::Registered)),
+                "b2cl" => r.documents_table(Some(Section::LargeConsumer)),
+                "exports" => r.documents_table(Some(Section::Export)),
+                "b2cs" => r.documents_table(Some(Section::Consumer)),
+                "cdnr" => r.documents_table(Some(Section::RegisteredNote)),
+                _ => r.documents_table(Some(Section::ConsumerNote)),
+            }))
+        },
+    },
+    Command {
+        name: "gst gstr1-file",
+        about: "GSTR-1 as the JSON file the portal takes",
+        writes: false,
+        args: &[MONTH, FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            Ok(Output::Value(
+                c.store.gstr1(company, &period)?.portal_json()?,
+            ))
+        },
+    },
+    Command {
+        name: "gst gstr3b",
+        about: "GSTR-3B with the tax to pay after credit",
+        writes: false,
+        args: &[MONTH, FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            Ok(Output::Table(c.store.gstr3b(company, &period)?.table()))
+        },
+    },
+    Command {
+        name: "gst gstr3b-file",
+        about: "GSTR-3B as the JSON file the portal takes",
+        writes: false,
+        args: &[MONTH, FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            Ok(Output::Value(
+                c.store.gstr3b(company, &period)?.portal_json()?,
+            ))
+        },
+    },
+    Command {
+        name: "gst check",
+        about: "Find documents that would be refused or misreported in a return",
+        writes: false,
+        args: &[MONTH, FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            Ok(Output::Table(c.store.gst_problems_table(company, &period)?))
+        },
+    },
+    Command {
+        name: "gst match",
+        about: "Compare purchases with a GSTR-2B JSON file downloaded from the portal",
+        writes: false,
+        args: &[
+            arg("file", File, "GSTR-2B JSON file").must().bare(),
+            MONTH,
+            FROM,
+            TO,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            let file = c.file("file")?;
+            Ok(Output::Table(
+                c.store.match_gstr2b(company, &file, &period)?,
+            ))
+        },
+    },
+    Command {
+        name: "gst einvoice",
+        about: "E-invoice JSON for one or more invoices or notes",
+        writes: false,
+        args: &[DOCUMENTS],
+        run: |c| {
+            let company = c.company()?;
+            let vouchers = documents(c, company)?;
+            Ok(Output::Value(c.store.einvoice_json(company, &vouchers)?))
+        },
+    },
+    Command {
+        name: "gst eway",
+        about: "E-way bill JSON for one or more invoices",
+        writes: false,
+        args: &[
+            DOCUMENTS,
+            arg(
+                "distance",
+                Number,
+                "Distance in km. 0 lets the portal work it out",
+            ),
+            arg(
+                "mode",
+                Choice(&["Road", "Rail", "Air", "Ship"]),
+                "Defaults to Road",
+            ),
+            arg("vehicle", Text, "Vehicle number"),
+            arg("transporter", Text, "Transporter's name"),
+            arg("transporter-id", Text, "Transporter's GSTIN or TRANSIN"),
+            arg("document", Text, "Transport document number"),
+            arg("document-date", Date, "Transport document date"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let vouchers = documents(c, company)?;
+            let by = Transport {
+                distance: c
+                    .number("distance")?
+                    .unwrap_or(0)
+                    .try_into()
+                    .map_err(|_| Error::Validation("The distance is out of range".into()))?,
+                mode: c.text("mode").into(),
+                vehicle: c.text("vehicle").into(),
+                transporter: c.text("transporter").into(),
+                transporter_id: c.text("transporter-id").into(),
+                document: c.text("document").into(),
+                document_date: c.date("document-date")?.unwrap_or_default(),
+            };
+            Ok(Output::Value(c.store.eway_json(company, &vouchers, &by)?))
+        },
+    },
+    Command {
+        name: "gst record",
+        about: "Save the IRN or e-way bill number the portal gave to an invoice",
+        writes: true,
+        args: &[
+            arg("invoice", Name, "Invoice or voucher number, or voucher id")
+                .must()
+                .bare(),
+            arg("irn", Text, "Invoice reference number"),
+            arg("ack-number", Text, "Acknowledgement number"),
+            arg("ack-date", Text, "Acknowledgement date and time"),
+            arg("qr", Text, "Signed QR code text"),
+            arg("eway-bill", Text, "E-way bill number"),
+            arg("eway-date", Text, "E-way bill date and time"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = document(c, company, c.text("invoice"))?;
+            let given = |name: &str| c.given(name).map(str::to_owned);
+            let (irn, ack, on, qr) = (
+                given("irn"),
+                given("ack-number"),
+                given("ack-date"),
+                given("qr"),
+            );
+            let (bill, bill_on) = (given("eway-bill"), given("eway-date"));
+            c.store.record_portal_numbers(company, voucher, |d| {
+                for (slot, value) in [
+                    (&mut d.irn, irn),
+                    (&mut d.irn_ack_number, ack),
+                    (&mut d.irn_ack_date, on),
+                    (&mut d.irn_qr, qr),
+                    (&mut d.eway_bill_number, bill),
+                    (&mut d.eway_bill_date, bill_on),
+                ] {
+                    if let Some(value) = value {
+                        *slot = value;
+                    }
+                }
+            })?;
+            done(voucher, "Portal numbers saved")
+        },
+    },
+];
+
+/// The period asked for, or the month before this one.
+fn return_period(c: &Context<'_>) -> Result<Period> {
+    use chrono::{Datelike, Days, Months, NaiveDate};
+    if c.optional("month").is_none() && (c.optional("from").is_some() || c.optional("to").is_some())
+    {
+        return c.period(c.company()?);
+    }
+    let bad = || Error::Validation("Give the month as YYYY-MM, such as 2026-04".into());
+    let first = match c.optional("month") {
+        Some(text) => {
+            NaiveDate::parse_from_str(&format!("{text}-01"), "%Y-%m-%d").map_err(|_| bad())?
+        }
+        None => crate::parse_date(&super::today())?
+            .with_day(1)
+            .and_then(|day| day.checked_sub_months(Months::new(1)))
+            .ok_or_else(bad)?,
+    };
+    let last = first
+        .checked_add_months(Months::new(1))
+        .and_then(|day| day.checked_sub_days(Days::new(1)))
+        .ok_or_else(bad)?;
+    Period::new(&first.to_string(), &last.to_string())
+}
+
+/// A sale, purchase or note by voucher number, or by id written as #12.
+pub(super) fn document(c: &Context<'_>, company: i64, text: &str) -> Result<i64> {
+    let vouchers = c.store.trade_vouchers(company)?;
+    let found: Vec<i64> = vouchers
+        .iter()
+        .filter(|(_, number)| number.eq_ignore_ascii_case(text.trim()))
+        .map(|(id, _)| *id)
+        .collect();
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => {
+            if let Ok(id) = text.trim_start_matches('#').parse::<i64>() {
+                if vouchers.iter().any(|(known, _)| *known == id) {
+                    return Ok(id);
+                }
+            }
+            pick("invoice or note", text, &vouchers)
+        }
+        several => Err(Error::Validation(format!(
+            "{text} is used by {} vouchers. Give the voucher id instead: {}",
+            several.len(),
+            several
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+fn documents(c: &Context<'_>, company: i64) -> Result<Vec<i64>> {
+    c.list("invoice")
+        .iter()
+        .map(|value| {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            document(c, company, &text)
+        })
+        .collect()
+}
+
+/// The tax options given with an item or ledger. Anything left out keeps the
+/// value it has now, when there is an owner already.
+pub(super) fn read_rate(
+    c: &Context<'_>,
+    company: i64,
+    owner: Option<RateOwner>,
+) -> Result<Option<Rate>> {
+    let options = ["hsn", "gst-rate", "cess-rate", "taxability"];
+    if options.iter().all(|name| c.optional(name).is_none()) {
+        return Ok(None);
+    }
+    let from = match c.date("from")? {
+        Some(date) => date,
+        None => {
+            let books = c.store.company_profile(company)?.books_start;
+            if books.is_empty() {
+                c.store.financial_year(company, &super::today())?.from
+            } else {
+                books
+            }
+        }
+    };
+    let today = super::today();
+    let day = if today > from { &today } else { &from };
+    let before = match owner {
+        Some(RateOwner::StockItem(id)) => c.store.gst_rate(company, Some(id), None, day)?,
+        Some(RateOwner::Ledger(id)) => c.store.gst_rate(company, None, Some(id), day)?,
+        _ => None,
+    }
+    .unwrap_or_default();
+    let taxability = match c.optional("taxability") {
+        Some(text) => text.to_owned(),
+        None if before.taxability.is_empty() || c.optional("gst-rate").is_some() => {
+            "Taxable".into()
+        }
+        None => before.taxability.clone(),
+    };
+    let taxed = taxability == "Taxable";
+    let rate = |name: &str, old: i64| -> Result<i64> {
+        match c.optional(name) {
+            Some(text) => parse_percent(text),
+            None if taxed => Ok(old),
+            None => Ok(0),
+        }
+    };
+    let rate = Rate {
+        hsn: c.given("hsn").unwrap_or(&before.hsn).to_owned(),
+        rate: rate("gst-rate", before.rate)?,
+        cess: rate("cess-rate", before.cess)?,
+        reverse_charge: c.flag("reverse-charge"),
+        taxability,
+        from,
+    };
+    rate.check()?;
+    Ok(Some(rate))
+}
+
+fn set_rate(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let mut owners = Vec::new();
+    if let Some(name) = c.optional("item") {
+        owners.push(RateOwner::StockItem(c.item_named(company, name)?));
+    }
+    if let Some(name) = c.optional("stock-group") {
+        let list: Vec<_> = c
+            .store
+            .stock_groups(company)?
+            .into_iter()
+            .map(|g| (g.id, g.name))
+            .collect();
+        owners.push(RateOwner::StockGroup(pick("stock group", name, &list)?));
+    }
+    if c.optional("ledger").is_some() {
+        owners.push(RateOwner::Ledger(c.ledger(company, "ledger")?));
+    }
+    if c.optional("group").is_some() {
+        owners.push(RateOwner::AccountGroup(c.group(company, "group")?));
+    }
+    let owner = match owners.as_slice() {
+        [] => RateOwner::Company,
+        [one] => *one,
+        _ => {
+            return Err(Error::Validation(
+                "Set the rate of one thing at a time".into(),
+            ))
+        }
+    };
+    let rate = read_rate(c, company, Some(owner))?.ok_or_else(|| {
+        Error::Validation("Give --hsn, --gst-rate, --cess-rate or --taxability".into())
+    })?;
+    c.store.set_gst_rate(company, owner, &rate)?;
+    Ok(Output::Value(json!({ "message": "Rate saved" })))
+}

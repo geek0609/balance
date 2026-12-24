@@ -9,6 +9,7 @@ use std::{
 };
 
 mod books;
+mod gst;
 mod lookup;
 mod reporting;
 mod stock;
@@ -112,6 +113,8 @@ pub(crate) struct Command {
 pub(crate) enum Output {
     Table(ReportTable),
     Value(Value),
+    /// A page to print.
+    Page(String),
 }
 
 /// What a command works with.
@@ -283,6 +286,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         trade::COMMANDS,
         stock::COMMANDS,
         reporting::COMMANDS,
+        gst::COMMANDS,
         tally::COMMANDS,
     ]
     .into_iter()
@@ -641,6 +645,12 @@ fn render(output: Output, globals: &Globals) -> std::result::Result<Vec<u8>, Fai
         (Output::Table(table), "html") => table.to_html().into_bytes(),
         (Output::Table(table), "xlsx") => table.to_xlsx()?,
         (Output::Table(table), _) => table.to_text().into_bytes(),
+        (Output::Page(html), "html") => html.clone().into_bytes(),
+        (Output::Page(_), _) => {
+            return Err(usage(
+                "This command makes a page to print. Add --format html or --output FILE.html",
+            ))
+        }
         (Output::Value(value), "table") => describe(value).into_bytes(),
         (Output::Value(value), "json") => pretty(value),
         (Output::Value(_), _) => {
@@ -859,6 +869,7 @@ fn batch(context: &mut Context<'_>) -> Result<Output> {
             match (command.run)(&mut context) {
                 Ok(Output::Value(value)) => results.push(value),
                 Ok(Output::Table(table)) => results.push(table.to_json()),
+                Ok(Output::Page(html)) => results.push(json!(html)),
                 Err(error) => {
                     return Err(Error::Validation(format!(
                         "Entry {}: {}",
@@ -1246,6 +1257,447 @@ mod tests {
         assert_eq!(sheet("Current Assets"), "541747.00");
         assert_eq!(sheet("Closing stock"), "10900.00");
         assert_eq!(sheet("Difference in opening balances"), "-15000.00");
+    }
+
+    fn gst_company(name: &str) -> Desk {
+        let desk = Desk::new(name);
+        for command in [
+            &["company", "create", "GST Co"][..],
+            &[
+                "company",
+                "update",
+                "--state",
+                "Karnataka",
+                "--gstin",
+                "29AAGCB7383J1Z4",
+                "--registration",
+                "Regular",
+                "--year-start",
+                "2026-04-01",
+                "--books-start",
+                "2026-04-01",
+                "--address",
+                "12 MG Road, Bengaluru",
+                "--pincode",
+                "560038",
+            ],
+            &["ledger", "create", "Sales", "--under", "Sales Accounts"],
+            &[
+                "ledger",
+                "create",
+                "Purchases",
+                "--under",
+                "Purchase Accounts",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Mumbai Co",
+                "--under",
+                "Sundry Debtors",
+                "--state",
+                "Maharashtra",
+                "--gstin",
+                "27AAPFU0939F1ZV",
+                "--registration",
+                "Regular",
+                "--address",
+                "5 Hill Road, Mumbai",
+                "--pincode",
+                "400050",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Local",
+                "--under",
+                "Sundry Debtors",
+                "--state",
+                "Karnataka",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Chennai",
+                "--under",
+                "Sundry Debtors",
+                "--state",
+                "Tamil Nadu",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Supplier",
+                "--under",
+                "Sundry Creditors",
+                "--state",
+                "Maharashtra",
+                "--gstin",
+                "27AAPFU0939F1ZV",
+                "--registration",
+                "Regular",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Transport",
+                "--under",
+                "Sundry Creditors",
+                "--state",
+                "Karnataka",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Output CGST",
+                "--under",
+                "Duties & Taxes",
+                "--tax-head",
+                "CGST",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Input CGST",
+                "--under",
+                "Duties & Taxes",
+                "--tax-head",
+                "CGST",
+            ],
+            &["ledger", "create", "SGST", "--under", "Duties & Taxes"],
+            &["ledger", "create", "IGST", "--under", "Duties & Taxes"],
+            &[
+                "ledger",
+                "create",
+                "Freight",
+                "--under",
+                "Direct Expenses",
+                "--hsn",
+                "996511",
+                "--gst-rate",
+                "5",
+            ],
+            &[
+                "ledger",
+                "create",
+                "Round off",
+                "--under",
+                "Indirect Expenses",
+            ],
+            &["unit", "create", "Nos"],
+            &[
+                "item",
+                "create",
+                "Lamp",
+                "--unit",
+                "Nos",
+                "--hsn",
+                "940540",
+                "--gst-rate",
+                "18",
+                "--opening-qty",
+                "100",
+                "--opening-value",
+                "100000",
+            ],
+            &[
+                "item",
+                "create",
+                "Rice",
+                "--unit",
+                "Nos",
+                "--hsn",
+                "1006",
+                "--taxability",
+                "Exempt",
+                "--opening-qty",
+                "100",
+                "--opening-value",
+                "4000",
+            ],
+        ] {
+            desk.ok(command);
+        }
+        desk
+    }
+
+    #[test]
+    fn gst_is_worked_out_and_returned() {
+        let desk = gst_company("gst");
+        let sale = |party: &str, number: &str, line: &str| {
+            desk.ok(&[
+                "invoice",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                party,
+                "--date",
+                "2026-06-05",
+                "--number",
+                number,
+                "--line",
+                line,
+                "--round-off",
+                "Round off",
+            ])
+        };
+        let first = sale("Mumbai Co", "S1", "Lamp; qty=5; rate=1500.55");
+        assert_eq!(
+            first["taxes"],
+            json!([{"ledger": "IGST", "amount": "1350.50"}])
+        );
+        assert_eq!(first["total"], "8853.00");
+        let local = desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "sale",
+            "--party",
+            "Local",
+            "--date",
+            "2026-06-06",
+            "--number",
+            "S2",
+            "--line",
+            "Lamp; qty=1; rate=1500",
+            "--line",
+            "Rice; qty=2; rate=60",
+        ]);
+        assert_eq!(
+            local["taxes"],
+            json!([{"ledger": "Output CGST", "amount": "135.00"}, {"ledger": "SGST", "amount": "135.00"}])
+        );
+        sale("Chennai", "S3", "Lamp; qty=70; rate=1500");
+        sale("Chennai", "S4", "Lamp; qty=1; rate=1500");
+        desk.ok(&[
+            "invoice",
+            "reverse",
+            "S1",
+            "--reason",
+            "Cancelled",
+            "--date",
+            "2026-06-20",
+            "--number",
+            "CN1",
+        ]);
+        desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "purchase",
+            "--party",
+            "Supplier",
+            "--date",
+            "2026-06-02",
+            "--number",
+            "P1",
+            "--supplier-number",
+            "S/0042",
+            "--line",
+            "Lamp; qty=10; rate=1000",
+        ]);
+        desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "purchase",
+            "--party",
+            "Transport",
+            "--date",
+            "2026-06-03",
+            "--number",
+            "P2",
+            "--ledger",
+            "Purchases",
+            "--charge",
+            "Freight=2000",
+            "--reverse-charge",
+        ]);
+
+        let file = desk.ok(&["gst", "gstr1-file", "--month", "2026-06"]);
+        assert_eq!(file["fp"], "062026");
+        assert_eq!(
+            file["b2b"][0]["inv"][0]["itms"][0]["itm_det"],
+            json!({"txval": 7502.75, "rt": 18, "iamt": 1350.5, "csamt": 0.0})
+        );
+        assert_eq!(file["b2cl"][0]["inv"][0]["inum"], "S3");
+        assert_eq!(file["b2cs"].as_array().unwrap().len(), 2);
+        assert_eq!(file["cdnr"][0]["nt"][0]["nt_num"], "CN1");
+        assert_eq!(file["nil"]["inv"][0]["expt_amt"], 120.0);
+        // The invoice and its credit note cancel out in the HSN summary.
+        assert_eq!(file["hsn"]["hsn_b2b"], Value::Null);
+        assert_eq!(file["hsn"]["hsn_b2c"][1]["qty"], 72.0);
+        assert_eq!(file["doc_issue"]["doc_det"][0]["docs"][0]["totnum"], 4);
+
+        let summary = |name: &str| {
+            desk.row(
+                &["gst", "gstr3b", "--month", "2026-06"],
+                "particulars",
+                name,
+            )
+        };
+        assert_eq!(
+            summary("(a) Taxable, other than zero rated and nil rated")["igst"],
+            "19170.00"
+        );
+        assert_eq!(
+            summary("(d) Inward, liable to reverse charge")["cgst"],
+            "50.00"
+        );
+        assert_eq!(summary("(A)(5) All other credit")["igst"], "1800.00");
+        assert_eq!(summary("Paid in cash")["igst"], "17370.00");
+        // The return agrees with the ledgers.
+        assert_eq!(
+            desk.row(
+                &["report", "trial-balance", "--to", "2026-06-30"],
+                "particulars",
+                "IGST"
+            )["closing"],
+            "-17370.00"
+        );
+        assert_eq!(
+            desk.ok(&["gst", "check", "--month", "2026-06"])["rows"],
+            json!([])
+        );
+
+        let theirs = json!({"data": {"gstin": "29AAGCB7383J1Z4", "docdata": {"b2b": [{"ctin": "27AAPFU0939F1ZV", "trdnm": "Supplier Ltd", "inv": [
+            {"inum": "s-42", "dt": "02-06-2026", "rev": "N", "itcavl": "Y", "txval": 10000, "igst": 1800, "cgst": 0, "sgst": 0, "cess": 0},
+            {"inum": "S-43", "dt": "09-06-2026", "rev": "N", "itcavl": "Y", "txval": 500, "igst": 90, "cgst": 0, "sgst": 0, "cess": 0}]}]}}});
+        let path = desk.0.with_extension("json");
+        std::fs::write(&path, theirs.to_string()).unwrap();
+        let matched = desk.ok(&[
+            "gst",
+            "match",
+            &path.display().to_string(),
+            "--month",
+            "2026-06",
+        ]);
+        assert_eq!(matched["rows"][0]["result"], "Not in the books");
+        assert_eq!(
+            (&matched["rows"][1]["result"], &matched["rows"][1]["number"]),
+            (&json!("Matched"), &json!("s-42"))
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn portal_files_need_complete_details() {
+        let desk = gst_company("portal");
+        for (party, number) in [("Mumbai Co", "A1"), ("Local", "A2")] {
+            desk.ok(&[
+                "invoice",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                party,
+                "--date",
+                "2026-06-05",
+                "--number",
+                number,
+                "--line",
+                "Lamp; qty=2; rate=1000",
+            ]);
+        }
+        let file = desk.ok(&["gst", "einvoice", "A1"]);
+        assert_eq!(file[0]["ValDtls"]["TotInvVal"], 2360.0);
+        assert_eq!(file[0]["BuyerDtls"]["Pos"], "27");
+        desk.refused(&["gst", "einvoice", "A2"], 1, "consumers are not reported");
+        desk.refused(
+            &["gst", "eway", "A1", "--distance", "980"],
+            1,
+            "vehicle number",
+        );
+        let bill = desk.ok(&[
+            "gst",
+            "eway",
+            "A1",
+            "--distance",
+            "980",
+            "--vehicle",
+            "KA 01 AB 1234",
+        ]);
+        assert_eq!(bill["billLists"][0]["vehicleNo"], "KA01AB1234");
+        desk.refused(&["gst", "record", "A1", "--irn", "123"], 1, "64 characters");
+        desk.ok(&[
+            "gst",
+            "record",
+            "A1",
+            "--irn",
+            &"ab12".repeat(16),
+            "--qr",
+            "signed text",
+        ]);
+        desk.refused(&["gst", "einvoice", "A1"], 1, "already has an IRN");
+        let outcome = run(&[
+            "--database".into(),
+            desk.0.display().to_string(),
+            "invoice".into(),
+            "print".into(),
+            "A1".into(),
+            "--format".into(),
+            "html".into(),
+        ]);
+        let page = String::from_utf8(outcome.stdout).unwrap();
+        for text in [
+            "Tax Invoice",
+            "Rupees Two Thousand Three Hundred Sixty Only",
+            "<svg",
+            "27AAPFU0939F1ZV",
+        ] {
+            assert!(page.contains(text), "{text}");
+        }
+        // Without a rate the invoice still saves, and the check says so.
+        desk.ok(&[
+            "item",
+            "create",
+            "Plain",
+            "--unit",
+            "Nos",
+            "--opening-qty",
+            "5",
+            "--opening-value",
+            "50",
+        ]);
+        desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "sale",
+            "--party",
+            "Local",
+            "--date",
+            "2026-06-07",
+            "--number",
+            "A 3",
+            "--line",
+            "Plain; qty=1; rate=10",
+        ]);
+        let problems = desk.ok(&["gst", "check", "--month", "2026-06"]);
+        assert_eq!(problems["rows"].as_array().unwrap().len(), 2, "{problems}");
+        desk.refused(
+            &[
+                "item",
+                "create",
+                "Odd",
+                "--unit",
+                "Nos",
+                "--hsn",
+                "12",
+                "--gst-rate",
+                "200",
+            ],
+            1,
+            "out of range",
+        );
+        assert_eq!(
+            desk.ok(&[
+                "query",
+                "SELECT COUNT(*) AS n FROM stock_items WHERE name = 'Odd'"
+            ])["rows"][0]["n"],
+            "0"
+        );
     }
 
     #[test]

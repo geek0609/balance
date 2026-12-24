@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     format_amount, format_quantity,
+    gst::GstChoices,
     inventory::*,
     parse_quantity,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
@@ -135,7 +136,12 @@ pub(super) const COMMANDS: &[Command] = &[
                 "Item; qty=10; rate=50; discount=5%; ledger=...; godown=...; batch=...; free=1",
             )
             .many(),
-            arg("tax", Text, "Tax ledger=amount").many(),
+            arg("tax", Text, "Tax ledger=amount. Replaces the GST worked out from the rates").many(),
+            arg("no-gst", Flag, "Do not work out GST"),
+            arg("place-of-supply", Text, "State. Defaults to the customer's"),
+            arg("reverse-charge", Flag, "The buyer pays the tax"),
+            arg("export-with-tax", Flag, "Charge IGST on an export or a supply to a SEZ"),
+            arg("round-off", Name, "Round the total to a rupee with this ledger"),
             arg("charge", Text, "Service, charge or rounding ledger=amount. Negative reduces the total").many(),
             arg("due", Date, "Due date"),
             arg("credit-days", Number, "Credit period in days"),
@@ -157,6 +163,17 @@ pub(super) const COMMANDS: &[Command] = &[
             NUMBER,
         ],
         run: invoice_settle,
+    },
+    Command {
+        name: "invoice print",
+        about: "Tax invoice, bill of supply or note as a page to print",
+        writes: false,
+        args: &[arg("invoice", Name, "Invoice or note number, or voucher id").must().bare()],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = super::gst::document(c, company, c.text("invoice"))?;
+            Ok(Output::Page(c.store.tax_document_html(company, voucher)?))
+        },
     },
     Command {
         name: "invoice reverse",
@@ -627,7 +644,21 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
         lines,
         adjustments,
     };
-    let id = c.store.create_invoice(company, &draft)?;
+    let gst = c.list("tax").is_empty() && !c.flag("no-gst");
+    let id = if gst {
+        let choices = GstChoices {
+            place_of_supply: c.optional("place-of-supply").map(str::to_owned),
+            reverse_charge: c.flag("reverse-charge"),
+            export_with_tax: c.flag("export-with-tax"),
+            round_off: c
+                .optional("round-off")
+                .map(|name| c.ledger_named(company, name))
+                .transpose()?,
+        };
+        c.store.create_gst_invoice(company, &draft, &choices)?
+    } else {
+        c.store.create_invoice(company, &draft)?
+    };
     let saved = c
         .store
         .invoices(company)?
@@ -639,6 +670,7 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
         "voucher": saved.voucher_id,
         "number": saved.reference,
         "date": saved.date,
+        "taxes": saved.taxes.iter().map(|t| json!({"ledger": t.ledger, "amount": format_amount(t.amount)})).collect::<Vec<_>>(),
         "total": money(saved.total),
         "message": format!("Invoice {} created", saved.reference),
     })))

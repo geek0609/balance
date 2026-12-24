@@ -3353,6 +3353,8 @@ impl Store {
             ],
         )?;
         tx.execute("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
+        // Saved tax lines describe the invoice before this change.
+        tx.execute("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
         tx.execute(
             "DELETE FROM invoice_bill_splits WHERE invoice_id = ?1",
             [invoice_id],

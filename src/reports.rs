@@ -31,7 +31,7 @@ impl Period {
             to: end.to_string(),
         })
     }
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         format!("{} to {}", self.from, self.to)
     }
     fn day_before(&self) -> Result<String> {

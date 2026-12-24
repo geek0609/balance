@@ -1,4 +1,5 @@
 //! Stock items, units, godowns and movements.
+use super::gst::{read_rate, CESS_RATE, GST_RATE, HSN, TAXABILITY};
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
     parse_quantity,
@@ -40,6 +41,11 @@ pub(super) const COMMANDS: &[Command] = &[
                 "Defaults to the start of the books or financial year",
             ),
             arg("godown", Name, "Godown holding the opening quantity"),
+            HSN,
+            GST_RATE,
+            CESS_RATE,
+            TAXABILITY,
+            arg("service", Flag, "A service, not goods"),
         ],
         run: item_create,
     },
@@ -359,6 +365,7 @@ fn item_create(c: &mut Context<'_>) -> Result<Output> {
         }
     };
     let godown = c.godown(company, c.optional("godown"))?;
+    let rate = read_rate(c, company, None)?;
     let id = c.store.create_stock_item_with_description(
         company,
         c.text("name"),
@@ -374,6 +381,13 @@ fn item_create(c: &mut Context<'_>) -> Result<Output> {
             c.store
                 .set_stock_receipt_cost(company, receipt, value, "Opening stock value")?;
         }
+    }
+    if let Some(rate) = rate {
+        c.store
+            .set_gst_rate(company, crate::gst::RateOwner::StockItem(id), &rate)?;
+    }
+    if c.flag("service") {
+        c.store.set_item_supply(company, id, true)?;
     }
     done(id, format!("Stock item {} created", c.text("name")))
 }

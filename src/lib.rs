@@ -1504,6 +1504,7 @@ impl Store {
             ));
         }
         tx.execute("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
+        tx.execute("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
         write_voucher_postings(&tx, voucher_id, draft.postings, draft.party_lines)?;
         tx.commit()?;
         Ok(())

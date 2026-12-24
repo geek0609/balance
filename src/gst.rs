@@ -2,6 +2,18 @@
 use crate::Result;
 use rusqlite::{params, Connection};
 
+mod portal;
+mod print;
+mod rates;
+mod returns;
+mod supplies;
+
+pub use portal::*;
+pub use print::*;
+pub use rates::*;
+pub use returns::*;
+pub use supplies::*;
+
 /// Tables created by this module; checked when a backup is restored.
 pub(crate) const TABLES: &[&str] = &["gst_lines"];
 

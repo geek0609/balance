@@ -1,0 +1,1182 @@
+//! GSTR-1 and GSTR-3B figures, tables and upload files.
+use super::{rates::*, supplies::Supply, GstLine, TaxTotals};
+use crate::{
+    reports::Period,
+    tables::{Cell, ColumnKind::*, ReportTable, RowStyle},
+    Error, Result, Store,
+};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Taxable value and tax, signed so that credit notes reduce them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Figures {
+    pub taxable: i64,
+    pub tax: TaxTotals,
+}
+
+impl Figures {
+    fn add(&mut self, line: &GstLine, sign: i64) {
+        self.taxable += line.taxable * sign;
+        self.tax.igst += line.igst * sign;
+        self.tax.cgst += line.cgst * sign;
+        self.tax.sgst += line.sgst * sign;
+        self.tax.cess += line.cess * sign;
+    }
+    fn is_zero(self) -> bool {
+        self == Self::default()
+    }
+    fn cells(self) -> [Cell; 5] {
+        [
+            self.taxable.into(),
+            self.tax.igst.into(),
+            self.tax.cgst.into(),
+            self.tax.sgst.into(),
+            self.tax.cess.into(),
+        ]
+    }
+}
+
+/// Where a document goes in GSTR-1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    Registered,
+    LargeConsumer,
+    Export,
+    Consumer,
+    RegisteredNote,
+    ConsumerNote,
+}
+
+impl Section {
+    pub const ALL: [Self; 6] = [
+        Self::Registered,
+        Self::LargeConsumer,
+        Self::Export,
+        Self::Consumer,
+        Self::RegisteredNote,
+        Self::ConsumerNote,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Registered => "4, 6B  Registered customers (B2B)",
+            Self::LargeConsumer => "5  Large interstate, unregistered (B2CL)",
+            Self::Export => "6A  Exports",
+            Self::Consumer => "7  Other unregistered (B2CS)",
+            Self::RegisteredNote => "9B  Notes to registered customers (CDNR)",
+            Self::ConsumerNote => "9B  Notes on large and export invoices (CDNUR)",
+        }
+    }
+}
+
+impl Supply {
+    pub fn section(&self) -> Section {
+        // The limit came down from 2.5 lakh in August 2024.
+        let limit = if self.date.as_str() < "2024-08-01" {
+            25_000_000
+        } else {
+            10_000_000
+        };
+        let large = |total: i64| self.interstate && !self.abroad && total > limit;
+        match (self.note, self.gstin.is_empty()) {
+            _ if self.abroad && self.note => Section::ConsumerNote,
+            _ if self.abroad => Section::Export,
+            (false, false) => Section::Registered,
+            (true, false) => Section::RegisteredNote,
+            (false, true) if large(self.total) => Section::LargeConsumer,
+            (true, true) if large(self.original_total) => Section::ConsumerNote,
+            _ => Section::Consumer,
+        }
+    }
+
+    fn taxed(&self) -> impl Iterator<Item = &GstLine> {
+        self.lines.iter().filter(|l| l.taxability == "Taxable")
+    }
+
+    /// Taxed value of the document by rate.
+    fn by_rate(&self, sign: i64) -> BTreeMap<i64, Figures> {
+        let mut rates: BTreeMap<i64, Figures> = BTreeMap::new();
+        for line in self.taxed() {
+            rates.entry(line.rate).or_default().add(line, sign);
+        }
+        rates
+    }
+}
+
+fn rupees(hundredths: i64) -> Value {
+    json!(hundredths as f64 / 100.0)
+}
+
+fn percent(rate: i64) -> Value {
+    if rate % 1000 == 0 {
+        json!(rate / 1000)
+    } else {
+        json!(rate as f64 / 1000.0)
+    }
+}
+
+fn portal_date(date: &str) -> String {
+    let mut parts: Vec<&str> = date.split('-').collect();
+    parts.reverse();
+    parts.join("-")
+}
+
+fn items(supply: &Supply) -> Value {
+    supply
+        .by_rate(1)
+        .iter()
+        .enumerate()
+        .map(|(index, (rate, f))| {
+            let mut detail = json!({ "txval": rupees(f.taxable), "rt": percent(*rate) });
+            if supply.interstate {
+                detail["iamt"] = rupees(f.tax.igst);
+            } else {
+                detail["camt"] = rupees(f.tax.cgst);
+                detail["samt"] = rupees(f.tax.sgst);
+            }
+            detail["csamt"] = rupees(f.tax.cess);
+            json!({ "num": index + 1, "itm_det": detail })
+        })
+        .collect()
+}
+
+fn invoice_type(supply: &Supply) -> &'static str {
+    let kind = supply.registration.to_lowercase();
+    if supply.sez() {
+        if supply.tax().igst == 0 {
+            "SEWOP"
+        } else {
+            "SEWP"
+        }
+    } else if kind.contains("deemed") {
+        "DE"
+    } else {
+        "R"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HsnKey {
+    consumer: bool,
+    hsn: String,
+    unit: String,
+    rate: i64,
+}
+
+/// Outward supplies of a period, ready to be shown or filed.
+pub struct Gstr1 {
+    company: String,
+    gstin: String,
+    period: Period,
+    supplies: Vec<Supply>,
+    cancelled: Vec<(String, String)>,
+}
+
+const TAX_COLUMNS: [(&str, crate::tables::ColumnKind); 5] = [
+    ("Taxable value", Money),
+    ("IGST", Money),
+    ("CGST", Money),
+    ("SGST", Money),
+    ("Cess", Money),
+];
+
+impl Gstr1 {
+    fn table(&self, title: &str, columns: &[(&str, crate::tables::ColumnKind)]) -> ReportTable {
+        let mut table = ReportTable::new(title, &self.company, &self.period.label(), columns);
+        table.indian_digits = true;
+        table
+    }
+
+    fn total(&self, section: Section) -> Figures {
+        let mut total = Figures::default();
+        for supply in self.supplies.iter().filter(|s| s.section() == section) {
+            for line in supply.taxed() {
+                total.add(line, supply.sign);
+            }
+        }
+        total
+    }
+
+    /// Nil-rated, exempt and non-GST value by kind of customer.
+    fn untaxed(&self) -> BTreeMap<&'static str, [i64; 3]> {
+        let mut out = BTreeMap::new();
+        for supply in &self.supplies {
+            let key = match (supply.interstate, supply.gstin.is_empty()) {
+                (true, false) => "INTRB2B",
+                (true, true) => "INTRB2C",
+                (false, false) => "INTRAB2B",
+                (false, true) => "INTRAB2C",
+            };
+            for line in &supply.lines {
+                let slot = match line.taxability.as_str() {
+                    "Exempt" => 0,
+                    "Nil Rated" => 1,
+                    "Non-GST" => 2,
+                    _ => continue,
+                };
+                out.entry(key).or_insert([0; 3])[slot] += line.taxable * supply.sign;
+            }
+        }
+        out
+    }
+
+    fn hsn(&self) -> BTreeMap<HsnKey, (i64, Figures, String)> {
+        let mut out: BTreeMap<HsnKey, (i64, Figures, String)> = BTreeMap::new();
+        for supply in &self.supplies {
+            for line in &supply.lines {
+                let key = HsnKey {
+                    consumer: supply.gstin.is_empty(),
+                    hsn: line.hsn.clone(),
+                    unit: if line.services {
+                        "NA".into()
+                    } else {
+                        unit_code(&line.unit).into()
+                    },
+                    rate: line.rate,
+                };
+                let entry = out.entry(key).or_default();
+                if !line.services {
+                    entry.0 += line.quantity * supply.sign;
+                }
+                entry.1.add(line, supply.sign);
+                if entry.2.is_empty() {
+                    entry.2.clone_from(&line.description);
+                }
+            }
+        }
+        out
+    }
+
+    /// Number series used in the period: nature, first, last, issued, cancelled.
+    fn series(&self) -> Vec<(u8, &'static str, String, String, usize, usize)> {
+        type Series = BTreeMap<(u8, String), Vec<(u128, String, bool)>>;
+        let mut series: Series = BTreeMap::new();
+        let mut add = |nature: u8, number: &str, cancelled: bool| {
+            let digits = number.len() - number.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let (prefix, tail) = number.split_at(number.len() - digits);
+            series
+                .entry((nature, prefix.to_owned()))
+                .or_default()
+                .push((tail.parse().unwrap_or(0), number.to_owned(), cancelled));
+        };
+        for supply in &self.supplies {
+            let nature = match (supply.note, supply.sign) {
+                (false, _) => 1,
+                (true, 1) => 4,
+                (true, _) => 5,
+            };
+            add(nature, &supply.number, false);
+        }
+        for (kind, number) in &self.cancelled {
+            let kind = kind.to_lowercase();
+            if kind.contains("credit") {
+                add(5, number, true);
+            } else if kind.contains("sale") {
+                add(1, number, true);
+            }
+        }
+        series
+            .into_iter()
+            .map(|((nature, _), mut numbers)| {
+                numbers.sort();
+                let name = match nature {
+                    1 => "Invoices for outward supply",
+                    4 => "Debit note",
+                    _ => "Credit note",
+                };
+                let cancelled = numbers.iter().filter(|n| n.2).count();
+                (
+                    nature,
+                    name,
+                    numbers.first().map(|n| n.1.clone()).unwrap_or_default(),
+                    numbers.last().map(|n| n.1.clone()).unwrap_or_default(),
+                    numbers.len(),
+                    cancelled,
+                )
+            })
+            .collect()
+    }
+
+    pub fn summary_table(&self) -> ReportTable {
+        let mut columns = vec![("Section", Text), ("Documents", Count)];
+        columns.extend(TAX_COLUMNS);
+        let mut table = self.table("GSTR-1", &columns);
+        let mut all = Figures::default();
+        for section in Section::ALL {
+            let count = self
+                .supplies
+                .iter()
+                .filter(|s| s.section() == section && s.taxed().next().is_some())
+                .count();
+            let f = self.total(section);
+            all.taxable += f.taxable;
+            all.tax.igst += f.tax.igst;
+            all.tax.cgst += f.tax.cgst;
+            all.tax.sgst += f.tax.sgst;
+            all.tax.cess += f.tax.cess;
+            let mut cells = vec![section.label().into(), count.into()];
+            cells.extend(f.cells());
+            table.push(cells);
+        }
+        let untaxed: i64 = self.untaxed().values().flatten().sum();
+        table.push(vec![
+            "8  Nil rated, exempt and non-GST".into(),
+            Cell::Empty,
+            untaxed.into(),
+            Cell::Empty,
+            Cell::Empty,
+            Cell::Empty,
+            Cell::Empty,
+        ]);
+        all.taxable += untaxed;
+        let mut cells = vec!["Total".into(), self.supplies.len().into()];
+        cells.extend(all.cells());
+        table.push_styled(cells, RowStyle::Total, 0, None);
+        table
+    }
+
+    pub fn documents_table(&self, section: Option<Section>) -> ReportTable {
+        let mut columns = vec![
+            ("Section", Text),
+            ("Date", Date),
+            ("Number", Text),
+            ("Customer", Text),
+            ("GSTIN", Text),
+            ("Place of supply", Text),
+            ("Rate", Percent),
+        ];
+        columns.extend(TAX_COLUMNS);
+        columns.push(("Document total", Money));
+        columns.push(("Voucher", Count));
+        let mut table = self.table("GSTR-1 documents", &columns);
+        for s in &self.supplies {
+            let at = s.section();
+            if section.is_some_and(|wanted| wanted != at) {
+                continue;
+            }
+            let mut rates: BTreeMap<i64, Figures> = BTreeMap::new();
+            for line in &s.lines {
+                rates.entry(line.rate).or_default().add(line, s.sign);
+            }
+            for (index, (rate, f)) in rates.iter().enumerate() {
+                let label = at.label().split("  ").nth(1).unwrap_or_default();
+                let mut cells = vec![
+                    label.into(),
+                    s.date.clone().into(),
+                    s.number.clone().into(),
+                    s.party.clone().into(),
+                    s.gstin.clone().into(),
+                    state_name(&s.pos).into(),
+                    (*rate).into(),
+                ];
+                cells.extend(f.cells());
+                cells.push(if index == 0 {
+                    (s.total * s.sign).into()
+                } else {
+                    Cell::Empty
+                });
+                cells.push(s.voucher.into());
+                table.push_styled(cells, RowStyle::Normal, 0, Some(s.voucher));
+            }
+        }
+        table
+    }
+
+    pub fn hsn_table(&self) -> ReportTable {
+        let mut columns = vec![
+            ("Customers", Text),
+            ("HSN", Text),
+            ("Description", Text),
+            ("Unit", Text),
+            ("Quantity", Quantity),
+            ("Rate", Percent),
+        ];
+        columns.extend(TAX_COLUMNS);
+        let mut table = self.table("HSN summary", &columns);
+        for (key, (quantity, f, description)) in self.hsn() {
+            let mut cells = vec![
+                if key.consumer {
+                    "Unregistered"
+                } else {
+                    "Registered"
+                }
+                .into(),
+                key.hsn.into(),
+                description.into(),
+                key.unit.into(),
+                quantity.into(),
+                key.rate.into(),
+            ];
+            cells.extend(f.cells());
+            table.push(cells);
+        }
+        table
+    }
+
+    pub fn series_table(&self) -> ReportTable {
+        let mut table = self.table(
+            "Documents issued",
+            &[
+                ("Document", Text),
+                ("From", Text),
+                ("To", Text),
+                ("Total", Count),
+                ("Cancelled", Count),
+                ("Net issued", Count),
+            ],
+        );
+        for (_, name, from, to, total, cancelled) in self.series() {
+            table.push(vec![
+                name.into(),
+                from.into(),
+                to.into(),
+                total.into(),
+                cancelled.into(),
+                (total - cancelled).into(),
+            ]);
+        }
+        table
+    }
+
+    /// The return in the layout the GST portal's offline upload takes.
+    pub fn portal_json(&self) -> Result<Value> {
+        if !valid_gstin(&self.gstin) {
+            return Err(Error::Validation(
+                "Enter the company's GSTIN before making this file".into(),
+            ));
+        }
+        let mut out = Map::new();
+        out.insert("gstin".into(), json!(self.gstin));
+        out.insert("fp".into(), json!(return_period(&self.period)));
+        let of = |section: Section| {
+            self.supplies
+                .iter()
+                .filter(move |s| s.section() == section && s.taxed().next().is_some())
+        };
+        let mut b2b: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for s in of(Section::Registered) {
+            b2b.entry(&s.gstin).or_default().push(json!({
+                "inum": s.number,
+                "idt": portal_date(&s.date),
+                "val": rupees(s.total),
+                "pos": s.pos,
+                "rchrg": if s.reverse_charge { "Y" } else { "N" },
+                "inv_typ": invoice_type(s),
+                "itms": items(s),
+            }));
+        }
+        let mut large: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for s in of(Section::LargeConsumer) {
+            large.entry(&s.pos).or_default().push(json!({
+                "inum": s.number,
+                "idt": portal_date(&s.date),
+                "val": rupees(s.total),
+                "itms": items(s),
+            }));
+        }
+        let mut exports: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for s in of(Section::Export) {
+            let paid = s.tax().igst != 0;
+            let lines: Vec<Value> = s
+                .by_rate(1)
+                .iter()
+                .map(|(rate, f)| {
+                    json!({
+                        "txval": rupees(f.taxable),
+                        "rt": percent(if paid { *rate } else { 0 }),
+                        "iamt": rupees(f.tax.igst),
+                        "csamt": rupees(f.tax.cess),
+                    })
+                })
+                .collect();
+            exports
+                .entry(if paid { "WPAY" } else { "WOPAY" })
+                .or_default()
+                .push(json!({
+                    "inum": s.number,
+                    "idt": portal_date(&s.date),
+                    "val": rupees(s.total),
+                    "itms": lines,
+                }));
+        }
+        let mut small: BTreeMap<(&str, bool, i64), Figures> = BTreeMap::new();
+        for s in of(Section::Consumer) {
+            for line in s.taxed() {
+                small
+                    .entry((&s.pos, s.interstate, line.rate))
+                    .or_default()
+                    .add(line, s.sign);
+            }
+        }
+        let note = |s: &Supply| {
+            json!({
+                "ntty": if s.sign < 0 { "C" } else { "D" },
+                "nt_num": s.number,
+                "nt_dt": portal_date(&s.date),
+                "val": rupees(s.total),
+                "pos": s.pos,
+                "itms": items(s),
+            })
+        };
+        let mut registered: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for s in of(Section::RegisteredNote) {
+            let mut value = note(s);
+            value["rchrg"] = json!(if s.reverse_charge { "Y" } else { "N" });
+            value["inv_typ"] = json!(invoice_type(s));
+            registered.entry(&s.gstin).or_default().push(value);
+        }
+        let consumer: Vec<Value> = of(Section::ConsumerNote)
+            .map(|s| {
+                let mut value = note(s);
+                value["typ"] = json!(match (s.abroad, s.tax().igst != 0) {
+                    (true, true) => "EXPWP",
+                    (true, false) => "EXPWOP",
+                    _ => "B2CL",
+                });
+                if s.abroad {
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("pos");
+                    }
+                }
+                value
+            })
+            .collect();
+        let grouped = |key: &str, list: &str, map: BTreeMap<&str, Vec<Value>>| -> Vec<Value> {
+            map.into_iter()
+                .map(|(name, rows)| json!({ key: name, list: rows }))
+                .collect()
+        };
+        let mut section = |name: &str, rows: Vec<Value>| {
+            if !rows.is_empty() {
+                out.insert(name.into(), Value::Array(rows));
+            }
+        };
+        section("b2b", grouped("ctin", "inv", b2b));
+        section("b2cl", grouped("pos", "inv", large));
+        section(
+            "b2cs",
+            small
+                .into_iter()
+                .filter(|(_, f)| !f.is_zero())
+                .map(|((pos, inter, rate), f)| {
+                    let mut row = json!({
+                        "sply_ty": if inter { "INTER" } else { "INTRA" },
+                        "rt": percent(rate),
+                        "typ": "OE",
+                        "pos": pos,
+                        "txval": rupees(f.taxable),
+                    });
+                    if inter {
+                        row["iamt"] = rupees(f.tax.igst);
+                    } else {
+                        row["camt"] = rupees(f.tax.cgst);
+                        row["samt"] = rupees(f.tax.sgst);
+                    }
+                    row["csamt"] = rupees(f.tax.cess);
+                    row
+                })
+                .collect(),
+        );
+        section("cdnr", grouped("ctin", "nt", registered));
+        section("cdnur", consumer);
+        section("exp", grouped("exp_typ", "inv", exports));
+        let untaxed: Vec<Value> = self
+            .untaxed()
+            .into_iter()
+            .map(|(kind, [exempt, nil, outside])| {
+                json!({
+                    "sply_ty": kind,
+                    "expt_amt": rupees(exempt),
+                    "nil_amt": rupees(nil),
+                    "ngsup_amt": rupees(outside),
+                })
+            })
+            .collect();
+        if !untaxed.is_empty() {
+            out.insert("nil".into(), json!({ "inv": untaxed }));
+        }
+        let mut hsn = Map::new();
+        for (name, consumer) in [("hsn_b2b", false), ("hsn_b2c", true)] {
+            let rows: Vec<Value> = self
+                .hsn()
+                .into_iter()
+                .filter(|(key, (_, f, _))| key.consumer == consumer && !f.is_zero())
+                .enumerate()
+                .map(|(index, (key, (quantity, f, description)))| {
+                    json!({
+                        "hsn_sc": key.hsn,
+                        "num": index + 1,
+                        "desc": description,
+                        "uqc": key.unit,
+                        "qty": quantity as f64 / 1000.0,
+                        "rt": percent(key.rate),
+                        "txval": rupees(f.taxable),
+                        "iamt": rupees(f.tax.igst),
+                        "camt": rupees(f.tax.cgst),
+                        "samt": rupees(f.tax.sgst),
+                        "csamt": rupees(f.tax.cess),
+                    })
+                })
+                .collect();
+            if !rows.is_empty() {
+                hsn.insert(name.into(), Value::Array(rows));
+            }
+        }
+        if !hsn.is_empty() {
+            out.insert("hsn".into(), Value::Object(hsn));
+        }
+        let mut issued: BTreeMap<u8, Vec<Value>> = BTreeMap::new();
+        for (nature, _, from, to, total, cancelled) in self.series() {
+            let rows = issued.entry(nature).or_default();
+            rows.push(json!({
+                "num": rows.len() + 1,
+                "from": from,
+                "to": to,
+                "totnum": total,
+                "cancel": cancelled,
+                "net_issue": total - cancelled,
+            }));
+        }
+        if !issued.is_empty() {
+            let rows: Vec<Value> = issued
+                .into_iter()
+                .map(|(nature, docs)| json!({ "doc_num": nature, "docs": docs }))
+                .collect();
+            out.insert("doc_issue".into(), json!({ "doc_det": rows }));
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// MMYYYY of the last month of the period.
+fn return_period(period: &Period) -> String {
+    format!("{}{}", &period.to[5..7], &period.to[..4])
+}
+
+/// Figures of the monthly summary return.
+#[derive(Debug, Clone, Default)]
+pub struct Gstr3b {
+    company: String,
+    gstin: String,
+    subtitle: String,
+    fp: String,
+    pub taxed: Figures,
+    pub zero_rated: Figures,
+    pub untaxed: i64,
+    pub outside: i64,
+    pub reverse: Figures,
+    /// Interstate supplies to unregistered, composition and UIN holders by state.
+    pub interstate: [BTreeMap<String, (i64, i64)>; 3],
+    pub import_goods: TaxTotals,
+    pub import_services: TaxTotals,
+    pub reverse_credit: TaxTotals,
+    pub credit: TaxTotals,
+    /// Exempt and non-GST purchases, each interstate and within the state.
+    pub inward: [[i64; 2]; 2],
+}
+
+fn plus(total: &mut TaxTotals, line: &GstLine, sign: i64) {
+    total.igst += line.igst * sign;
+    total.cgst += line.cgst * sign;
+    total.sgst += line.sgst * sign;
+    total.cess += line.cess * sign;
+}
+
+/// How much of each tax is met from credit, in the order the law sets:
+/// IGST credit first, then CGST and SGST credit against their own head and IGST.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Payment {
+    pub from_credit: TaxTotals,
+    pub cash: TaxTotals,
+    pub carried_forward: TaxTotals,
+}
+
+pub fn set_off(due: TaxTotals, credit: TaxTotals) -> Payment {
+    let mut left = TaxTotals {
+        igst: due.igst.max(0),
+        cgst: due.cgst.max(0),
+        sgst: due.sgst.max(0),
+        cess: due.cess.max(0),
+    };
+    let start = left;
+    let mut credit = TaxTotals {
+        igst: credit.igst.max(0),
+        cgst: credit.cgst.max(0),
+        sgst: credit.sgst.max(0),
+        cess: credit.cess.max(0),
+    };
+    let take = |due: &mut i64, credit: &mut i64| {
+        let used = (*due).min(*credit);
+        *due -= used;
+        *credit -= used;
+    };
+    take(&mut left.igst, &mut credit.igst);
+    // Spend IGST credit where the head's own credit falls short first.
+    let short = |due: i64, own: i64| (due - own).max(0);
+    let mut wanted = short(left.cgst, credit.cgst).min(credit.igst);
+    left.cgst -= wanted;
+    credit.igst -= wanted;
+    wanted = short(left.sgst, credit.sgst).min(credit.igst);
+    left.sgst -= wanted;
+    credit.igst -= wanted;
+    // IGST credit must be used up before the others are touched.
+    take(&mut left.cgst, &mut credit.igst);
+    take(&mut left.sgst, &mut credit.igst);
+    take(&mut left.cgst, &mut credit.cgst);
+    take(&mut left.sgst, &mut credit.sgst);
+    take(&mut left.igst, &mut credit.cgst);
+    take(&mut left.igst, &mut credit.sgst);
+    take(&mut left.cess, &mut credit.cess);
+    Payment {
+        from_credit: TaxTotals {
+            igst: start.igst - left.igst,
+            cgst: start.cgst - left.cgst,
+            sgst: start.sgst - left.sgst,
+            cess: start.cess - left.cess,
+        },
+        cash: left,
+        carried_forward: credit,
+    }
+}
+
+impl Gstr3b {
+    fn all_credit(&self) -> TaxTotals {
+        let mut total = TaxTotals::default();
+        for part in [
+            self.import_goods,
+            self.import_services,
+            self.reverse_credit,
+            self.credit,
+        ] {
+            total.igst += part.igst;
+            total.cgst += part.cgst;
+            total.sgst += part.sgst;
+            total.cess += part.cess;
+        }
+        total
+    }
+
+    pub fn payment(&self) -> Payment {
+        let due = TaxTotals {
+            igst: self.taxed.tax.igst + self.zero_rated.tax.igst,
+            cgst: self.taxed.tax.cgst,
+            sgst: self.taxed.tax.sgst,
+            cess: self.taxed.tax.cess + self.zero_rated.tax.cess,
+        };
+        set_off(due, self.all_credit())
+    }
+
+    pub fn table(&self) -> ReportTable {
+        let mut columns = vec![("Particulars", Text)];
+        columns.extend(TAX_COLUMNS);
+        let mut table = ReportTable::new("GSTR-3B", &self.company, &self.subtitle, &columns);
+        table.indian_digits = true;
+        let heading = |table: &mut ReportTable, text: &str| {
+            let mut cells = vec![text.into()];
+            cells.extend([
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+            ]);
+            table.push_styled(cells, RowStyle::Group, 0, None);
+        };
+        let row =
+            |table: &mut ReportTable, text: &str, value: Option<i64>, tax: Option<TaxTotals>| {
+                let tax = |pick: fn(TaxTotals) -> i64| tax.map(pick).into();
+                table.push_styled(
+                    vec![
+                        text.into(),
+                        value.into(),
+                        tax(|t| t.igst),
+                        tax(|t| t.cgst),
+                        tax(|t| t.sgst),
+                        tax(|t| t.cess),
+                    ],
+                    RowStyle::Normal,
+                    1,
+                    None,
+                );
+            };
+        let full = |f: Figures| (Some(f.taxable), Some(f.tax));
+        heading(&mut table, "3.1  Outward supplies and reverse charge");
+        for (text, (value, tax)) in [
+            (
+                "(a) Taxable, other than zero rated and nil rated",
+                full(self.taxed),
+            ),
+            ("(b) Zero rated", full(self.zero_rated)),
+            ("(c) Nil rated and exempt", (Some(self.untaxed), None)),
+            ("(d) Inward, liable to reverse charge", full(self.reverse)),
+            ("(e) Non-GST", (Some(self.outside), None)),
+        ] {
+            row(&mut table, text, value, tax);
+        }
+        heading(&mut table, "3.2  Interstate supplies by state");
+        for (index, kind) in ["unregistered", "composition dealers", "UIN holders"]
+            .iter()
+            .enumerate()
+        {
+            for (state, (value, igst)) in &self.interstate[index] {
+                row(
+                    &mut table,
+                    &format!("{}, {kind}", state_name(state)),
+                    Some(*value),
+                    Some(TaxTotals {
+                        igst: *igst,
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+        heading(&mut table, "4  Input tax credit");
+        for (text, tax) in [
+            ("(A)(1) Import of goods", self.import_goods),
+            ("(A)(2) Import of services", self.import_services),
+            (
+                "(A)(3) Inward, liable to reverse charge",
+                self.reverse_credit,
+            ),
+            ("(A)(5) All other credit", self.credit),
+            ("(C) Net credit", self.all_credit()),
+        ] {
+            row(&mut table, text, None, Some(tax));
+        }
+        heading(&mut table, "5  Exempt, nil rated and non-GST purchases");
+        for (index, kind) in ["Composition, exempt and nil rated", "Non-GST"]
+            .iter()
+            .enumerate()
+        {
+            row(
+                &mut table,
+                &format!("{kind}, interstate"),
+                Some(self.inward[index][0]),
+                None,
+            );
+            row(
+                &mut table,
+                &format!("{kind}, within the state"),
+                Some(self.inward[index][1]),
+                None,
+            );
+        }
+        heading(&mut table, "6.1  Payment");
+        let payment = self.payment();
+        for (text, tax) in [
+            ("Paid from credit", payment.from_credit),
+            ("Paid in cash", payment.cash),
+            ("Reverse charge, paid in cash", self.reverse.tax),
+            ("Credit carried forward", payment.carried_forward),
+        ] {
+            row(&mut table, text, None, Some(tax));
+        }
+        table.notes.push(
+            "Credit left from earlier periods, blocked credit and reversals are not known to the books. Check them against the portal's credit ledger and GSTR-2B.".into(),
+        );
+        table
+    }
+
+    pub fn portal_json(&self) -> Result<Value> {
+        if !valid_gstin(&self.gstin) {
+            return Err(Error::Validation(
+                "Enter the company's GSTIN before making this file".into(),
+            ));
+        }
+        let figures = |f: Figures| {
+            json!({
+                "txval": rupees(f.taxable),
+                "iamt": rupees(f.tax.igst),
+                "camt": rupees(f.tax.cgst),
+                "samt": rupees(f.tax.sgst),
+                "csamt": rupees(f.tax.cess),
+            })
+        };
+        let tax = |kind: Option<&str>, t: TaxTotals| {
+            let mut value = json!({
+                "iamt": rupees(t.igst),
+                "camt": rupees(t.cgst),
+                "samt": rupees(t.sgst),
+                "csamt": rupees(t.cess),
+            });
+            if let Some(kind) = kind {
+                value["ty"] = json!(kind);
+            }
+            value
+        };
+        let nothing = TaxTotals::default();
+        let states = |index: usize| -> Vec<Value> {
+            self.interstate[index]
+                .iter()
+                .map(|(pos, (value, igst))| {
+                    json!({ "pos": pos, "txval": rupees(*value), "iamt": rupees(*igst) })
+                })
+                .collect()
+        };
+        Ok(json!({
+            "gstin": self.gstin,
+            "ret_period": self.fp,
+            "sup_details": {
+                "osup_det": figures(self.taxed),
+                "osup_zero": {
+                    "txval": rupees(self.zero_rated.taxable),
+                    "iamt": rupees(self.zero_rated.tax.igst),
+                    "csamt": rupees(self.zero_rated.tax.cess),
+                },
+                "osup_nil_exmp": { "txval": rupees(self.untaxed) },
+                "isup_rev": figures(self.reverse),
+                "osup_nongst": { "txval": rupees(self.outside) },
+            },
+            "inter_sup": {
+                "unreg_details": states(0),
+                "comp_details": states(1),
+                "uin_details": states(2),
+            },
+            "itc_elg": {
+                "itc_avl": [
+                    tax(Some("IMPG"), self.import_goods),
+                    tax(Some("IMPS"), self.import_services),
+                    tax(Some("ISRC"), self.reverse_credit),
+                    tax(Some("ISD"), nothing),
+                    tax(Some("OTH"), self.credit),
+                ],
+                "itc_rev": [tax(Some("RUL"), nothing), tax(Some("OTH"), nothing)],
+                "itc_net": tax(None, self.all_credit()),
+                "itc_inelg": [tax(Some("RUL"), nothing), tax(Some("OTH"), nothing)],
+            },
+            "inward_sup": {
+                "isup_details": [
+                    { "ty": "GST", "inter": rupees(self.inward[0][0]), "intra": rupees(self.inward[0][1]) },
+                    { "ty": "NONGST", "inter": rupees(self.inward[1][0]), "intra": rupees(self.inward[1][1]) },
+                ],
+            },
+            "intr_ltfee": { "intr_details": tax(None, nothing) },
+        }))
+    }
+}
+
+impl Store {
+    pub fn gstr1(&self, company: i64, period: &Period) -> Result<Gstr1> {
+        let mut supplies = self.gst_supplies(company, &period.from, &period.to)?;
+        supplies.retain(|s| s.outward);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT voucher_type, reference FROM cancelled_vouchers
+             WHERE company_id = ?1 AND date BETWEEN ?2 AND ?3 AND reference != ''",
+        )?;
+        let cancelled = stmt
+            .query_map(rusqlite::params![company, period.from, period.to], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Gstr1 {
+            company: self.company_name(company)?,
+            gstin: self.company_profile(company)?.tax_id.trim().to_uppercase(),
+            period: period.clone(),
+            supplies,
+            cancelled,
+        })
+    }
+
+    pub fn gstr3b(&self, company: i64, period: &Period) -> Result<Gstr3b> {
+        let mut r = Gstr3b {
+            company: self.company_name(company)?,
+            gstin: self.company_profile(company)?.tax_id.trim().to_uppercase(),
+            subtitle: period.label(),
+            fp: return_period(period),
+            ..Default::default()
+        };
+        for s in self.gst_supplies(company, &period.from, &period.to)? {
+            let registration = s.registration.to_lowercase();
+            for line in &s.lines {
+                let value = line.taxable * s.sign;
+                let taxed = line.taxability == "Taxable";
+                if s.outward {
+                    match line.taxability.as_str() {
+                        "Non-GST" => r.outside += value,
+                        "Taxable" if s.abroad || s.sez() => r.zero_rated.add(line, s.sign),
+                        // The customer pays the tax on these.
+                        "Taxable" if s.reverse_charge => {}
+                        "Taxable" if line.rate != 0 => {
+                            r.taxed.add(line, s.sign);
+                            let kind = if registration.contains("uin") {
+                                2
+                            } else if registration.contains("composition") {
+                                1
+                            } else if s.gstin.is_empty() {
+                                0
+                            } else {
+                                continue;
+                            };
+                            if s.interstate {
+                                let slot = r.interstate[kind].entry(s.pos.clone()).or_default();
+                                slot.0 += value;
+                                slot.1 += line.igst * s.sign;
+                            }
+                        }
+                        _ => r.untaxed += value,
+                    }
+                } else if s.reverse_charge && taxed {
+                    r.reverse.add(line, s.sign);
+                    let total = if s.abroad {
+                        &mut r.import_services
+                    } else {
+                        &mut r.reverse_credit
+                    };
+                    plus(total, line, s.sign);
+                } else if s.abroad && !line.services {
+                    plus(&mut r.import_goods, line, s.sign);
+                } else if line.taxability == "Non-GST" {
+                    r.inward[1][usize::from(!s.interstate)] += value;
+                } else if !taxed || line.rate == 0 || registration.contains("composition") {
+                    r.inward[0][usize::from(!s.interstate)] += value;
+                } else {
+                    plus(&mut r.credit, line, s.sign);
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// Documents that need attention before a return is filed.
+    pub fn gst_problems_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            "GST checks",
+            &self.company_name(company)?,
+            &period.label(),
+            &[
+                ("Date", Date),
+                ("Number", Text),
+                ("Party", Text),
+                ("Problem", Text),
+                ("Voucher", Count),
+            ],
+        );
+        let profile = self.company_profile(company)?;
+        let own = profile.tax_id.trim().to_uppercase();
+        let general = |table: &mut ReportTable, text: &str| {
+            table.push(vec![
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                text.into(),
+                Cell::Empty,
+            ]);
+        };
+        if !valid_gstin(&own) {
+            general(&mut table, "The company's GSTIN is missing or wrong");
+        }
+        if state_code(&profile.region).is_none() && state_code(&own).is_none() {
+            general(&mut table, "The company's state is missing");
+        }
+        let mut seen = BTreeSet::new();
+        for s in self.gst_supplies(company, &period.from, &period.to)? {
+            let mut problems = Vec::new();
+            let registration = s.registration.to_lowercase();
+            if s.gstin.is_empty() {
+                if ["regular", "sez", "composition"]
+                    .iter()
+                    .any(|kind| registration.contains(kind))
+                {
+                    problems.push("The party is registered but has no GSTIN".to_owned());
+                }
+            } else if !valid_gstin(&s.gstin) {
+                problems.push(format!("GSTIN {} is not valid", s.gstin));
+            }
+            if s.pos.is_empty() {
+                problems.push("The place of supply is unknown. Set the party's state".into());
+            }
+            if s.outward {
+                let allowed = |c: char| c.is_ascii_alphanumeric() || c == '/' || c == '-';
+                if s.number.len() > 16 || s.number.is_empty() || !s.number.chars().all(allowed) {
+                    problems.push(
+                        "The number must be 1 to 16 letters, digits, slashes or hyphens".into(),
+                    );
+                }
+                if !seen.insert((s.note, s.number.to_lowercase())) {
+                    problems.push("The number is used more than once".into());
+                }
+            } else if !s.note && s.supplier_number.is_empty() && !s.gstin.is_empty() {
+                problems.push("The supplier's invoice number is missing".into());
+            }
+            let tax = s.tax();
+            if s.interstate && tax.cgst + tax.sgst != 0 {
+                problems.push("CGST and SGST are charged on an interstate supply".into());
+            } else if !s.interstate && tax.igst != 0 {
+                problems.push("IGST is charged on a supply within the state".into());
+            }
+            if tax.cgst != tax.sgst {
+                problems.push("CGST and SGST differ".into());
+            }
+            let missing: BTreeSet<&str> = s
+                .lines
+                .iter()
+                .filter(|l| l.hsn.is_empty() && s.outward)
+                .map(|l| l.description.as_str())
+                .collect();
+            if !missing.is_empty() {
+                let list: Vec<&str> = missing.into_iter().collect();
+                problems.push(format!("No HSN or SAC for {}", list.join(", ")));
+            }
+            let expected: i128 = s
+                .taxed()
+                .map(|l| i128::from(l.taxable) * i128::from(l.rate))
+                .sum::<i128>()
+                / 100_000;
+            let charged = i128::from(tax.igst + tax.cgst + tax.sgst);
+            let without_tax = s.abroad || s.sez() || (!s.outward && s.gstin.is_empty());
+            if (expected - charged).abs() > 100 && !(without_tax && charged == 0) {
+                problems.push(format!(
+                    "Tax is {} but the rates give {}",
+                    crate::format_amount(charged as i64),
+                    crate::format_amount(expected as i64)
+                ));
+            }
+            for problem in problems {
+                table.push_styled(
+                    vec![
+                        s.date.clone().into(),
+                        s.number.clone().into(),
+                        s.party.clone().into(),
+                        problem.into(),
+                        s.voucher.into(),
+                    ],
+                    RowStyle::Normal,
+                    0,
+                    Some(s.voucher),
+                );
+            }
+        }
+        table.notes.push(if table.rows.is_empty() {
+            "Nothing needs attention.".into()
+        } else {
+            format!("{} things need attention.", table.rows.len())
+        });
+        Ok(table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credit_is_used_in_the_order_the_law_sets() {
+        let tax = |igst, cgst, sgst| TaxTotals {
+            igst,
+            cgst,
+            sgst,
+            cess: 0,
+        };
+        // IGST credit covers IGST, then what CGST and SGST cannot cover themselves.
+        let paid = set_off(tax(100, 300, 300), tax(250, 300, 200));
+        assert_eq!(paid.cash, tax(0, 0, 0));
+        assert_eq!(paid.carried_forward, tax(0, 50, 0));
+        // CGST credit never pays SGST.
+        let paid = set_off(tax(0, 100, 100), tax(0, 500, 0));
+        assert_eq!(paid.cash, tax(0, 0, 100));
+        assert_eq!(paid.carried_forward, tax(0, 400, 0));
+        let paid = set_off(tax(500, 0, 0), tax(100, 200, 300));
+        assert_eq!(paid.cash, tax(0, 0, 0));
+        assert_eq!(paid.carried_forward, tax(0, 0, 100));
+    }
+}

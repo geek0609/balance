@@ -1,6 +1,8 @@
 //! Companies, account groups, ledgers and the database file.
+use super::gst::{read_rate, CESS_RATE, GST_RATE, HSN, TAXABILITY};
 use super::{arg, batch, done, Arg, Command, Context, Kind::*, Output, AS_OF};
 use crate::{
+    gst::RateOwner,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
 };
@@ -127,7 +129,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("under", Name, "Account group").must(),
             arg("opening", Text, "Opening balance, such as 5000 or 5000 Cr"),
             arg("opening-date", Date, "Defaults to the start of the financial year"),
-            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD,
+            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_create,
     },
@@ -139,7 +141,7 @@ pub(super) const COMMANDS: &[Command] = &[
             LEDGER,
             arg("rename", Text, "New name"),
             arg("under", Name, "New account group"),
-            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD,
+            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_update,
     },
@@ -509,8 +511,13 @@ fn ledger_create(c: &mut Context<'_>) -> Result<Output> {
         sided_amount(text)?;
     }
     let name = c.text("name").to_owned();
+    let rate = read_rate(c, company, None)?;
     let id = c.store.create_ledger_in_group(company, &name, group)?;
     save_ledger_facts(c, company, id)?;
+    if let Some(rate) = rate {
+        c.store
+            .set_gst_rate(company, RateOwner::Ledger(id), &rate)?;
+    }
     if let Some(text) = opening {
         let date = c.date("opening-date")?;
         set_opening(c, company, id, &text, date)?;
@@ -521,6 +528,7 @@ fn ledger_create(c: &mut Context<'_>) -> Result<Output> {
 fn ledger_update(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let id = c.ledger(company, "ledger")?;
+    let rate = read_rate(c, company, Some(RateOwner::Ledger(id)))?;
     if c.optional("rename").is_some() || c.optional("under").is_some() {
         let ledger = c
             .store
@@ -541,5 +549,9 @@ fn ledger_update(c: &mut Context<'_>) -> Result<Output> {
         c.store.update_ledger(company, id, &name, group)?;
     }
     save_ledger_facts(c, company, id)?;
+    if let Some(rate) = rate {
+        c.store
+            .set_gst_rate(company, RateOwner::Ledger(id), &rate)?;
+    }
     done(id, "Ledger saved")
 }
