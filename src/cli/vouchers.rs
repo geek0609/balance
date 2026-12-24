@@ -162,6 +162,25 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "voucher delete",
+        about: "Take a mistaken voucher or invoice out of the books. The audit log keeps it",
+        writes: true,
+        args: &[
+            VOUCHER,
+            arg("keep-number", Flag, "Cancel it: keep the number used, with no effect"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            let keep = c.flag("keep-number");
+            c.store.delete_voucher(company, voucher, keep)?;
+            done(
+                voucher,
+                if keep { "Voucher cancelled" } else { "Voucher deleted" },
+            )
+        },
+    },
+    Command {
         name: "voucher print",
         about: "Receipt, payment voucher or other voucher as a page to print",
         writes: false,

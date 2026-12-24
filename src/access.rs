@@ -106,6 +106,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("period_lock_events", "Period lock"),
     ("users", "User"),
     ("settings", "Setting"),
+    ("print_setups", "Print setup"),
 ];
 
 /// Not changed by people who only enter new documents.
@@ -121,6 +122,7 @@ const SETTLED: &[&str] = &[
     "invoice_lines",
     "stock_items",
     "settings",
+    "print_setups",
 ];
 
 pub(crate) const TABLES: &[&str] = &["users", "audit_log"];

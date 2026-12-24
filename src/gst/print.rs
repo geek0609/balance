@@ -50,6 +50,7 @@ impl Store {
         let s = self.gst_supply(company, voucher)?;
         let business = self.company_profile(company)?;
         let name = self.company_name(company)?;
+        let setup = self.print_setup(company)?;
         let details = self.voucher_details(company, voucher)?;
         let (party, narration): (i64, String) = self.conn.query_row(
             "SELECT COALESCE((SELECT party_ledger_id FROM invoices WHERE voucher_id = v.id),
@@ -112,7 +113,12 @@ impl Store {
         };
         let _ = write!(
             h,
-            "<span class=\"big\">{}</span><br>{}",
+            "{}<span class=\"big\">{}</span><br>{}",
+            if s.outward {
+                setup.logo_html()
+            } else {
+                String::new()
+            },
             escape(&name),
             address(&business.address, &business.postal_code)
         );
@@ -293,6 +299,9 @@ impl Store {
                 rupees_in_words(tax.total().into())
             );
         }
+        if s.outward {
+            h.push_str(&setup.terms_html());
+        }
         h.push_str("<div class=\"row\" style=\"border-bottom:0\"><div>");
         if s.outward && !s.note {
             let bank = self.conn.prepare_cached(
@@ -320,12 +329,27 @@ impl Store {
                 escape(narration.trim())
             );
         }
+        h.push_str("</div>");
+        if s.outward && !s.note {
+            let due = invoice.as_ref().map_or(0, |i| i.outstanding);
+            h.push_str(&setup.upi_html(&name, due.try_into().unwrap_or(0), &s.number)?);
+        }
         let _ = write!(
             h,
-            "</div><div>For <b>{}</b><div class=\"sign\">Authorised signatory</div></div></div></div></body></html>",
-            escape(&name)
+            "<div>For <b>{}</b>{}</div></div></div></body></html>",
+            escape(&name),
+            if s.outward {
+                setup.signature_html()
+            } else {
+                "<div class=\"sign\">Authorised signatory</div>".into()
+            }
         );
-        Ok(h)
+        let copies = if s.outward && !s.note {
+            setup.copies
+        } else {
+            1
+        };
+        Ok(crate::print_setup::copies(&h, copies))
     }
 }
 

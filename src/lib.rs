@@ -56,6 +56,7 @@ pub mod payroll;
 pub mod payroll_payments;
 pub mod periods;
 pub mod pricing;
+pub mod print_setup;
 pub mod quotations;
 pub mod receipt_reconciliation;
 pub mod recurring;
@@ -83,10 +84,11 @@ pub mod taxes;
 pub mod tds;
 pub mod terms;
 pub mod valuation;
+pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 117;
+const SCHEMA_VERSION: i64 = 118;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -586,6 +588,7 @@ impl Store {
         .chain(held::TABLES)
         .chain(tds::TABLES)
         .chain(auto_backup::TABLES)
+        .chain(print_setup::TABLES)
         .chain(gst::REVERSE_TABLES)
         {
             let exists: bool = store.conn.query_row(
@@ -1214,6 +1217,7 @@ impl Store {
                 (115, indexes::migrate),
                 (116, gst::migrate_reverse),
                 (117, auto_backup::migrate),
+                (118, print_setup::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

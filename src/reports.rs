@@ -1543,11 +1543,17 @@ impl Store {
              WHERE v.company_id = ?1 AND v.kind = ?2 AND v.date BETWEEN ?3 AND ?4
                AND v.reference NOT GLOB 'MJ-[0-9]*' AND COALESCE(t.prefix || t.suffix, '') = ''",
         )?;
-        let rows = statement
+        let mut rows = statement
             .query_map(params![company, kind.as_str(), year.from, year.to], |r| {
                 r.get::<_, String>(0)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.extend(self.cancelled_numbers(
+            company,
+            crate::voucher_types::base_name(kind),
+            &year.from,
+            &year.to,
+        )?);
         Ok(following(&rows))
     }
 

@@ -133,6 +133,8 @@ struct EntryForm {
     reverse_charge: bool,
     no_gst: bool,
     over_limit: bool,
+    /// Asking whether to delete the voucher being changed.
+    deleting: bool,
     export_with_tax: bool,
     more: bool,
     bills: Vec<(PartyBill, String)>,
@@ -1333,6 +1335,12 @@ impl App {
         if form.error.contains("over the credit limit") {
             ui.checkbox(&mut form.over_limit, "Allow it this time");
         }
+        if form.editing.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::D)) {
+            form.deleting = true;
+        }
+        if form.deleting {
+            self.delete_buttons(ui, entries, form);
+        }
         let mut clicked = false;
         ui.horizontal(|ui| {
             let save = theme::primary_button(
@@ -1361,6 +1369,9 @@ impl App {
                 };
                 entries.start = true;
             }
+            if form.editing.is_some() && !form.deleting && ui.button("Delete").clicked() {
+                form.deleting = true;
+            }
             if let Some(saved) = entries.saved.as_ref().filter(|s| s.kind == entries.kind) {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&saved.what).color(p.success));
@@ -1376,6 +1387,55 @@ impl App {
                 .color(p.text_faint),
         );
         clicked
+    }
+
+    fn delete_buttons(&mut self, ui: &mut egui::Ui, entries: &mut Entries, form: &mut EntryForm) {
+        let (Some(company), Some(editing)) = (self.company, &form.editing) else {
+            return;
+        };
+        let voucher = editing.voucher;
+        let mut keep = None;
+        ui.horizontal(|ui| {
+            ui.label("Take this voucher out of the books? The audit log keeps what it said.");
+            if ui.button("Delete it").clicked() {
+                keep = Some(false);
+            }
+            if ui
+                .button("Cancel it, keep the number")
+                .on_hover_text("The number stays used and is listed as cancelled in GSTR-1")
+                .clicked()
+            {
+                keep = Some(true);
+            }
+            if ui.button("No").clicked() {
+                form.deleting = false;
+            }
+        });
+        let Some(keep) = keep else { return };
+        match self.store.delete_voucher(company, voucher, keep) {
+            Ok(()) => {
+                *form = EntryForm {
+                    date: std::mem::take(&mut form.date),
+                    ..Default::default()
+                };
+                entries.refresh();
+                entries.start = true;
+                entries.saved = None;
+                self.message = if keep {
+                    "Voucher cancelled".into()
+                } else {
+                    "Voucher deleted".into()
+                };
+                self.shell.dashboard = None;
+                for desk in self.desks.values_mut() {
+                    desk.refresh();
+                }
+            }
+            Err(error) => {
+                form.deleting = false;
+                form.error = error.to_string();
+            }
+        }
     }
 
     /// The tax invoice or note, or the plain voucher for anything else.

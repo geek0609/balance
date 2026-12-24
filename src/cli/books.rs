@@ -4,6 +4,7 @@ use super::{arg, batch, done, Arg, Command, Context, Kind::*, Output, AS_OF};
 use crate::{
     auto_backup,
     gst::RateOwner,
+    print_setup,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
 };
@@ -55,6 +56,44 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("books-start", Date, "Day the books begin"),
         ],
         run: company_update,
+    },
+    Command {
+        name: "company print-setup",
+        about: "Logo, signature, terms, UPI code and copies on printed invoices. Options left out stay as they are",
+        writes: true,
+        args: &[
+            arg("logo", File, "PNG or JPEG picture"),
+            arg("signature", File, "PNG or JPEG picture of the signature"),
+            arg("terms", Text, "Terms and conditions"),
+            arg("upi", Text, "UPI address to be paid at, printed as a code with the amount"),
+            arg("copies", Number, "Copies of each sales invoice, 1 to 3"),
+            arg("no-pictures", Flag, "Remove the logo and signature"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let mut setup = c.store.print_setup(company)?;
+            if c.flag("no-pictures") {
+                setup.logo.clear();
+                setup.signature.clear();
+            }
+            if c.optional("logo").is_some() {
+                setup.logo = print_setup::picture(&c.file("logo")?)?;
+            }
+            if c.optional("signature").is_some() {
+                setup.signature = print_setup::picture(&c.file("signature")?)?;
+            }
+            if let Some(terms) = c.given("terms") {
+                setup.terms = terms.to_owned();
+            }
+            if let Some(upi) = c.given("upi") {
+                setup.upi = upi.to_owned();
+            }
+            if let Some(copies) = c.number("copies")? {
+                setup.copies = copies.try_into().unwrap_or(0);
+            }
+            c.store.save_print_setup(company, &setup)?;
+            done(company, "Print setup saved")
+        },
     },
     Command {
         name: "company lock",

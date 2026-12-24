@@ -1,0 +1,271 @@
+//! Deleting a mistaken voucher, or cancelling it and keeping its number.
+//!
+//! What belongs to the voucher goes with it. Anything else that refers to it
+//! stops the deletion, so a new kind of link is safe until it is listed here.
+use crate::{Error, Result, Store, VoucherKind};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+
+/// Links, by table and first column, whose rows are part of what they point to.
+const OWNED: &[(&str, &str)] = &[
+    ("postings", "voucher_id"),
+    ("bank_clearance_events", "voucher_id"),
+    ("bank_instruments", "voucher_id"),
+    ("bank_match_events", "voucher_id"),
+    ("bill_references", "voucher_id"),
+    ("cash_flow_voucher_rules", "voucher_id"),
+    ("cost_allocations", "posting_id"),
+    ("cost_allocation_changes", "voucher_id"),
+    ("cost_allocation_change_lines", "change_id"),
+    ("foreign_vouchers", "voucher_id"),
+    ("foreign_posting_amounts", "posting_id"),
+    ("gst_lines", "voucher_id"),
+    ("voucher_details", "voucher_id"),
+    ("voucher_revisions", "voucher_id"),
+    ("revision_postings", "revision_id"),
+    ("reverse_charge_postings", "journal_voucher_id"),
+    ("tds_entries", "voucher_id"),
+    // Receipts and payments.
+    ("invoice_settlements", "voucher_id"),
+    ("bill_split_settlements", "settlement_id"),
+    ("settlement_discounts", "voucher_id"),
+    ("advance_vouchers", "voucher_id"),
+    ("party_advances", "voucher_id"),
+    // Invoices.
+    ("invoices", "voucher_id"),
+    ("invoice_additional_taxes", "invoice_id"),
+    ("invoice_adjustments", "invoice_id"),
+    ("invoice_bill_splits", "invoice_id"),
+    ("invoice_tax_calculations", "invoice_id"),
+    ("invoice_lines", "invoice_id"),
+    ("invoice_line_allocations", "line_id"),
+    ("imported_invoice_tracking", "allocation_id"),
+    ("invoice_order_links", "invoice_id"),
+    ("invoice_order_allocations", "allocation_id"),
+    ("order_lot_assignments", "invoice_allocation_id"),
+    ("stock_note_invoices", "invoice_id"),
+    ("stock_note_invoice_lines", "invoice_line_id"),
+    ("stock_note_invoice_spans", "invoice_line_id"),
+    ("invoice_revisions", "invoice_id"),
+    ("invoice_revisions", "voucher_revision_id"),
+    ("invoice_bill_split_revisions", "revision_id"),
+    ("invoice_revision_additional_taxes", "revision_id"),
+    ("invoice_revision_adjustments", "revision_id"),
+    ("invoice_revision_lines", "revision_id"),
+    ("invoice_revision_line_allocations", "revision_line_id"),
+    ("invoice_revision_tax_calculations", "revision_id"),
+];
+
+/// Why a link stops the deletion, and what to do about it.
+fn obstacle(table: &str, column: &str) -> &'static str {
+    match (table, column) {
+        ("bank_clearances" | "bank_matches", _) => {
+            "It is cleared at the bank. Remove the clearing date or the match first"
+        }
+        ("invoice_settlements", _) => {
+            "Money is recorded against this invoice. Delete the receipt or payment first"
+        }
+        ("invoice_credit_notes" | "bill_note_allocations", "invoice_id") => {
+            "A credit or debit note uses this invoice. Reverse the note first"
+        }
+        ("advance_allocations", "advance_id") => {
+            "The advance is used against an invoice. Release it first"
+        }
+        ("advance_allocations", _) => "An advance is used against this invoice. Release it first",
+        ("tds_entries", _) => "Tax is deducted on it. Delete the deduction first",
+        ("tds_deposits", _) => "It deposits deducted tax. Reverse it instead",
+        ("reverse_charge_postings", _) => {
+            "Its reverse-charge tax is posted. Delete that journal first"
+        }
+        ("voucher_reversals" | "settlement_reversals" | "invoice_reversals", _) => {
+            "It is reversed or reverses another voucher. The pair stays in the books"
+        }
+        ("payroll_accruals" | "payroll_payments", _) => {
+            "It belongs to the payroll. Reverse it there"
+        }
+        ("opening_balances" | "opening_balance_clears" | "opening_bills", _) => {
+            "It holds an opening balance. Change the opening balance instead"
+        }
+        _ => "Other records depend on it. Reverse it instead",
+    }
+}
+
+struct Link {
+    child: String,
+    /// Child and parent columns.
+    columns: Vec<(String, String)>,
+}
+
+fn links(conn: &Connection) -> Result<HashMap<String, Vec<Link>>> {
+    let mut statement = conn.prepare(
+        "SELECT m.name, f.id, f.\"table\", f.\"from\", COALESCE(f.\"to\", 'rowid')
+         FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+         WHERE m.type = 'table' ORDER BY m.name, f.id, f.seq",
+    )?;
+    let mut found: HashMap<String, Vec<Link>> = HashMap::new();
+    let mut last = None;
+    let mut rows = statement.query([])?;
+    while let Some(r) = rows.next()? {
+        let (child, id, parent): (String, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let pair = (r.get(3)?, r.get(4)?);
+        let links = found.entry(parent).or_default();
+        if last.as_ref() == Some(&(child.clone(), id)) {
+            if let Some(link) = links.last_mut() {
+                link.columns.push(pair);
+            }
+        } else {
+            links.push(Link {
+                child: child.clone(),
+                columns: vec![pair],
+            });
+        }
+        last = Some((child, id));
+    }
+    Ok(found)
+}
+
+fn collect(
+    conn: &Connection,
+    links: &HashMap<String, Vec<Link>>,
+    table: &str,
+    row: i64,
+    found: &mut Vec<(String, i64)>,
+) -> Result<()> {
+    if found.iter().any(|(name, id)| name == table && *id == row) {
+        return Ok(());
+    }
+    found.push((table.to_owned(), row));
+    for link in links.get(table).into_iter().flatten() {
+        let on: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(from, to)| format!("c.\"{from}\" = p.\"{to}\""))
+            .collect();
+        let rows = conn
+            .prepare_cached(&format!(
+                "SELECT c.rowid FROM \"{table}\" p JOIN \"{}\" c ON {} WHERE p.rowid = ?1",
+                link.child,
+                on.join(" AND ")
+            ))?
+            .query_map([row], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        if rows.is_empty() {
+            continue;
+        }
+        let column = link.columns[0].0.as_str();
+        if !OWNED.contains(&(link.child.as_str(), column)) {
+            // A row that is going anyway, through another of its links.
+            if rows.iter().all(|id| {
+                found
+                    .iter()
+                    .any(|(name, known)| *name == link.child && known == id)
+            }) {
+                continue;
+            }
+            return Err(Error::Validation(obstacle(&link.child, column).into()));
+        }
+        for id in rows {
+            collect(conn, links, &link.child, id, found)?;
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Take a voucher out of the books. The audit log keeps what it said.
+    /// With `keep_number`, the number stays used and is listed as cancelled.
+    pub fn delete_voucher(&mut self, company: i64, voucher: i64, keep_number: bool) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let head: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT date, kind, reference, narration FROM vouchers WHERE company_id = ?1 AND id = ?2",
+                params![company, voucher],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((date, kind, number, narration)) = head else {
+            return Err(Error::Validation("There is no such voucher".into()));
+        };
+        let own: Option<String> = tx
+            .query_row(
+                "SELECT t.name FROM voucher_details d JOIN voucher_types t ON t.id = d.voucher_type_id
+                 WHERE d.voucher_id = ?1",
+                [voucher],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let party: Option<String> = tx
+            .query_row(
+                "SELECT l.name FROM postings p JOIN ledgers l ON l.id = p.ledger_id
+                 WHERE p.voucher_id = ?1 AND p.is_party = 1 LIMIT 1",
+                [voucher],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let orders = tx
+            .prepare(
+                "SELECT DISTINCT l.order_id FROM invoice_order_links l JOIN invoices i ON i.id = l.invoice_id
+                 WHERE i.voucher_id = ?1",
+            )?
+            .query_map([voucher], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let moves_stock: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invoices WHERE voucher_id = ?1)",
+            [voucher],
+            |r| r.get(0),
+        )?;
+        let mut found = Vec::new();
+        collect(&tx, &links(&tx)?, "vouchers", voucher, &mut found)?;
+        // The links are checked together at the end, so the order is free.
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        for (table, row) in found.iter().rev() {
+            tx.execute(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"), [row])?;
+        }
+        if moves_stock {
+            crate::stock_policy::check_import(&tx, company)?;
+        }
+        for order in orders {
+            crate::stock_reservations::check_order_coverage(&tx, order)?;
+        }
+        if keep_number {
+            let name = match own {
+                Some(name) => name,
+                None => crate::voucher_types::base_name(VoucherKind::parse(&kind)?).to_owned(),
+            };
+            tx.execute(
+                "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+                params![
+                    company,
+                    date,
+                    name,
+                    number,
+                    party.unwrap_or_default(),
+                    narration,
+                    name.to_lowercase(),
+                    number.to_lowercase()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Numbers used up by cancelled vouchers of a type.
+    pub(crate) fn cancelled_numbers(
+        &self,
+        company: i64,
+        voucher_type: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT reference FROM cancelled_vouchers
+                 WHERE company_id = ?1 AND type_key = lower(?2) AND date BETWEEN ?3 AND ?4",
+            )?
+            .query_map(params![company, voucher_type, from, to], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}

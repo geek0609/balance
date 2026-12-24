@@ -1166,6 +1166,51 @@ mod tests {
     }
 
     #[test]
+    fn mistakes_can_be_deleted_with_what_belongs_to_them() {
+        let desk = Desk::new("delete");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let count = |sql: &str| desk.ok(&["query", sql])["rows"][0]["n"].clone();
+        let everything = "SELECT (SELECT COUNT(*) FROM vouchers) || ' ' || (SELECT COUNT(*) FROM postings) || ' ' || (SELECT COUNT(*) FROM invoices) || ' ' || (SELECT COUNT(*) FROM invoice_lines) || ' ' || (SELECT COUNT(*) FROM gst_lines) || ' ' || (SELECT COUNT(*) FROM invoice_settlements) || ' ' || (SELECT COUNT(*) FROM warehouse_stock_movements) AS n";
+        run(r#"ledger create Slow --under "Sundry Debtors" --state Karnataka"#);
+        run("item create Rice --unit Nos");
+        let before = count(everything);
+        let sale = r#"invoice create --kind sale --party Slow --date 2026-06-01 --line "Rice;qty=2;rate=100" --no-gst"#;
+        let invoice = run(sale);
+        let voucher = invoice["voucher"].to_string();
+        run(r#"invoice update 1 --line "Rice;qty=3;rate=100" --no-gst"#);
+        let paid =
+            run("party receive --party Slow --bank Bank --amount 100 --oldest --date 2026-06-05");
+        desk.refused(
+            &["voucher", "delete", &voucher],
+            1,
+            "Delete the receipt or payment first",
+        );
+        run(&format!("voucher delete {}", paid["id"]));
+        run(&format!("voucher delete {voucher}"));
+        assert_eq!(count(everything), before);
+        // A cancelled number is not given out again.
+        let invoice = run(sale);
+        assert_eq!(invoice["number"], "1");
+        run(&format!(
+            "voucher delete {} --keep-number",
+            invoice["voucher"]
+        ));
+        assert_eq!(count(everything), before);
+        let invoice = run(sale);
+        assert_eq!(invoice["number"], "2");
+        let last = invoice["voucher"].to_string();
+        run("company lock --through 2026-06-30 --reason Filed");
+        desk.refused(&["voucher", "delete", &last], 1, "locked period");
+        let trail = desk.ok(&["audit", "list"]).to_string();
+        assert!(trail.contains("Removed"), "{trail}");
+        desk.ok(&["audit", "verify"]);
+    }
+
+    #[test]
     fn credit_limits_hold_and_vouchers_print() {
         let desk = Desk::new("limits");
         desk.traders();

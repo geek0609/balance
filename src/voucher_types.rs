@@ -231,10 +231,21 @@ impl Store {
         let mut statement = self.conn.prepare_cached(
             "SELECT reference FROM vouchers WHERE company_id = ?1 AND kind = ?2 AND date BETWEEN ?3 AND ?4",
         )?;
-        let mut rows = statement.query(params![company, kind.as_str(), period.from, period.to])?;
+        let mut used = statement
+            .query_map(
+                params![company, kind.as_str(), period.from, period.to],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        used.extend(self.cancelled_numbers(
+            company,
+            &voucher_type.name,
+            &period.from,
+            &period.to,
+        )?);
         let mut next = voucher_type.start;
-        while let Some(row) = rows.next()? {
-            let reference = row.get::<_, String>(0)?.to_lowercase();
+        for reference in used {
+            let reference = reference.to_lowercase();
             let number = reference
                 .strip_prefix(&start)
                 .and_then(|rest| rest.strip_suffix(&end))
