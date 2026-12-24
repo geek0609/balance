@@ -18,6 +18,7 @@ const OWNED: &[(&str, &str)] = &[
     ("cost_allocation_changes", "voucher_id"),
     ("cost_allocation_change_lines", "change_id"),
     ("foreign_vouchers", "voucher_id"),
+    ("currency_revaluations", "voucher_id"),
     ("foreign_posting_amounts", "posting_id"),
     ("gst_lines", "voucher_id"),
     ("voucher_details", "voucher_id"),

@@ -97,14 +97,16 @@ pub(super) const INVOICE_ARGS: [Arg; 19] = [
         "Allow the customer's credit limit to be exceeded",
     ),
 ];
-const INVOICE_CREATE: [Arg; 20] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 20];
+const INVOICE_CREATE: [Arg; 22] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 22];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
     while index < 20 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
+    args[20] = super::currency::CURRENCY;
+    args[21] = super::currency::EXCHANGE_RATE;
     args
 };
 
@@ -831,13 +833,32 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let kind = invoice_kind(c.text("kind"));
     let party = c.ledger(company, "party")?;
-    let draft = invoice_draft(c, company, kind, party)?;
+    let mut draft = invoice_draft(c, company, kind, party)?;
+    let foreign = match super::currency::chosen(c, company, &draft.date)? {
+        Some((currency, rate)) => {
+            let totals = super::currency::convert_invoice(&mut draft, rate.rate)?;
+            Some((currency, rate, totals))
+        }
+        None => None,
+    };
     let choices = gst_choices(c, company)?;
     check_limit(c, company, &draft, choices.as_ref(), 0)?;
     let id = match choices {
         Some(choices) => c.store.create_gst_invoice(company, &draft, &choices)?,
         None => c.store.create_invoice(company, &draft)?,
     };
+    if let Some((currency, rate, totals)) = foreign {
+        let saved = c
+            .store
+            .invoice(company, id)?
+            .ok_or_else(|| Error::Validation("The invoice was not saved".into()))?;
+        let total = i64::try_from(saved.total)
+            .map_err(|_| Error::Validation("The invoice is too large".into()))?;
+        let total = super::currency::invoice_total(totals, total, &currency, rate.rate)?;
+        let sign = if kind == InvoiceKind::Sale { 1 } else { -1 };
+        c.store
+            .attach_foreign_amount(company, saved.voucher_id, rate.id, party, sign * total)?;
+    }
     created(c, company, id)
 }
 

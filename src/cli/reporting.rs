@@ -2,6 +2,7 @@
 use super::{arg, lookup::invoice_kind, Arg, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
     analysis::Statement,
+    letters::Letter,
     reports::{Detail, Period},
     Error, Result,
 };
@@ -112,6 +113,39 @@ pub(super) const COMMANDS: &[Command] = &[
                 c.store.ledger_table(company, ledger, &period)?,
             ))
         },
+    },
+    Command {
+        name: "letter reminder",
+        about: "Reminders to customers with overdue bills, one page for each",
+        writes: false,
+        args: &[
+            arg("party", Name, "One customer. Defaults to everyone overdue").bare(),
+            arg(
+                "overdue",
+                Number,
+                "Only bills late by more than this many days. Defaults to 0",
+            ),
+            AS_OF,
+        ],
+        run: |c| {
+            let overdue = c.number("overdue")?.unwrap_or(0);
+            letters(c, Letter::Reminder { overdue })
+        },
+    },
+    Command {
+        name: "letter confirmation",
+        about: "Letters asking customers and suppliers to confirm their balance, one page for each",
+        writes: false,
+        args: &[
+            arg(
+                "party",
+                Name,
+                "One party. Defaults to everyone with a balance",
+            )
+            .bare(),
+            AS_OF,
+        ],
+        run: |c| letters(c, Letter::Confirmation),
     },
     Command {
         name: "report outstanding",
@@ -345,4 +379,16 @@ fn year_before(date: &str) -> Result<String> {
         .or_else(|| NaiveDate::from_ymd_opt(day.year() - 1, day.month(), 28))
         .map(|day| day.to_string())
         .ok_or_else(|| Error::Validation("The date is too early".into()))
+}
+
+fn letters(c: &mut Context<'_>, letter: Letter) -> Result<Output> {
+    let company = c.company()?;
+    let as_of = c.date_or_today("as-of")?;
+    let party = c
+        .optional("party")
+        .map(|name| c.ledger_named(company, name))
+        .transpose()?;
+    Ok(Output::Page(
+        c.store.letters_html(company, letter, &as_of, party)?.0,
+    ))
 }

@@ -42,6 +42,9 @@ const REPORTS: Menu = &[
             ("report ageing", "Ageing"),
             ("report interest", "Interest on late bills"),
             ("advance list", "Advances"),
+            ("currency balances", "Foreign currency"),
+            ("letter reminder", "Payment reminders"),
+            ("letter confirmation", "Balance confirmations"),
         ],
     ),
     (

@@ -92,6 +92,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("stock_transfers", "Stock transfer"),
     ("stock_prices", "Price"),
     ("party_price_lists", "Price list of a party"),
+    ("currency_revaluations", "Currency revaluation"),
     ("bank_clearances", "Bank clearance"),
     ("voucher_types", "Voucher type"),
     ("tds_sections", "Tax section"),

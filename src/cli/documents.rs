@@ -924,6 +924,14 @@ fn invoice_return(c: &mut Context<'_>) -> Result<Output> {
         .invoice_credit_notes(company, invoice.id)?
         .into_iter()
         .find(|note| note.id == id);
+    if let Some(note) = &note {
+        c.store.credit_foreign_invoice(
+            company,
+            invoice.voucher_id,
+            note.voucher_id,
+            invoice.party_ledger_id,
+        )?;
+    }
     Ok(Output::Value(json!({
         "id": id,
         "voucher": note.as_ref().map(|n| n.voucher_id),

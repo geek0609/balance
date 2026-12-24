@@ -269,6 +269,15 @@ impl Store {
             "</tbody></table><div class=\"block\"><span class=\"label\">Amount in words</span><br><b>{}</b></div>",
             rupees_in_words(s.total.into())
         );
+        if let Some(foreign) = self.foreign_total(company, voucher)? {
+            let _ = write!(
+                h,
+                "<div class=\"block\"><span class=\"label\">Amount in {0}</span> <b>{0} {1}</b> at {2} for one {0}</div>",
+                escape(&foreign.code),
+                escape(&foreign.amount),
+                escape(&foreign.rate)
+            );
+        }
         if taxed && tax.total() != 0 {
             let mut summary: BTreeMap<(&str, i64), [i64; 5]> = BTreeMap::new();
             for l in &s.lines {

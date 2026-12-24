@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     cheques::Cheque,
+    foreign_trade::{to_base, to_foreign},
     format_amount,
     inventory::{InvoiceDraft, InvoiceKind},
     party_money::PartyReceipt,
@@ -19,7 +20,7 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-const MONEY: [Arg; 11] = [
+const MONEY: [Arg; 13] = [
     arg("party", Name, "Customer or supplier ledger").must(),
     arg("bank", Name, "Cash or bank ledger").must(),
     arg(
@@ -48,6 +49,8 @@ const MONEY: [Arg; 11] = [
         Text,
         "Name on the cheque. Defaults to the other ledger",
     ),
+    super::currency::CURRENCY,
+    super::currency::EXCHANGE_RATE,
 ];
 const INVOICE_UPDATE: [Arg; 20] = {
     let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 20];
@@ -92,6 +95,7 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
     let company = c.company()?;
     let party = c.ledger(company, "party")?;
     let date = c.date_or_today("date")?;
+    let foreign = super::currency::chosen(c, company, &date)?;
     let mut open = c.store.party_bills(company, party, kind, &date)?;
     let mut bills = Vec::new();
     for entry in c.list("bill") {
@@ -126,7 +130,10 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
     let discount: i64 = discounts.iter().map(|d| d.amount).sum();
     let mut settled: i64 = bills.iter().map(|(_, amount)| amount).sum();
     let cash = match c.amount("amount")? {
-        Some(amount) if amount > 0 => amount,
+        Some(amount) if amount > 0 => match &foreign {
+            Some((_, rate)) => to_base(amount, rate.rate, 2)?,
+            None => amount,
+        },
         Some(_) => return Err(Error::Validation("Enter an amount above zero".into())),
         None if bills.is_empty() => {
             return Err(Error::Validation("Give --amount or a --bill".into()))
@@ -165,6 +172,30 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
         discounts,
     };
     let id = c.store.post_party_money(company, &receipt)?;
+    if let Some((currency, rate)) = foreign {
+        let hundredths = match c.amount("amount")? {
+            Some(amount) => amount,
+            None => to_foreign(cash, rate.rate, 2)?,
+        };
+        let mut units = super::currency::in_units(hundredths, &currency)?;
+        if discount != 0 {
+            units += to_foreign(discount, rate.rate, currency.decimal_places)?;
+        }
+        let sign = if kind == InvoiceKind::Sale { -1 } else { 1 };
+        c.store
+            .attach_foreign_amount(company, id, rate.id, party, sign * units)?;
+        let bank = c.ledger(company, "bank")?;
+        let holds = c
+            .store
+            .foreign_balances(company, &date)?
+            .iter()
+            .any(|b| b.ledger_id == bank && b.currency_id == currency.id);
+        if holds {
+            let units = super::currency::in_units(hundredths, &currency)?;
+            c.store
+                .attach_foreign_amount(company, id, rate.id, bank, -sign * units)?;
+        }
+    }
     let mut message = format!("{} {number} posted", voucher_kind.as_str());
     if let Some(cheque) = c.optional("cheque") {
         let cheque = Cheque {
@@ -191,6 +222,12 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
 fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let saved = find_invoice(c, company)?;
+    if c.store.is_foreign_voucher(company, saved.voucher_id)? {
+        return Err(Error::Validation(
+            "An invoice in a foreign currency cannot be changed. Delete it and enter it again"
+                .into(),
+        ));
+    }
     let old = c.store.invoice_draft(company, saved.id)?;
     let anew = ["line", "charge", "tax"]
         .iter()

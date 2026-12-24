@@ -60,7 +60,6 @@ impl Store {
         tx.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, VoucherKind::Journal.as_str(), reference, date_text, format!("Reversal of voucher {original}: {reason}")])?;
         let reversal = tx.last_insert_rowid();
         write_counter_postings(&tx, company, original, reversal, &reversed)?;
-        crate::currencies::copy_foreign_reversal(&tx, company, original, reversal)?;
         let orders =
             crate::invoice_returns::reverse_movements(&tx, company, original, date, reason)?;
         tx.execute("INSERT INTO voucher_reversals(company_id, original_voucher_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)", params![company, original, reversal, reason])?;
@@ -144,5 +143,5 @@ pub(crate) fn write_counter_postings(
         )?;
         crate::costs::copy_reversal_allocation(conn, company, source_id, conn.last_insert_rowid())?;
     }
-    Ok(())
+    crate::currencies::copy_foreign_reversal(conn, company, original, reversal)
 }

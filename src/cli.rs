@@ -10,6 +10,7 @@ use std::{
 
 mod admin;
 mod books;
+mod currency;
 mod documents;
 pub mod entry;
 pub mod forms;
@@ -347,6 +348,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         books::COMMANDS,
         trade::COMMANDS,
         entry::COMMANDS,
+        currency::COMMANDS,
         sheet::COMMANDS,
         vouchers::COMMANDS,
         documents::COMMANDS,
@@ -1226,6 +1228,65 @@ mod tests {
             "{value}"
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn foreign_invoices_are_paid_and_revalued() {
+        let desk = Desk::new("foreign");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("currency create USD");
+        run("currency rate USD --rate 84 --date 2026-05-01");
+        run(r#"ledger create "Exchange gain" --under "Indirect Incomes""#);
+        let sale = r#"invoice create --kind sale --party Asha --date 2026-05-02 --currency USD --line "Bolt;qty=10;rate=100" --no-gst"#;
+        let invoice = run(sale);
+        assert_eq!(invoice["total"], "84000.00");
+        desk.refused(
+            &["invoice", "update", "1", "--narration", "x"],
+            1,
+            "foreign currency",
+        );
+        let owed =
+            |date: &str| desk.ok(&["currency", "balances", "--as-of", date])["rows"][0].clone();
+        assert_eq!(owed("2026-05-02")["foreign_balance"], "1000.00");
+        run(
+            r#"party receive --party Asha --bank Bank --amount 400 --currency USD --exchange-rate 85 --date 2026-05-10 --bill 1=34000"#,
+        );
+        run("currency rate USD --rate 86 --date 2026-05-31");
+        let row = owed("2026-05-31");
+        assert_eq!(row["foreign_balance"], "600.00");
+        assert_eq!(row["in_the_books"], "50000.00");
+        assert_eq!(row["gain_or_loss"], "1600.00");
+        let posted = run(r#"currency revalue --ledger "Exchange gain" --date 2026-05-31"#);
+        assert!(posted["message"]
+            .as_str()
+            .unwrap()
+            .contains("Gain of 1600.00"));
+        assert_eq!(owed("2026-05-31")["gain_or_loss"], "0.00");
+        let books = desk.row(&["ledger", "list"], "name", "Asha");
+        assert_eq!(books["balance"], "51600.00");
+        // Taken back, the journal no longer counts.
+        run(&format!("voucher delete {}", posted["id"]));
+        assert_eq!(owed("2026-05-31")["gain_or_loss"], "1600.00");
+        let second = run(sale);
+        run("invoice reverse 2 --date 2026-05-03 --reason Wrong");
+        assert_eq!(second["number"], "2");
+        assert_eq!(owed("2026-05-31")["foreign_balance"], "600.00");
+        run(r#"invoice return 1 --date 2026-05-20 --reason Faulty --line "Bolt;qty=1""#);
+        assert_eq!(owed("2026-05-31")["foreign_balance"], "500.00");
+        let page = run("letter reminder --as-of 2026-05-31 --format html");
+        assert!(
+            page.as_str().unwrap().contains("Payment reminder"),
+            "{page}"
+        );
+        let page = run("letter confirmation Asha --as-of 2026-05-31 --format html");
+        assert!(
+            page.as_str().unwrap().contains("receivable from you"),
+            "{page}"
+        );
     }
 
     #[test]
