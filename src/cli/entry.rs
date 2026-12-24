@@ -13,9 +13,9 @@ use crate::{
     foreign_trade::{to_base, to_foreign},
     format_amount,
     inventory::{InvoiceDraft, InvoiceKind},
-    party_money::PartyReceipt,
+    party_money::{PartyBill, PartyReceipt},
     settlement_discounts::SettlementDiscount,
-    Error, Result, Store, VoucherKind,
+    Category, Error, Result, Store, VoucherKind,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -83,6 +83,21 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| money(c, InvoiceKind::Purchase),
     },
     Command {
+        name: "party write-off",
+        about: "Settle bills without money: a bad debt goes to an expense, a bill nobody claims to an income. The GST stays payable",
+        writes: true,
+        args: &[
+            arg("party", Name, "Customer or supplier ledger").must(),
+            arg("ledger", Name, "Expense or income ledger, such as Bad debts").must(),
+            arg("bill", Text, "Bill number=amount").must().many(),
+            arg("supplier", Flag, "The bills are from a supplier"),
+            DATE,
+            NUMBER,
+            trade::NARRATION,
+        ],
+        run: write_off,
+    },
+    Command {
         name: "invoice update",
         about: "Change an invoice. Giving a line, charge or tax replaces all of them and works out GST again",
         writes: true,
@@ -91,12 +106,12 @@ pub(super) const COMMANDS: &[Command] = &[
     },
 ];
 
-fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
-    let company = c.company()?;
-    let party = c.ledger(company, "party")?;
-    let date = c.date_or_today("date")?;
-    let foreign = super::currency::chosen(c, company, &date)?;
-    let mut open = c.store.party_bills(company, party, kind, &date)?;
+/// The bills named with --bill, taken out of the open ones.
+fn chosen_bills(
+    c: &Context<'_>,
+    open: &mut Vec<PartyBill>,
+    date: &str,
+) -> Result<Vec<(PartyBill, i64)>> {
     let mut bills = Vec::new();
     for entry in c.list("bill") {
         let (name, value) = pair(entry)?;
@@ -119,6 +134,65 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
         }
         bills.push((bill, value));
     }
+    Ok(bills)
+}
+
+fn write_off(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let party = c.ledger(company, "party")?;
+    let ledger = c.ledger(company, "ledger")?;
+    let date = c.date_or_today("date")?;
+    let kind = if c.flag("supplier") {
+        InvoiceKind::Purchase
+    } else {
+        InvoiceKind::Sale
+    };
+    if !c
+        .store
+        .ledgers(company)?
+        .iter()
+        .any(|l| l.id == ledger && matches!(l.category, Category::Income | Category::Expense))
+    {
+        return Err(Error::Validation(
+            "Choose an income or expense ledger for what is written off".into(),
+        ));
+    }
+    let mut open = c.store.party_bills(company, party, kind, &date)?;
+    let bills = chosen_bills(c, &mut open, &date)?;
+    let total: i64 = bills.iter().map(|(_, amount)| amount).sum();
+    let number = number(c, company, VoucherKind::Journal, &date)?;
+    let narration = match c.text("narration") {
+        "" => "Bills written off",
+        own => own,
+    };
+    let receipt = PartyReceipt {
+        kind,
+        party_ledger_id: party,
+        bank_ledger_id: ledger,
+        date: date.clone(),
+        reference: number.clone(),
+        narration: narration.to_owned(),
+        bills,
+        on_account: 0,
+        discounts: Vec::new(),
+    };
+    let id = c.store.post_party_money(company, &receipt)?;
+    Ok(Output::Value(json!({
+        "id": id,
+        "number": number,
+        "date": date,
+        "amount": format_amount(total),
+        "message": format!("Journal {number} posted"),
+    })))
+}
+
+fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
+    let company = c.company()?;
+    let party = c.ledger(company, "party")?;
+    let date = c.date_or_today("date")?;
+    let foreign = super::currency::chosen(c, company, &date)?;
+    let mut open = c.store.party_bills(company, party, kind, &date)?;
+    let mut bills = chosen_bills(c, &mut open, &date)?;
     let mut discounts = Vec::new();
     for entry in c.list("discount") {
         let (ledger, value) = pair(entry)?;
@@ -234,7 +308,19 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
         .any(|name| !c.list(name).is_empty())
         || c.optional("party").is_some()
         || c.flag("no-gst");
-    let choices = if anew { gst_choices(c, company)? } else { None };
+    let mut choices = if anew { gst_choices(c, company)? } else { None };
+    if let Some(choices) = &mut choices {
+        // What was chosen when the invoice was made still holds.
+        let kept = c.store.voucher_details(company, saved.voucher_id)?;
+        choices.reverse_charge |= kept.reverse_charge;
+        choices.export_with_tax |= old.tax_amount != 0;
+        if choices.place_of_supply.is_none()
+            && c.optional("party").is_none()
+            && !kept.place_of_supply.is_empty()
+        {
+            choices.place_of_supply = Some(kept.place_of_supply);
+        }
+    }
     let mut draft = if anew {
         let party = match c.optional("party") {
             Some(name) => c.ledger_named(company, name)?,

@@ -428,7 +428,9 @@ impl Store {
             "INSERT INTO payroll_accruals(company_id, employee_id, voucher_id, period_start, period_end,
                 reference_key, gross, deductions, net, employer_contributions, payable_ledger_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
-            params![company, draft.employee_id, voucher, from, to, reference.to_lowercase(),
+            params![company, draft.employee_id, voucher, from, to,
+                // Numbers start again every year.
+                format!("{} {}", &date[..7], reference.to_lowercase()),
                 supported_amount(gross)?, supported_amount(deductions)?, supported_amount(net)?, supported_amount(employer)?, payable],
         )?;
         if inserted != 1 {

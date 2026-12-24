@@ -45,6 +45,76 @@ td{padding:4px 6px;vertical-align:top}.lines td{border-bottom:1px solid #ddd}.n{
 .sign{text-align:right;padding-top:34px}tr{break-inside:avoid}thead{display:table-header-group}";
 
 impl Store {
+    /// The bill on a till roll 80 mm wide.
+    pub fn receipt_html(&self, company: i64, voucher: i64) -> Result<String> {
+        let s = self.gst_supply(company, voucher)?;
+        let business = self.company_profile(company)?;
+        let name = self.company_name(company)?;
+        let setup = self.print_setup(company)?;
+        let mut h = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Bill {0}</title><style>@page{{size:80mm auto;margin:3mm}}\
+body{{font:11px 'Segoe UI',Arial,sans-serif;color:#000;width:72mm;margin:0 auto}}.c{{text-align:center}}.big{{font-size:14px;font-weight:600}}\
+table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top}}.n{{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}}\
+.rule td{{border-top:1px dashed #000}}.total td{{font-size:14px;font-weight:700}}.block{{padding:6px 0}}.qr svg{{width:30mm;height:30mm}}</style></head><body>\
+<div class=\"c\"><div class=\"big\">{1}</div>{2}",
+            escape(&s.number),
+            escape(&name),
+            escape(business.address.trim()).replace('\n', "<br>")
+        );
+        for (label, value) in [("Phone", &business.phone), ("GSTIN", &business.tax_id)] {
+            if !value.trim().is_empty() {
+                let _ = write!(h, "<br>{label} {}", escape(value.trim()));
+            }
+        }
+        let _ = write!(
+            h,
+            "</div><table><tr class=\"rule\"><td>Bill {}</td><td class=\"n\">{}</td></tr></table><table>",
+            escape(&s.number),
+            long_date(&s.date)
+        );
+        for l in &s.lines {
+            let _ = write!(
+                h,
+                "<tr class=\"rule\"><td colspan=\"2\">{}</td></tr><tr><td>{} {}{}</td><td class=\"n\">{}</td></tr>",
+                escape(&l.description),
+                quantity(l.quantity),
+                escape(&l.unit),
+                if l.taxability == "Taxable" {
+                    format!(" &nbsp; GST {}%", format_percent(l.rate))
+                } else {
+                    String::new()
+                },
+                money(l.taxable)
+            );
+        }
+        let tax = s.tax();
+        let rest = s.total - s.taxable() - tax.total();
+        let mut first = " class=\"rule\"";
+        for (label, value) in [
+            ("CGST", tax.cgst),
+            ("SGST", tax.sgst),
+            ("IGST", tax.igst),
+            ("Cess", tax.cess),
+            ("Other charges and rounding", rest),
+        ] {
+            if value != 0 {
+                let _ = write!(
+                    h,
+                    "<tr{first}><td>{label}</td><td class=\"n\">{}</td></tr>",
+                    money(value)
+                );
+                first = "";
+            }
+        }
+        let _ = write!(
+            h,
+            "<tr class=\"rule total\"><td>Total</td><td class=\"n\">{}</td></tr></table>{}<div class=\"block c\">Thank you</div></body></html>",
+            money(s.total),
+            setup.terms_html()
+        );
+        Ok(h)
+    }
+
     /// The document as a page ready to print or save as PDF.
     pub fn tax_document_html(&self, company: i64, voucher: i64) -> Result<String> {
         let s = self.gst_supply(company, voucher)?;
@@ -83,8 +153,35 @@ impl Store {
             _ if composition || !taxed => "Bill of Supply",
             _ => "Tax Invoice",
         };
+        // Rules 46 and 49 of the GST rules ask for these words.
+        let endorsement = if !s.outward || s.note || !registered {
+            String::new()
+        } else if composition {
+            "Composition taxable person, not eligible to collect tax on supplies".to_owned()
+        } else if s.abroad || s.sez() {
+            format!(
+                "Supply meant for {} {}",
+                if s.abroad {
+                    "export"
+                } else {
+                    "SEZ unit or SEZ developer for authorised operations"
+                },
+                if s.tax().igst != 0 {
+                    "on payment of integrated tax"
+                } else {
+                    "under bond or letter of undertaking without payment of integrated tax"
+                }
+            )
+        } else {
+            String::new()
+        };
+        let endorsement = if endorsement.is_empty() {
+            endorsement
+        } else {
+            format!("<p style=\"text-align:center;margin:0 0 6px\"><b>{endorsement}</b></p>")
+        };
         let mut h = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{} {}</title><style>{STYLE}</style></head><body><h1>{title}</h1><div class=\"sheet\"><div class=\"row\"><div>",
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{} {}</title><style>{STYLE}</style></head><body><h1>{title}</h1>{endorsement}<div class=\"sheet\"><div class=\"row\"><div>",
             escape(title),
             escape(&s.number)
         );
@@ -194,6 +291,9 @@ impl Store {
                     .unwrap_or_default(),
             ),
         );
+        if s.abroad {
+            field(&mut h, "Country of destination", &buyer.country);
+        }
         field(&mut h, "GSTIN", &s.gstin);
         h.push_str("</div>");
         if !details.consignee.trim().is_empty() {
@@ -221,7 +321,9 @@ impl Store {
                 },
                 price.map(|p| escape(&p.price_label())).unwrap_or_default(),
                 if discount == 0 { String::new() } else { money(discount) },
-                if l.taxability == "Taxable" {
+                if composition && s.outward {
+                    String::new()
+                } else if l.taxability == "Taxable" {
                     format!("{}%", format_percent(l.rate))
                 } else {
                     escape(&l.taxability)

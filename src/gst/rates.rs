@@ -409,6 +409,32 @@ impl TaxBook {
 
     /// The tax ledger for one head. With several, one named after the
     /// direction and then after the rate is preferred.
+    /// A discount or rebate ledger, whose amount on a bill lowers its value.
+    pub fn is_discount(&self, ledger: i64) -> bool {
+        self.ledgers.get(&ledger).is_some_and(|ledger| {
+            let name = ledger.name.to_lowercase();
+            matches!(ledger.category, Category::Income | Category::Expense)
+                && ["discount", "rebate", "scheme"]
+                    .iter()
+                    .any(|word| name.contains(word))
+        })
+    }
+
+    /// Cash, or the customers of the counter, who stand in the shop.
+    pub fn is_till(&self, ledger: i64) -> bool {
+        self.ledgers.get(&ledger).is_some_and(|ledger| {
+            let name = ledger.name.to_lowercase();
+            name.contains("cash") || name.contains("walk-in")
+        })
+    }
+
+    /// Ledgers that hold GST, with the tax each is for.
+    pub fn tax_ledgers(&self) -> impl Iterator<Item = (i64, Head)> + '_ {
+        self.ledgers
+            .iter()
+            .filter_map(|(id, ledger)| Some((*id, ledger.head?)))
+    }
+
     pub fn tax_ledger(&self, head: Head, sale: bool, rate: i64) -> Result<i64> {
         let (own, other) = if sale {
             ("output", "input")

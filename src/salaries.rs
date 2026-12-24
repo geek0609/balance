@@ -8,7 +8,10 @@ use crate::{
 };
 use chrono::{Datelike, Days, Months, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{collections::HashMap, fmt::Write as _};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+};
 
 pub(crate) const TABLES: &[&str] = &["salary_lines", "attendance"];
 
@@ -92,6 +95,8 @@ pub struct SalaryLine {
     pub base: Vec<i64>,
     /// The percentage applies to no more than this, as for provident fund.
     pub ceiling: Option<i64>,
+    /// Take this head's amount off, as the pension from the employer's share.
+    pub less: Option<i64>,
     /// Leave the head out when a full month's base is above this, as for
     /// employees' state insurance.
     pub only_to: Option<i64>,
@@ -106,6 +111,29 @@ pub struct SalarySlip {
     pub paid_days: i64,
     pub of_days: i64,
     pub amounts: Vec<PayAmount>,
+}
+
+/// Stands for the ceiling the law sets for provident fund wages, which changes.
+pub const LEGAL_CEILING: i64 = i64::MAX;
+
+/// Provident fund, pension and deposit insurance wages of a month, in
+/// hundredths: up to 15,000 until 16 September 2026 and up to 25,000 since.
+/// The days of that September count at their own ceiling.
+pub fn legal_fund_wages(wages: i128, month: NaiveDate) -> i128 {
+    let (old, new) = (wages.min(1_500_000), wages.min(2_500_000));
+    match (month.year(), month.month()) {
+        (2026, 9) => (old * 16 + new * 14 + 15) / 30,
+        when if when > (2026, 9) => new,
+        _ => old,
+    }
+}
+
+pub(crate) fn capped(wages: i128, ceiling: Option<i64>, month: NaiveDate) -> i128 {
+    match ceiling {
+        Some(LEGAL_CEILING) => legal_fund_wages(wages, month),
+        Some(most) => wages.min(most.into()),
+        None => wages,
+    }
 }
 
 /// First and last day of a month written as 2026-04.
@@ -127,8 +155,10 @@ pub fn month_days(month: &str) -> Result<(NaiveDate, NaiveDate)> {
 fn work_out(
     lines: &[SalaryLine],
     kinds: &HashMap<i64, PayHeadKind>,
-    paid: i64,
-    of: i64,
+    (paid, of): (i64, i64),
+    month: NaiveDate,
+    // Heads that stay in although the pay is above their limit by now.
+    covered: &HashSet<i64>,
 ) -> Result<Vec<PayAmount>> {
     let earning = |line: &SalaryLine| kinds.get(&line.head_id) == Some(&PayHeadKind::Earning);
     // Amounts for a full month and for the days paid.
@@ -161,7 +191,7 @@ fn work_out(
                 !earnings_open
             } else {
                 line.base.iter().all(|head| found.contains_key(head))
-            };
+            } && line.less.is_none_or(|head| found.contains_key(&head));
             let Pay::Percent(percent) = line.pay else {
                 continue;
             };
@@ -182,16 +212,28 @@ fn work_out(
                     .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
             };
             let share = |base: i128| {
-                let base = line.ceiling.map_or(base, |most| base.min(most.into()));
-                line.rounding.apply(base * i128::from(percent), 100_000)
+                let base = capped(base, line.ceiling, month);
+                let part = |percent: i64| line.rounding.apply(base * i128::from(percent), 100_000);
+                // The employer's 3.67 percent is what the pension leaves of 12.
+                if percent == 3_670 {
+                    part(12_000) - part(8_330)
+                } else {
+                    part(percent)
+                }
             };
-            let left_out = line.only_to.is_some_and(|most| full > most.into());
+            let less = line
+                .less
+                .and_then(|head| found.get(&head))
+                .copied()
+                .unwrap_or_default();
+            let left_out = !covered.contains(&line.head_id)
+                && line.only_to.is_some_and(|most| full > most.into());
             found.insert(
                 line.head_id,
                 if left_out {
                     (0, 0)
                 } else {
-                    (share(full), share(part))
+                    ((share(full) - less.0).max(0), (share(part) - less.1).max(0))
                 },
             );
         }
@@ -238,6 +280,7 @@ impl Store {
         for line in lines {
             if !kinds.contains_key(&line.head_id)
                 || line.base.iter().any(|h| !kinds.contains_key(h))
+                || line.less.is_some_and(|h| !kinds.contains_key(&h))
             {
                 return Err(Error::Validation("There is no such pay head".into()));
             }
@@ -250,7 +293,8 @@ impl Store {
                 return Err(Error::Validation("Amounts must not be negative".into()));
             }
         }
-        if work_out(lines, &kinds, 1, 1)?.is_empty() {
+        let day = parse_date(&from)?;
+        if work_out(lines, &kinds, (1, 1), day, &HashSet::new())?.is_empty() {
             return Err(Error::Validation("The salary has no amounts".into()));
         }
         let tx = self.conn.transaction()?;
@@ -265,9 +309,9 @@ impl Store {
             };
             let base: Vec<String> = line.base.iter().map(i64::to_string).collect();
             tx.execute(
-                "INSERT INTO salary_lines(company_id, employee_id, from_date, position, head_id, amount, percent, base, ceiling, only_to, rounding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![company, employee, from, position as i64, line.head_id, amount, percent, base.join(","), line.ceiling, line.only_to, line.rounding.as_str()],
+                "INSERT INTO salary_lines(company_id, employee_id, from_date, position, head_id, amount, percent, base, ceiling, only_to, rounding, less)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![company, employee, from, position as i64, line.head_id, amount, percent, base.join(","), line.ceiling, line.only_to, line.rounding.as_str(), line.less],
             )?;
         }
         tx.commit()?;
@@ -288,7 +332,7 @@ impl Store {
         )?;
         let Some(from) = from else { return Ok(None) };
         let mut statement = self.conn.prepare_cached(
-            "SELECT head_id, amount, percent, base, ceiling, only_to, rounding FROM salary_lines
+            "SELECT head_id, amount, percent, base, ceiling, only_to, rounding, less FROM salary_lines
              WHERE company_id = ?1 AND employee_id = ?2 AND from_date = ?3 ORDER BY position",
         )?;
         let mut rows = statement.query(params![company, employee, from])?;
@@ -308,6 +352,7 @@ impl Store {
                 ceiling: r.get(4)?,
                 only_to: r.get(5)?,
                 rounding: Rounding::parse(&r.get::<_, String>(6)?)?,
+                less: r.get(7)?,
             });
         }
         Ok(Some((from, lines)))
@@ -348,7 +393,13 @@ impl Store {
         on: &str,
     ) -> Result<Vec<PayAmount>> {
         match self.salary(company, employee, on)? {
-            Some((_, lines)) => work_out(&lines, &self.head_kinds(company)?, 1, 1),
+            Some((_, lines)) => work_out(
+                &lines,
+                &self.head_kinds(company)?,
+                (1, 1),
+                parse_date(on)?,
+                &HashSet::new(),
+            ),
             None => Ok(Vec::new()),
         }
     }
@@ -415,7 +466,26 @@ impl Store {
             if paid_days == 0 {
                 continue;
             }
-            let amounts = work_out(&lines, &kinds, paid_days, of_days)
+            // State insurance lasts until its half year ends, even when the pay
+            // rises above the limit on the way.
+            let mut covered = HashSet::new();
+            if lines.iter().any(|line| line.only_to.is_some()) {
+                let half = match first.month() {
+                    4..=9 => NaiveDate::from_ymd_opt(first.year(), 4, 1),
+                    10..=12 => NaiveDate::from_ymd_opt(first.year(), 10, 1),
+                    _ => NaiveDate::from_ymd_opt(first.year() - 1, 10, 1),
+                }
+                .unwrap_or(first);
+                let since = day(&employee.details.start_date)?.map_or(half, |on| on.max(half));
+                let (_, end) = month_days(&since.format("%Y-%m").to_string())?;
+                if end < first {
+                    if let Some((_, then)) = self.salary(company, employee.id, &end.to_string())? {
+                        let paid = work_out(&then, &kinds, (1, 1), since, &covered)?;
+                        covered.extend(paid.iter().map(|pay| pay.head_id));
+                    }
+                }
+            }
+            let amounts = work_out(&lines, &kinds, (paid_days, of_days), first, &covered)
                 .map_err(|e| Error::Validation(format!("{}: {e}", employee.details.name)))?;
             let total = |kind| -> i128 {
                 amounts
@@ -663,6 +733,7 @@ mod tests {
             pay,
             base: base.to_vec(),
             ceiling: None,
+            less: None,
             only_to: None,
             rounding: Rounding::Nearest,
         }
@@ -698,7 +769,8 @@ mod tests {
             ]
         };
         let get = |basic, paid, of| -> HashMap<i64, i64> {
-            work_out(&salary(basic), &kinds, paid, of)
+            let day = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+            work_out(&salary(basic), &kinds, (paid, of), day, &HashSet::new())
                 .unwrap()
                 .into_iter()
                 .map(|a| (a.head_id, a.amount / RUPEE))
@@ -722,6 +794,7 @@ mod tests {
             line(1, Pay::Percent(10_000), &[2]),
             line(2, Pay::Percent(10_000), &[1]),
         ];
-        assert!(work_out(&circle, &kinds, 1, 1).is_err());
+        let day = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        assert!(work_out(&circle, &kinds, (1, 1), day, &HashSet::new()).is_err());
     }
 }

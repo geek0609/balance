@@ -17,6 +17,7 @@ pub mod forms;
 mod gst;
 mod lookup;
 mod office;
+mod pos;
 mod reporting;
 mod sheet;
 mod stock;
@@ -349,6 +350,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         trade::COMMANDS,
         entry::COMMANDS,
         currency::COMMANDS,
+        pos::COMMANDS,
         sheet::COMMANDS,
         vouchers::COMMANDS,
         documents::COMMANDS,
@@ -1342,6 +1344,69 @@ mod tests {
     }
 
     #[test]
+    fn counter_bills_are_priced_scanned_and_paid() {
+        let desk = Desk::new("counter");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for (name, head) in [("Output CGST", "CGST"), ("Output SGST", "SGST/UTGST")] {
+            run(&format!(
+                r#"ledger create "{name}" --under "Duties & Taxes" --tax-head {head}"#
+            ));
+        }
+        run("company update --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular");
+        run(r#"ledger create Cash --under "Cash-in-Hand""#);
+        run(r#"ledger create Rounding --under "Indirect Expenses""#);
+        run("item create Soap --unit Nos --gst-rate 18 --hsn 3401 --opening-qty 50 --opening-value 500");
+        run("price set Soap --price 118 --date 2026-04-01");
+        run("item barcode Soap --code 8901234567890");
+        run(r#"item category Soap --category "House brand""#);
+        let bill = run(
+            r#"pos sale --line "8901234567890;qty=2" --tax-included --round-off Rounding --paid Bank=100 --tendered 200 --date 2026-06-01"#,
+        );
+        assert_eq!(bill["total"], "236.00");
+        assert_eq!(bill["change"], "64.00");
+        assert_eq!(bill["paid"][1]["amount"], "136.00");
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Cash")["balance"],
+            "136.00"
+        );
+        let customer = desk.row(&["ledger", "list"], "name", "Walk-in customers");
+        assert_eq!(customer["balance"], "0.00");
+        desk.refused(
+            &[
+                "pos",
+                "sale",
+                "--line",
+                "Soap;qty=1",
+                "--no-gst",
+                "--tendered",
+                "100",
+                "--date",
+                "2026-06-01",
+            ],
+            1,
+            "still to be paid",
+        );
+        let page = desk.ok(&["pos", "receipt", "1", "--format", "html"]);
+        assert!(page.as_str().unwrap().contains("236.00"), "{page}");
+        let stock = desk.ok(&["report", "stock", "--by", "category", "--to", "2026-06-30"]);
+        assert_eq!(stock["rows"][0]["item"], "House brand");
+        assert_eq!(stock["rows"][2]["item"], "No category");
+        let stock = desk.ok(&[
+            "report",
+            "stock",
+            "--by",
+            "category",
+            "--only",
+            "house brand",
+        ]);
+        assert_eq!(stock["rows"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
     fn a_partys_price_list_fills_the_rate() {
         let desk = Desk::new("levels");
         desk.traders();
@@ -1421,14 +1486,15 @@ mod tests {
         run(
             r#"salary set E1 --from 2026-04-01 --line "Basic;amount=100000" --line "Allowance;amount=50000" --line "PF;percent=12;of=Basic;ceiling=15000" --line "Pension;percent=8.33;of=Basic;ceiling=15000" --line "Employer PF;percent=3.67;of=Basic;ceiling=15000""#,
         );
+        run("employee details E1 --pan abcde1234f");
         let run_month = |month: &str| run(&format!("payroll run {month} --income-tax"));
         run_month("2026-04");
         desk.refused(&["payroll", "pf-file", "2026-04"], 1, "Give the UAN");
-        run("employee details E1 --uan 100200300400 --pan abcde1234f --account 0012345 --ifsc hdfc0000001");
+        run("employee details E1 --uan 100200300400 --account 0012345 --ifsc hdfc0000001");
         let file = desk.ok(&["payroll", "pf-file", "2026-04"]);
         assert_eq!(
             file["text"],
-            "100200300400#~#ASHA RAO#~#150000#~#15000#~#15000#~#15000#~#1800#~#1250#~#551#~#0#~#0\r\n"
+            "100200300400#~#ASHA RAO#~#150000#~#15000#~#15000#~#15000#~#1800#~#1250#~#550#~#0#~#0\r\n"
         );
         // 18 lakh a year: 17.25 lakh of income is taxed 1,45,000 and cess.
         let tax = |month: &str| desk.ok(&["payroll", "income-tax", month])["rows"][0].clone();
@@ -1452,6 +1518,268 @@ mod tests {
         let list = desk.ok(&["payroll", "transfer", "2026-04"]);
         assert_eq!(list["rows"][0]["account_number"], "0012345");
         assert_eq!(list["rows"][0]["amount"], "135633.00");
+    }
+
+    #[test]
+    fn bills_follow_the_gst_rules() {
+        let desk = Desk::new("rules");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str, reason: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                reason,
+            );
+        };
+        run("company update --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular");
+        run("ledger update Metro --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular");
+        run(r#"ledger create Cloud --under "Sundry Creditors" --country "United States""#);
+        run(r#"ledger create Buyer --under "Sundry Debtors" --country "United States""#);
+        run(r#"ledger create "Trade discount" --under "Indirect Expenses""#);
+        run(r#"ledger create "Bad debts" --under "Indirect Expenses""#);
+        for (side, head) in [
+            ("Output", "CGST"),
+            ("Output", "SGST"),
+            ("Output", "IGST"),
+            ("Input", "CGST"),
+            ("Input", "SGST"),
+            ("Input", "IGST"),
+        ] {
+            run(&format!(
+                r#"ledger create "{side} {head}" --under "Duties & Taxes" --tax-head {}"#,
+                if head == "SGST" { "SGST/UTGST" } else { head }
+            ));
+        }
+        run("item create Soap --unit Nos --gst-rate 18 --hsn 34011190");
+        run("item create Hosting --unit Nos --gst-rate 18 --hsn 998315 --service");
+        let line = |name: &str| {
+            let table = run("gst gstr3b --month 2026-06");
+            table["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["particulars"] == name)
+                .unwrap()
+                .clone()
+        };
+        let credit = |of: &str| line(of)["igst"].clone();
+        run(
+            r#"invoice create --kind purchase --party Cloud --date 2026-06-01 --number C1 --line "Hosting;qty=1;rate=1000""#,
+        );
+        assert_eq!(credit("(d) Inward, liable to reverse charge"), "180.00");
+        assert_eq!(credit("(A)(2) Import of services"), "180.00");
+        // A discount on the bill lowers the tax; its place stays when it changes.
+        let bill = run(
+            r#"invoice create --kind sale --party Asha --date 2026-06-02 --number S1 --place-of-supply Kerala --line "Soap;qty=10;rate=100" --charge "Trade discount=-100""#,
+        );
+        assert_eq!(bill["total"], "1062.00");
+        assert_eq!(bill["taxes"][0]["ledger"], "Output IGST");
+        let bill = run(r#"invoice update S1 --line "Soap;qty=20;rate=100""#);
+        assert_eq!(bill["taxes"][0]["ledger"], "Output IGST");
+        assert_eq!(bill["total"], "2360.00");
+        let checks = run("gst check --month 2026-06").to_string();
+        assert!(checks.contains("no state"), "{checks}");
+        run(r#"party write-off --party Asha --ledger "Bad debts" --bill S1=360 --date 2026-06-30"#);
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Asha")["balance"],
+            "2000.00"
+        );
+        // An export says so, and goes on an e-way bill without a postal code.
+        let export = run(
+            r#"invoice create --kind sale --party Buyer --date 2026-06-03 --number X1 --line "Soap;qty=1;rate=100""#,
+        );
+        let page = run("invoice print X1 --format html").to_string();
+        assert!(
+            page.contains("Supply meant for export under bond"),
+            "{page}"
+        );
+        assert!(page.contains("United States"), "{page}");
+        run(&format!("gst record X1 --irn {}", "a".repeat(64)));
+        no(
+            &format!("voucher delete {}", export["voucher"]),
+            "It has an IRN",
+        );
+        // A composition dealer bears the tax.
+        run("company update --registration Composition");
+        let bill = run(
+            r#"invoice create --kind purchase --party Metro --date 2026-06-04 --number M1 --line "Soap;qty=1;rate=100""#,
+        );
+        assert_eq!(
+            (&bill["total"], &bill["taxes"]),
+            (&json!("118.00"), &json!([]))
+        );
+        assert_eq!(line("(A)(5) All other credit")["cgst"], "0.00");
+        run(
+            r#"invoice create --kind sale --party Asha --date 2026-06-05 --number B1 --line "Soap;qty=1;rate=100""#,
+        );
+        let page = run("invoice print B1 --format html").to_string();
+        assert!(page.contains("not eligible to collect tax"), "{page}");
+        assert!(!page.contains("18%"), "{page}");
+    }
+
+    #[test]
+    fn credit_and_profit_are_carried_forward() {
+        let desk = Desk::new("carried");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        // Opening stock is no difference in the opening balances.
+        let trial = run("report trial-balance --from 2026-04-01 --to 2026-06-30");
+        assert!(!trial.to_string().contains("Difference"), "{trial}");
+        let closing = |trial: &Value, name: &str| {
+            trial["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["particulars"] == name)
+                .map(|row| row["closing"].as_str().unwrap_or("0.00").to_owned())
+        };
+        assert_eq!(closing(&trial, "Opening stock").as_deref(), Some("1000.00"));
+        assert_eq!(closing(&trial, "Total").as_deref(), Some("0.00"));
+        run("company update --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular");
+        run("ledger update Metro --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular");
+        run("ledger update Asha --state Karnataka");
+        for (name, head, opening) in [
+            ("Output CGST", "CGST", ""),
+            ("Output SGST", "SGST/UTGST", ""),
+            ("Input CGST", "CGST", "--opening 10"),
+            ("Input SGST", "SGST/UTGST", ""),
+        ] {
+            run(&format!(
+                r#"ledger create "{name}" --under "Duties & Taxes" --tax-head {head} {opening}"#
+            ));
+        }
+        run("item create Soap --unit Nos --gst-rate 18 --hsn 34011190");
+        let trade = |kind: &str, party: &str, quantity: i64, rate: i64, date: &str| {
+            run(&format!(
+                r#"invoice create --kind {kind} --party {party} --date {date} --line "Soap;qty={quantity};rate={rate}""#
+            ))
+        };
+        trade("purchase", "Metro", 40, 50, "2026-04-05");
+        trade("sale", "Asha", 5, 100, "2026-04-06");
+        trade("sale", "Asha", 10, 100, "2026-05-06");
+        let line = |month: &str, name: &str| {
+            let table = run(&format!("gst gstr3b --month {month}"));
+            let row = table["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["particulars"] == name)
+                .unwrap_or_else(|| panic!("{table}"))
+                .clone();
+            (row["cgst"].clone(), row["sgst"].clone())
+        };
+        let pair = |central: &str, state: &str| (json!(central), json!(state));
+        // 180 of credit and 10 from before, against 45, 90 and then 90.
+        assert_eq!(
+            line("2026-05", "Credit brought forward"),
+            pair("145.00", "135.00")
+        );
+        assert_eq!(line("2026-05", "Paid in cash"), pair("0.00", "0.00"));
+        trade("sale", "Asha", 5, 100, "2026-06-06");
+        trade("sale", "Asha", 5, 100, "2026-06-07");
+        assert_eq!(line("2026-06", "Paid in cash"), pair("35.00", "45.00"));
+        // Income starts at nothing in the next year.
+        let trial = run("report trial-balance --from 2027-04-01 --to 2027-04-30 --detail ledgers");
+        assert_eq!(closing(&trial, "Sales"), None, "{trial}");
+        assert_eq!(closing(&trial, "Total").as_deref(), Some("0.00"));
+        let profit = run("report profit-loss --from 2026-04-01 --to 2027-03-31");
+        let made = closing(&trial, "Profit & Loss A/c").unwrap();
+        assert!(
+            made.starts_with('-') && profit.to_string().contains(&made[1..]),
+            "{made} {profit}"
+        );
+        let ledger = run("report ledger Sales --from 2027-04-01 --to 2027-04-30");
+        assert_eq!(ledger["rows"][0]["balance"], "0.00");
+    }
+
+    #[test]
+    fn payroll_follows_the_law_through_the_year() {
+        let desk = Desk::new("law");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run(r#"ledger create Salaries --under "Indirect Expenses""#);
+        run(r#"ledger create Payable --under "Current Liabilities""#);
+        run(r#"ledger create Dues --under "Current Liabilities""#);
+        for (name, kind, used) in [
+            ("Basic", "earning", ""),
+            ("PF", "deduction", "pf"),
+            ("Pension", "employer --liability Dues", "employer-pension"),
+            ("EPF", "employer --liability Dues", "employer-pf"),
+            ("ESI", "deduction", "esi"),
+            ("Tax", "deduction", "income-tax"),
+        ] {
+            let ledger = if kind == "deduction" {
+                "Dues"
+            } else {
+                "Salaries"
+            };
+            run(&format!(
+                "pay-head create {name} --kind {kind} --ledger {ledger}"
+            ));
+            if !used.is_empty() {
+                run(&format!("pay-head use {name} --for {used}"));
+            }
+        }
+        for code in ["E1", "E2"] {
+            run(&format!(
+                "employee create {code} --code {code} --payable Payable"
+            ));
+            run(&format!(
+                "employee details {code} --uan 100200300400 --pan abcde1234f"
+            ));
+        }
+        let fund = r#"--line "PF;percent=12;of=Basic;ceiling=legal" --line "Pension;percent=8.33;of=Basic;ceiling=legal" --line "EPF;percent=12;of=Basic;ceiling=legal;less=Pension""#;
+        run(&format!(
+            r#"salary set E1 --from 2026-04-01 --line "Basic;amount=180000" {fund}"#
+        ));
+        let esi = r#"--line "ESI;percent=0.75;of=gross;only-to=21000;round=up""#;
+        run(&format!(
+            r#"salary set E2 --from 2026-04-01 --line "Basic;amount=16000" {esi}"#
+        ));
+        run(&format!(
+            r#"salary set E2 --from 2026-11-01 --line "Basic;amount=22500" {esi}"#
+        ));
+        let file = |month: &str| {
+            run(&format!("payroll run {month}"));
+            desk.ok(&["payroll", "pf-file", month])["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let october = file("2026-10");
+        assert!(
+            october.contains("#~#25000#~#25000#~#25000#~#3000#~#2083#~#917#~#"),
+            "{october}"
+        );
+        let september = file("2026-09");
+        assert!(
+            september.contains("#~#19667#~#19667#~#19667#~#2360#~#1638#~#722#~#"),
+            "{september}"
+        );
+        // Insurance goes on until March on the higher pay, and then stops.
+        let insured = |month: &str| {
+            run(&format!("payroll run {month} --employee E2"))["salaries"][0]["deductions"].clone()
+        };
+        assert_eq!(insured("2026-11"), "169.00");
+        assert_eq!(insured("2027-04"), "0.00");
+        // The months before October are not in the books.
+        let tax = desk.ok(&["payroll", "income-tax", "2026-12"]);
+        assert!(tax["notes"].to_string().contains("earlier-salary"), "{tax}");
+        run("employee earlier-salary E1 --year 2026 --salary 1080000 --tax 100000");
+        run("payroll run 2026-11 --employee E1");
+        let tax = desk.ok(&["payroll", "income-tax", "2026-12"]);
+        assert_eq!(tax["rows"][0]["salary_of_the_year"], "2340000.00");
     }
 
     #[test]

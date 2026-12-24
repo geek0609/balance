@@ -15,7 +15,7 @@ use crate::{
     payroll_returns::HeadUse,
     pricing::PriceLevel,
     reorder::ReorderRule,
-    salaries::{parse_days, Pay, Rounding, SalaryLine},
+    salaries::{parse_days, Pay, Rounding, SalaryLine, LEGAL_CEILING},
     stock_counts::{CountLine, StockCountDraft},
     tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
     terms::LedgerTerms,
@@ -405,7 +405,7 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             EMPLOYEE.bare(),
             arg("from", Date, "First day it applies").must(),
-            arg("line", Fields, "Pay head; amount=20000; percent=12; of=Basic+DA or gross; ceiling=15000; only-to=21000; round=nearest, up or exact").must().many(),
+            arg("line", Fields, "Pay head; amount=20000; percent=12; of=Basic+DA or gross; ceiling=legal for the provident fund limit, or an amount; less=another pay head to take off; only-to=21000; round=nearest, up or exact").must().many(),
         ],
         run: salary_set,
     },
@@ -477,6 +477,29 @@ pub(super) const COMMANDS: &[Command] = &[
             }
             c.store.save_employee_details(company, id, &details)?;
             done(id, "Employee details saved")
+        },
+    },
+    Command {
+        name: "employee earlier-salary",
+        about: "Record salary and tax of the year that are not in these books: from before they started, or from another employer",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("year", Number, "Year in which the financial year starts, such as 2026").must(),
+            arg("salary", Amount, "Gross salary paid").must(),
+            arg("tax", Amount, "Income tax deducted from it"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let id = employee(c, company)?;
+            let year = i32::try_from(c.number("year")?.unwrap_or(0))
+                .ok()
+                .filter(|year| (2000..2100).contains(year))
+                .ok_or_else(|| Error::Validation("Give the year as 2026".into()))?;
+            let salary = c.amount("salary")?.unwrap_or(0);
+            let tax = c.amount("tax")?.unwrap_or(0);
+            c.store.save_earlier_salary(company, id, year, salary, tax)?;
+            done(id, "Earlier salary saved")
         },
     },
     Command {
@@ -1205,7 +1228,9 @@ fn salary_set(c: &mut Context<'_>) -> Result<Output> {
         let map = fields(
             value,
             "head",
-            &["amount", "percent", "of", "ceiling", "only-to", "round"],
+            &[
+                "amount", "percent", "of", "ceiling", "less", "only-to", "round",
+            ],
         )?;
         let money = |key: &str| field(&map, key).map(amount).transpose();
         let name = field(&map, "head").unwrap_or_default();
@@ -1235,7 +1260,13 @@ fn salary_set(c: &mut Context<'_>) -> Result<Output> {
             head_id: pick("pay head", name, &heads)?,
             pay,
             base,
-            ceiling: money("ceiling")?,
+            ceiling: match field(&map, "ceiling") {
+                Some(text) if text.eq_ignore_ascii_case("legal") => Some(LEGAL_CEILING),
+                _ => money("ceiling")?,
+            },
+            less: field(&map, "less")
+                .map(|name| pick("pay head", name, &heads))
+                .transpose()?,
             only_to: money("only-to")?,
             rounding: field(&map, "round").map_or(Ok(Rounding::Nearest), Rounding::parse)?,
         });
@@ -1268,7 +1299,8 @@ fn salary_show(c: &mut Context<'_>) -> Result<Output> {
             ("Amount", Column::Money),
             ("Percent", Column::Percent),
             ("Of", Column::Text),
-            ("Ceiling", Column::Money),
+            ("Ceiling", Column::Text),
+            ("Less", Column::Text),
             ("Only up to", Column::Money),
             ("Rounding", Column::Text),
         ],
@@ -1295,7 +1327,11 @@ fn salary_show(c: &mut Context<'_>) -> Result<Output> {
                     .join(" + ")
                     .into()
             },
-            line.ceiling.into(),
+            match line.ceiling {
+                Some(LEGAL_CEILING) => "Legal".into(),
+                other => other.map(format_amount).unwrap_or_default().into(),
+            },
+            line.less.as_ref().map(name).unwrap_or_default().into(),
             line.only_to.into(),
             line.rounding.as_str().into(),
         ]);

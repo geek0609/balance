@@ -140,6 +140,12 @@ impl Context<'_> {
             .into_iter()
             .map(|i| (i.id, i.name))
             .collect();
+        let named = |(_, known): &(i64, String)| known.trim().eq_ignore_ascii_case(name.trim());
+        if !list.iter().any(named) {
+            if let Some(item) = self.store.item_by_code(company, name)? {
+                return Ok(item);
+            }
+        }
         pick("stock item", name, &list)
     }
     /// The number given, or the next one.

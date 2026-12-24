@@ -577,6 +577,22 @@ impl Store {
         total.extend([sums[0].into(), sums[1].into(), "".into(), sums[2].into()]);
         total.extend((0..3).map(|_| "".into()));
         table.push_styled(total, RowStyle::Total, 0, None);
+        let mut noted = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT v.reference FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id
+             JOIN invoices i ON i.id = e.invoice_id JOIN vouchers v ON v.id = i.voucher_id
+             JOIN invoice_credit_notes n ON n.invoice_id = i.id AND n.reversal_voucher_id IS NULL
+             WHERE e.company_id = ?1 AND e.date BETWEEN ?2 AND ?3 AND s.collected = ?4 AND e.tax > 0 AND {LIVE}
+             ORDER BY v.reference"
+        ))?;
+        let bills = noted
+            .query_map(params![company, from, to, collected], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        if !bills.is_empty() {
+            table.notes.push(format!(
+                "Goods or value were given back after the tax was worked out on: {}",
+                bills.join(", ")
+            ));
+        }
         if unknown > 0 {
             table.notes.push(format!(
                 "{unknown} entries have no valid PAN and use the higher rate"
@@ -584,6 +600,40 @@ impl Store {
         }
         Ok(table)
     }
+}
+
+/// Keep deductions in step with a bill that changes. Tax that is posted has to
+/// be taken back first; a bill below the limits only counts with its new value.
+pub(crate) fn follow_invoice(
+    conn: &Connection,
+    company: i64,
+    invoice: i64,
+    before: i128,
+    after: i128,
+) -> Result<()> {
+    if before == after {
+        return Ok(());
+    }
+    let posted: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT v.reference FROM tds_entries e JOIN vouchers v ON v.id = e.voucher_id
+                 WHERE e.company_id = ?1 AND e.invoice_id = ?2 AND {LIVE} LIMIT 1"
+            ),
+            params![company, invoice],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(number) = posted {
+        return Err(Error::Validation(format!(
+            "TDS or TCS was worked out on this amount. Delete its voucher {number} first, change the invoice and deduct again"
+        )));
+    }
+    conn.execute(
+        "UPDATE tds_entries SET base = ?3 WHERE company_id = ?1 AND invoice_id = ?2 AND voucher_id IS NULL AND base = ?4 AND ?3 > 0",
+        params![company, invoice, after as i64, before as i64],
+    )?;
+    Ok(())
 }
 
 /// Tax ledgers can settle a supplier's bill, as the tax is paid for them.

@@ -2,6 +2,7 @@
 use super::{arg, lookup::invoice_kind, Arg, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
     analysis::Statement,
+    item_labels::StockSort,
     letters::Letter,
     reports::{Detail, Period},
     Error, Result,
@@ -198,13 +199,34 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "report stock",
         about: "Stock quantities and values at average cost",
         writes: false,
-        args: &[FROM, TO],
+        args: &[
+            FROM,
+            TO,
+            arg(
+                "by",
+                Choice(&["item", "group", "category"]),
+                "Headings and totals for each. Defaults to item",
+            ),
+            arg(
+                "only",
+                Text,
+                "One stock group, or one category with --by category",
+            ),
+        ],
         run: |c| {
             let company = c.company()?;
             let period = c.period(company)?;
-            Ok(Output::Table(
-                c.store.stock_summary_table(company, &period)?,
-            ))
+            let by = match c.optional("by") {
+                Some("category") => StockSort::Categories,
+                None | Some("item") if c.optional("only").is_none() => StockSort::Items,
+                _ => StockSort::Groups,
+            };
+            Ok(Output::Table(c.store.stock_summary_by(
+                company,
+                &period,
+                by,
+                c.optional("only"),
+            )?))
         },
     },
     Command {

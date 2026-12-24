@@ -241,6 +241,30 @@ impl Store {
         }
     }
 
+    /// What a party pays or is paid for an item: its own price list, or for a
+    /// sale the one named Standard.
+    pub fn sale_price(
+        &self,
+        company: i64,
+        party: i64,
+        item: i64,
+        date: &str,
+        quantity: i64,
+        sale: bool,
+    ) -> Result<Option<PriceLevel>> {
+        if self.party_price_list(company, party)?.is_some() || !sale {
+            return self.party_price(company, party, item, date, quantity);
+        }
+        let standard = self
+            .price_lists(company)?
+            .into_iter()
+            .find(|list| list.name.eq_ignore_ascii_case("Standard"));
+        match standard {
+            Some(list) => self.price_level(company, list.id, item, date, quantity),
+            None => Ok(None),
+        }
+    }
+
     pub fn stock_price_history(&self, company: i64, list: i64) -> Result<Vec<StockPrice>> {
         let valid: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM price_lists WHERE company_id = ?1 AND id = ?2)",

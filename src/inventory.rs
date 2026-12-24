@@ -282,6 +282,12 @@ pub struct InvoiceDraft {
     pub adjustments: Vec<InvoiceAdjustment>,
 }
 impl InvoiceDraft {
+    /// The total without the taxes.
+    pub(crate) fn before_tax(&self) -> Result<i128> {
+        let taxes = self.additional_taxes.iter().map(|tax| tax.amount);
+        let taxes: i128 = taxes.chain([self.tax_amount]).map(i128::from).sum();
+        Ok(self.total()? - taxes)
+    }
     /// What the party owes: lines, taxes and charges.
     pub fn total(&self) -> Result<i128> {
         let mut total = i128::from(self.tax_amount);
@@ -1947,7 +1953,13 @@ pub(crate) fn insert_settlement_on_connection(
     if allocations.is_empty() {
         return Err(Error::Validation("Select at least one invoice".into()));
     }
-    if !crate::banking::holds_money(conn, company_id, bank_ledger_id)?
+    // A bad debt goes to an expense, a bill nobody claims to an income.
+    let written_off = matches!(
+        ledger_category(conn, company_id, bank_ledger_id)?,
+        Category::Income | Category::Expense
+    );
+    if !written_off
+        && !crate::banking::holds_money(conn, company_id, bank_ledger_id)?
         && !crate::tds::is_tax_ledger(conn, company_id, bank_ledger_id)?
     {
         return Err(Error::Validation("Select a cash or bank ledger".into()));
@@ -2073,7 +2085,9 @@ pub(crate) fn insert_settlement_on_connection(
     }
     let (kind, party) =
         common.ok_or_else(|| Error::Validation("Select at least one invoice".into()))?;
-    let voucher_kind = if kind == InvoiceKind::Sale {
+    let voucher_kind = if written_off {
+        VoucherKind::Journal
+    } else if kind == InvoiceKind::Sale {
         VoucherKind::Receipt
     } else {
         VoucherKind::Payment
@@ -3433,7 +3447,9 @@ impl Store {
         invoice_id: i64,
         draft: &InvoiceDraft,
     ) -> Result<()> {
+        let before = self.invoice_draft(company_id, invoice_id)?.before_tax()?;
         let tx = self.conn.transaction()?;
+        crate::tds::follow_invoice(&tx, company_id, invoice_id, before, draft.before_tax()?)?;
         crate::opening_bills::ensure_trade_invoice(&tx, company_id, invoice_id)?;
         let voucher_id: i64 = tx
             .query_row(

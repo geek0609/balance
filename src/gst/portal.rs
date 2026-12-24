@@ -185,9 +185,9 @@ impl Store {
         };
         let mut items = Vec::new();
         for (index, l) in s.lines.iter().enumerate() {
-            if l.hsn.len() < 4 {
+            if l.hsn.len() < 6 {
                 return fail(&format!(
-                    "{} needs an HSN of at least 4 digits",
+                    "{} needs an HSN or SAC of at least 6 digits",
                     l.description
                 ));
             }
@@ -319,6 +319,9 @@ impl Store {
             let returned = s.note && s.sign < 0;
             let leaves = s.outward != returned;
             for (who, a) in [("company", &own), ("other party", &other)] {
+                if s.abroad && who == "other party" {
+                    continue;
+                }
                 if !(100_000..=999_999).contains(&a.pin) {
                     return Err(Error::Validation(format!(
                         "{}: the {who}'s postal code is missing",
@@ -338,7 +341,16 @@ impl Store {
                     a.gstin.clone()
                 }
             };
-            let state = |a: &Address| a.state.parse::<u32>().unwrap_or(0);
+            // 99 and 999999 stand for a place outside India.
+            let outside = |a: &Address| s.abroad && std::ptr::eq(a, &other);
+            let pin = |a: &Address| if outside(a) { 999_999 } else { a.pin };
+            let state = |a: &Address| {
+                if outside(a) {
+                    99
+                } else {
+                    a.state.parse::<u32>().unwrap_or(0)
+                }
+            };
             let tax = s.tax();
             let items: Vec<Value> = goods
                 .iter()
@@ -380,7 +392,7 @@ impl Store {
                 "fromAddr1": from.address[0],
                 "fromAddr2": from.address[1],
                 "fromPlace": from.place,
-                "fromPincode": from.pin,
+                "fromPincode": pin(from),
                 "fromStateCode": state(from),
                 "actualFromStateCode": state(from),
                 "toGstin": gstin(to),
@@ -388,7 +400,7 @@ impl Store {
                 "toAddr1": to.address[0],
                 "toAddr2": to.address[1],
                 "toPlace": to.place,
-                "toPincode": to.pin,
+                "toPincode": pin(to),
                 "toStateCode": state(to),
                 "actualToStateCode": state(to),
                 "totalValue": rupees(s.taxable()),

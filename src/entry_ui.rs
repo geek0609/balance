@@ -1322,7 +1322,14 @@ impl App {
         let quantity = balance::parse_quantity(&row.quantity).unwrap_or(0);
         let listed = party.and_then(|party| {
             self.store
-                .party_price(company, party, item, date, quantity)
+                .sale_price(
+                    company,
+                    party,
+                    item,
+                    date,
+                    quantity,
+                    side == InvoiceKind::Sale,
+                )
                 .ok()
                 .flatten()
         });

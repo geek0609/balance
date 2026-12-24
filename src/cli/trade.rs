@@ -671,7 +671,7 @@ fn trade_ledger(c: &Context<'_>, company: i64, kind: InvoiceKind) -> Result<i64>
     }
 }
 
-const LINE_FIELDS: &[&str] = &[
+pub(super) const LINE_FIELDS: &[&str] = &[
     "qty", "rate", "discount", "ledger", "godown", "batch", "free",
 ];
 
@@ -680,6 +680,7 @@ fn invoice_line(
     company: i64,
     party: i64,
     date: &str,
+    sale: bool,
     value: &Value,
 ) -> Result<InvoiceLine> {
     let map = fields(value, "item", LINE_FIELDS)?;
@@ -710,7 +711,7 @@ fn invoice_line(
         (None, discount) => {
             let level = c
                 .store
-                .party_price(company, party, item, date, billed)?
+                .sale_price(company, party, item, date, billed, sale)?
                 .ok_or_else(|| {
                     Error::Validation(format!(
                         "An invoice line needs rate, as the party has no price list with this item: {value}"
@@ -754,7 +755,7 @@ pub(super) fn invoice_draft(
     let lines = c
         .list("line")
         .iter()
-        .map(|value| invoice_line(c, company, party, &date, value))
+        .map(|value| invoice_line(c, company, party, &date, kind == InvoiceKind::Sale, value))
         .collect::<Result<Vec<_>>>()?;
     let mut taxes = Vec::new();
     for entry in c.list("tax") {

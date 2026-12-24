@@ -50,6 +50,41 @@ pub(super) const COMMANDS: &[Command] = &[
         run: item_create,
     },
     Command {
+        name: "item category",
+        about:
+            "Put an item in a stock category such as a brand. Leave the category out to remove it",
+        writes: true,
+        args: &[ITEM, arg("category", Text, "Category")],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let category = c.text("category").to_owned();
+            c.store.set_item_category(company, item, &category)?;
+            done(item, "Category saved")
+        },
+    },
+    Command {
+        name: "item barcode",
+        about: "Give an item a barcode or a code of its own. It can have several",
+        writes: true,
+        args: &[
+            ITEM,
+            arg("code", Text, "Barcode").must(),
+            arg("remove", Flag, "Take the code away"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let code = c.text("code").to_owned();
+            if c.flag("remove") {
+                c.store.remove_item_code(company, &code)?;
+                return done(item, "Barcode removed");
+            }
+            c.store.add_item_code(company, item, &code)?;
+            done(item, "Barcode saved")
+        },
+    },
+    Command {
         name: "item movements",
         about: "Show the movements of one item",
         writes: false,

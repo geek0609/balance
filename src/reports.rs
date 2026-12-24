@@ -9,8 +9,8 @@ use crate::{
     AccountGroup, Category, Error, InvoiceKind, Result, Store,
 };
 use chrono::{Datelike, Days, NaiveDate};
-use rusqlite::params;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rusqlite::{params, OptionalExtension};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Period {
@@ -34,7 +34,7 @@ impl Period {
     pub fn label(&self) -> String {
         format!("{} to {}", self.from, self.to)
     }
-    fn day_before(&self) -> Result<String> {
+    pub(crate) fn day_before(&self) -> Result<String> {
         day_before(&self.from)
     }
 }
@@ -339,6 +339,34 @@ impl Store {
         .collect()
     }
 
+    /// Balances of income and expense ledgers from before the financial year of
+    /// a date.
+    fn earlier_income(&self, company: i64, date: &str) -> Result<HashMap<i64, i128>> {
+        let year = self.financial_year(company, date)?;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT p.ledger_id, SUM(p.amount) FROM vouchers v JOIN postings p ON p.voucher_id = v.id
+             JOIN ledgers l ON l.id = p.ledger_id
+             WHERE v.company_id = ?1 AND v.date < ?2 AND l.category IN ('Income', 'Expense')
+             GROUP BY p.ledger_id",
+        )?;
+        let rows = statement.query_map(params![company, year.from], |r| {
+            Ok((r.get(0)?, i128::from(r.get::<_, i64>(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn opening_control(&self, company: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT opening_difference_ledger_id FROM company_controls WHERE company_id = ?1",
+                [company],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Vouchers of one day that set opening balances.
     fn opening_vouchers(&self, company: i64, date: &str) -> Result<HashSet<i64>> {
         let mut statement = self.conn.prepare_cached(
@@ -360,7 +388,7 @@ impl Store {
         group: Option<i64>,
     ) -> Result<ReportTable> {
         let tree = Tree::load(self, company)?;
-        let figures: Figures = self
+        let mut figures: Figures = self
             .movements(company, period)?
             .into_iter()
             .map(|(id, mut values)| {
@@ -368,6 +396,15 @@ impl Store {
                 (id, values)
             })
             .collect();
+        // Income and expenses start each year at nothing. What earlier years
+        // made is one figure, with the stock they left.
+        let earlier = self.earlier_income(company, &period.from)?;
+        for (id, amount) in &earlier {
+            if let Some(values) = figures.get_mut(id) {
+                values[0] -= amount;
+                values[3] -= amount;
+            }
+        }
         let mut table = ReportTable::new(
             group.map_or("Trial balance", |_| "Group summary"),
             &self.company_name(company)?,
@@ -380,13 +417,6 @@ impl Store {
                 ("Closing", Money),
             ],
         );
-        let view = View {
-            figures: &figures,
-            width: 4,
-            sign: 1,
-            ledgers: detail == Detail::Ledgers,
-            depth: detail.depth().max(u8::from(group.is_none())),
-        };
         let mut total = vec![0; 4];
         let roots: Vec<i64> = match group {
             Some(group) if !tree.groups.contains_key(&group) => {
@@ -404,6 +434,40 @@ impl Store {
             .filter_map(|category| tree.root(category))
             .collect(),
         };
+        let mut carried = Vec::new();
+        if group.is_none() {
+            let year = Period {
+                from: self.financial_year(company, &period.from)?.from,
+                to: period.to.clone(),
+            };
+            let stock = self.trading(company, &year)?.opening_stock;
+            let entered = self.opening_stock_entered(company, &period.to)?;
+            let result = earlier.values().sum::<i128>() + entered - stock;
+            for (name, amount) in [("Opening stock", stock), ("Profit & Loss A/c", result)] {
+                if amount != 0 {
+                    carried.push((name, vec![amount, 0, 0, amount]));
+                }
+            }
+            // Opening stock has no entry in the books, so it shows up as a
+            // difference in the opening balances that is none.
+            if let Some(control) = self.opening_control(company)? {
+                if entered != 0 {
+                    let values = figures.entry(control).or_insert_with(|| vec![0; 4]);
+                    values[0] -= entered;
+                    values[3] -= entered;
+                    if values.iter().all(|value| *value == 0) {
+                        figures.remove(&control);
+                    }
+                }
+            }
+        }
+        let view = View {
+            figures: &figures,
+            width: 4,
+            sign: 1,
+            ledgers: detail == Detail::Ledgers,
+            depth: detail.depth().max(u8::from(group.is_none())),
+        };
         for root in roots {
             tree.print(&mut table, root, &view, 0);
             add(&mut total, Some(&tree.total(root, &figures, 4)));
@@ -415,6 +479,10 @@ impl Store {
                     add(&mut total, Some(values));
                 }
             }
+        }
+        for (name, values) in &carried {
+            view.row(&mut table, name, values, RowStyle::Normal, 0, None);
+            add(&mut total, Some(values));
         }
         line(&mut table, "Total", &total, RowStyle::Total);
         table.notes.push(
@@ -825,6 +893,13 @@ impl Store {
     pub fn ledger_table(&self, company: i64, ledger: i64, period: &Period) -> Result<ReportTable> {
         let mut register =
             self.ledger_register(company, ledger, Some(&period.from), Some(&period.to))?;
+        if let Some(earlier) = self.earlier_income(company, &period.from)?.get(&ledger) {
+            register.opening_balance -= earlier;
+            register.closing_balance -= earlier;
+            for entry in &mut register.entries {
+                entry.running_balance -= earlier;
+            }
+        }
         // Opening entries made on the first day belong to the opening balance.
         let openings = self.opening_vouchers(company, &period.from)?;
         register.entries.retain(|entry| {
@@ -1519,6 +1594,43 @@ impl Store {
                 date.into(),
                 format!("{count} vouchers").into(),
             ]);
+        }
+        let supplies = self.gst_supplies(company, &period.from, &period.to)?;
+        let mut seen: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut note = |number: &str| {
+            let prefix = number.trim_end_matches(|c: char| c.is_ascii_digit());
+            if let Ok(value) = number[prefix.len()..].parse() {
+                seen.entry(prefix.to_owned()).or_default().insert(value);
+            }
+        };
+        for supply in supplies.iter().filter(|s| s.outward && !s.note) {
+            note(&supply.number);
+        }
+        for number in self.cancelled_numbers(company, "Sales", &period.from, &period.to)? {
+            note(&number);
+        }
+        for (prefix, numbers) in seen {
+            let (Some(first), Some(last)) = (numbers.first(), numbers.last()) else {
+                continue;
+            };
+            let missing: Vec<u64> = if last - first > 10 * numbers.len() as u64 {
+                Vec::new()
+            } else {
+                (*first..*last).filter(|n| !numbers.contains(n)).collect()
+            };
+            if !missing.is_empty() {
+                let list: Vec<String> = missing
+                    .iter()
+                    .take(10)
+                    .map(|n| format!("{prefix}{n}"))
+                    .collect();
+                table.push(vec![
+                    "Gap in invoice numbers".into(),
+                    format!("Sales {prefix}").trim().into(),
+                    Cell::Empty,
+                    format!("{} missing: {}", missing.len(), list.join(", ")).into(),
+                ]);
+            }
         }
         Ok(table)
     }

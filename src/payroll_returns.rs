@@ -1,8 +1,9 @@
 //! What the provident fund, state insurance, the bank and the income tax office
 //! need to know about salaries.
 use crate::{
+    parse_date,
     payroll::{PayHeadKind, PayrollAccrual},
-    salaries::{month_days, Pay},
+    salaries::{capped, legal_fund_wages, month_days, Pay},
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
 };
@@ -11,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::fmt::Write;
 
-pub(crate) const TABLES: &[&str] = &["employee_details", "pay_head_uses"];
+pub(crate) const TABLES: &[&str] = &["employee_details", "pay_head_uses", "earlier_salaries"];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -28,6 +29,32 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             head_id INTEGER PRIMARY KEY REFERENCES payroll_heads(id),
             company_id INTEGER NOT NULL REFERENCES companies(id),
             use TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+/// Salary paid before these books started, or by another employer.
+pub(crate) fn migrate_earlier(conn: &Connection) -> Result<()> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('salary_lines') WHERE name = 'less')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !known {
+        conn.execute_batch(
+            "ALTER TABLE salary_lines ADD COLUMN less INTEGER REFERENCES payroll_heads(id);",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS earlier_salaries(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            employee_id INTEGER NOT NULL REFERENCES payroll_employees(id),
+            year INTEGER NOT NULL,
+            salary INTEGER NOT NULL CHECK(salary >= 0),
+            tax INTEGER NOT NULL CHECK(tax >= 0),
+            UNIQUE(employee_id, year)
         );",
     )?;
     Ok(())
@@ -84,9 +111,6 @@ impl HeadUse {
     }
 }
 
-/// Pension and deposit insurance wages stop here, in hundredths.
-const PENSION_CEILING: i128 = 15_000_00;
-
 /// Slabs of the new tax regime for 2025-26 and 2026-27: income above, in
 /// rupees, and the rate in percent.
 const SLABS: [(i128, i128); 6] = [
@@ -100,22 +124,35 @@ const SLABS: [(i128, i128); 6] = [
 const STANDARD_DEDUCTION: i128 = 75_000;
 /// No tax is due up to this taxable income, and only the excess just above it.
 const REBATE_LIMIT: i128 = 1_200_000;
-const SURCHARGE_FROM: i128 = 5_000_000;
+/// Surcharge in percent on income above these.
+const SURCHARGE: [(i128, i128); 3] = [(5_000_000, 10), (10_000_000, 15), (20_000_000, 25)];
 
-/// Yearly tax with cess on a salary under the new regime. Whole rupees.
+/// Yearly tax with surcharge and cess on a salary under the new regime, to the
+/// nearest ten rupees.
 fn yearly_tax(salary: i128) -> i128 {
     let income = (salary - STANDARD_DEDUCTION).max(0);
-    let mut tax_percent = 0;
-    for (index, (above, rate)) in SLABS.iter().enumerate() {
-        let to = SLABS.get(index + 1).map_or(i128::MAX, |next| next.0);
-        tax_percent += (income.min(to) - above).max(0) * rate;
-    }
+    // Four percent health and education cess.
+    (with_surcharge(income) * 104 + 5_000_000) / 10_000_000 * 10
+}
+
+/// Tax before cess in hundredths of a paisa.
+fn with_surcharge(income: i128) -> i128 {
     if income <= REBATE_LIMIT {
         return 0;
     }
-    let tax_percent = tax_percent.min((income - REBATE_LIMIT) * 100);
-    // Four percent health and education cess, to the nearest rupee.
-    (tax_percent * 104 + 5_000) / 10_000
+    let mut percent = 0;
+    for (index, (above, rate)) in SLABS.iter().enumerate() {
+        let to = SLABS.get(index + 1).map_or(i128::MAX, |next| next.0);
+        percent += (income.min(to) - above).max(0) * rate;
+    }
+    let tax = percent.min((income - REBATE_LIMIT) * 100);
+    match SURCHARGE.iter().rev().find(|(above, _)| income > *above) {
+        None => tax * 100,
+        // Going over a limit never costs more than what is earned above it.
+        Some((above, rate)) => {
+            (tax * (100 + rate)).min(with_surcharge(*above) + (income - above) * 10_000)
+        }
+    }
 }
 
 struct MonthPay {
@@ -125,6 +162,8 @@ struct MonthPay {
     by_use: HashMap<HeadUse, i128>,
     /// What the provident fund percentage applied to.
     fund_wages: i128,
+    /// The part of it that counts for pension and insurance.
+    pension_wages: i128,
     paid_days: i64,
     of_days: i64,
 }
@@ -279,11 +318,11 @@ impl Store {
                     *by_use.entry(*used).or_default() += i128::from(line.amount);
                 }
             }
-            let fund_wages = structure
+            let (fund_wages, pension_wages) = structure
                 .iter()
                 .find(|l| uses.get(&l.head_id) == Some(&HeadUse::ProvidentFund))
                 .filter(|l| matches!(l.pay, Pay::Percent(_)))
-                .map_or(gross, |fund| {
+                .map_or((gross, legal_fund_wages(gross, first)), |fund| {
                     let base: i128 = lines
                         .iter()
                         .filter(|l| {
@@ -292,7 +331,8 @@ impl Store {
                         })
                         .map(|l| i128::from(l.amount))
                         .sum();
-                    fund.ceiling.map_or(base, |most| base.min(most.into()))
+                    let wages = capped(base, fund.ceiling, first);
+                    (wages, legal_fund_wages(base, first).min(wages))
                 });
             let days = i64::from(last.day()) * 100;
             let (paid_days, of_days) = self
@@ -310,6 +350,7 @@ impl Store {
                 gross,
                 by_use,
                 fund_wages,
+                pension_wages,
                 paid_days,
                 of_days,
             });
@@ -339,7 +380,17 @@ impl Store {
             }
             let rupees = |value: i128| (value + 50) / 100;
             let pension = part(HeadUse::EmployerPension);
-            let capped = pay.fund_wages.min(PENSION_CEILING);
+            let insured = pay.pension_wages;
+            let expected = (insured * 833 + 5_000) / 10_000;
+            if pension != 0 && (pension - expected).abs() > 100 {
+                return Err(Error::Validation(format!(
+                    "The pension of {} is {}, but 8.33% of the wages of {} is {}. Use ceiling=legal in the salary to follow the law's ceiling, then post the month again",
+                    pay.salary.employee,
+                    rupees(pension),
+                    rupees(insured),
+                    rupees(expected)
+                )));
+            }
             let absent = (pay.of_days - pay.paid_days + 50) / 100;
             let name: String = pay
                 .salary
@@ -356,8 +407,8 @@ impl Store {
                 rupees(pay.gross),
                 rupees(pay.fund_wages),
                 // Members who are not in the pension scheme have no wages for it.
-                if pension == 0 { 0 } else { rupees(capped) },
-                rupees(capped),
+                if pension == 0 { 0 } else { rupees(insured) },
+                rupees(insured),
                 rupees(own),
                 rupees(pension),
                 rupees(part(HeadUse::EmployerProvidentFund)),
@@ -495,7 +546,17 @@ impl Store {
             .ok_or_else(|| Error::Validation("There is no such employee".into()))?
             .details;
         let start = format!("{april}-04-01");
-        let (mut earned, mut deducted) = (0_i128, 0_i128);
+        let earlier: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT salary, tax FROM earlier_salaries WHERE employee_id = ?1 AND year = ?2",
+                params![employee, april],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (mut earned, mut deducted) =
+            earlier.map_or((0, 0), |(salary, tax)| (salary.into(), i128::from(tax)));
+        let mut posted = 0;
         for salary in self.payroll_register(company, Some(&start), Some(&last.to_string()), None)? {
             // The month itself is worked out afresh.
             if salary.employee_id != employee
@@ -504,6 +565,7 @@ impl Store {
             {
                 continue;
             }
+            posted += 1;
             for line in self.payroll_lines(company, salary.id)? {
                 if line.kind == PayHeadKind::Earning {
                     earned += i128::from(line.amount);
@@ -511,6 +573,26 @@ impl Store {
                     deducted += i128::from(line.amount);
                 }
             }
+        }
+        // Without the months before, the year's tax would come out too low.
+        let mut expected = 0;
+        let mut day = parse_date(&start)?;
+        while day < first {
+            let next = day + Months::new(1);
+            if details
+                .start_date
+                .as_ref()
+                .is_none_or(|joined| *joined < next.to_string())
+            {
+                expected += 1;
+            }
+            day = next;
+        }
+        if earlier.is_none() && posted < expected {
+            return Err(Error::Validation(format!(
+                "{} has {posted} salaries posted for the {expected} months from April to before {month}. Give what was paid and deducted elsewhere with employee earlier-salary, or the joining date",
+                details.name
+            )));
         }
         let mut left = 0;
         let mut day = first;
@@ -537,12 +619,10 @@ impl Store {
                 .checked_add_months(Months::new(1))
                 .ok_or_else(|| Error::Validation("The month is out of range".into()))?;
         }
-        let tax = yearly_tax(earned / 100) * 100;
-        if earned / 100 - STANDARD_DEDUCTION > SURCHARGE_FROM {
-            return Err(Error::Validation(format!(
-                "{} earns more than 50 lakh a year, where a surcharge applies. Work out this tax by hand",
-                details.name
-            )));
+        let mut tax = yearly_tax(earned / 100) * 100;
+        // Without a PAN at least a fifth of the income is deducted.
+        if tax > 0 && self.employee_details(employee)?.pan.is_empty() {
+            tax = tax.max((earned - STANDARD_DEDUCTION * 100) / 5 / 100 * 100);
         }
         let share = if left == 0 {
             0
@@ -550,6 +630,32 @@ impl Store {
             ((tax - deducted).max(0) / left + 99) / 100 * 100
         };
         Ok([earned, tax, deducted, share])
+    }
+
+    /// Record salary and tax of a year that these books do not have: from
+    /// before they started, or from another employer. The year is its April's.
+    pub fn save_earlier_salary(
+        &mut self,
+        company: i64,
+        employee: i64,
+        year: i32,
+        salary: i64,
+        tax: i64,
+    ) -> Result<()> {
+        if !self.employees(company)?.iter().any(|e| e.id == employee) {
+            return Err(Error::Validation("There is no such employee".into()));
+        }
+        if salary < 0 || tax < 0 || tax > salary {
+            return Err(Error::Validation(
+                "Give the salary and the tax deducted from it".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO earlier_salaries(company_id, employee_id, year, salary, tax) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(employee_id, year) DO UPDATE SET salary = excluded.salary, tax = excluded.tax",
+            params![company, employee, year, salary, tax],
+        )?;
+        Ok(())
     }
 
     pub fn income_tax_table(&self, company: i64, month: &str) -> Result<ReportTable> {
@@ -573,7 +679,14 @@ impl Store {
             {
                 continue;
             }
-            let due = self.income_tax_due(company, employee.id, month)?;
+            let due = match self.income_tax_due(company, employee.id, month) {
+                Ok(due) => due,
+                Err(Error::Validation(reason)) => {
+                    table.notes.push(reason);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut cells = vec![
                 employee.details.name.into(),
                 self.employee_details(employee.id)?.pan.into(),
@@ -602,5 +715,20 @@ mod tests {
         assert_eq!(yearly_tax(1_675_000), 124_800);
         // 30 lakh of income: 3,00,000 up to 24 lakh, 1,80,000 above, and cess.
         assert_eq!(yearly_tax(3_075_000), 499_200);
+        // 50 lakh of income is taxed 10,80,000. Just above it, only the excess
+        // is added; well above, a tenth of the tax.
+        assert_eq!(yearly_tax(5_075_000), 1_123_200);
+        assert_eq!(yearly_tax(5_085_000), 1_133_600);
+        assert_eq!(yearly_tax(6_075_000), 1_578_720);
+    }
+
+    #[test]
+    fn the_ceiling_changes_in_the_middle_of_a_month() {
+        let wages = |rupees: i128, month: &str| {
+            legal_fund_wages(rupees * 100, month_days(month).unwrap().0)
+        };
+        assert_eq!(wages(20_000, "2026-08"), 1_500_000);
+        assert_eq!(wages(20_000, "2026-09"), 1_733_333);
+        assert_eq!(wages(30_000, "2026-10"), 2_500_000);
     }
 }

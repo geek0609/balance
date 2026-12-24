@@ -618,7 +618,14 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
                     Some(rate) => amount(rate)?,
                     None => c
                         .store
-                        .party_price(company, party, item, &date, quantity)?
+                        .sale_price(
+                            company,
+                            party,
+                            item,
+                            &date,
+                            quantity,
+                            c.text("kind") == "sale",
+                        )?
                         .map(|level| level.net_price())
                         .ok_or_else(|| Error::Validation(format!("A line needs rate: {value}")))?,
                 },

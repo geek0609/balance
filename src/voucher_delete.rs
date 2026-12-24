@@ -202,6 +202,19 @@ impl Store {
         let Some((date, kind, number, narration)) = head else {
             return Err(Error::Validation("There is no such voucher".into()));
         };
+        let irn: String = tx
+            .query_row(
+                "SELECT irn FROM voucher_details WHERE voucher_id = ?1",
+                [voucher],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if !irn.is_empty() {
+            return Err(Error::Validation(
+                "It has an IRN. Cancel it on the e-invoice portal within 24 hours and clear the IRN here, or give a credit note".into(),
+            ));
+        }
         let own: Option<String> = tx
             .query_row(
                 "SELECT t.name FROM voucher_details d JOIN voucher_types t ON t.id = d.voucher_type_id
@@ -229,6 +242,12 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM invoices WHERE voucher_id = ?1)",
             [voucher],
             |r| r.get(0),
+        )?;
+        // A bill below the TDS limits was only counted.
+        tx.execute(
+            "DELETE FROM tds_entries WHERE voucher_id IS NULL
+                AND invoice_id IN (SELECT id FROM invoices WHERE voucher_id = ?1)",
+            [voucher],
         )?;
         let mut found = Vec::new();
         let links = links(&tx)?;

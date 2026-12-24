@@ -31,6 +31,8 @@ pub struct Supply {
     pub pos: String,
     pub interstate: bool,
     pub abroad: bool,
+    /// The party has no state, so it counts as local.
+    pub stateless: bool,
     pub reverse_charge: bool,
     pub original_number: String,
     pub original_date: String,
@@ -198,6 +200,7 @@ impl Store {
         draft: &InvoiceDraft,
         choices: &GstChoices,
     ) -> Result<TaxedInvoice> {
+        let mut choices = choices.clone();
         let mut draft = draft.clone();
         let date = crate::parse_date(&draft.date)?.to_string();
         let sale = draft.kind == InvoiceKind::Sale;
@@ -255,16 +258,44 @@ impl Store {
                 &date,
             ));
         }
+        let mut discount = 0_i128;
         for charge in &draft.adjustments {
-            lines.extend(charge_line(&book, charge.ledger_id, charge.amount, &date));
+            let line = charge_line(&book, charge.ledger_id, charge.amount, &date);
+            if line.is_none() && charge.amount < 0 && book.is_discount(charge.ledger_id) {
+                discount -= i128::from(charge.amount);
+            }
+            lines.extend(line);
         }
+        // A discount on the bill lowers the value that is taxed.
+        let value: i128 = lines.iter().map(|line| i128::from(line.taxable)).sum();
+        if discount > 0 && discount <= value {
+            let (mut running, mut given) = (0_i128, 0_i128);
+            for line in &mut lines {
+                running += i128::from(line.taxable);
+                let upto = (discount * running * 2 + value) / (value * 2);
+                line.taxable -= (upto - given) as i64;
+                given = upto;
+            }
+        }
+        // The buyer pays the tax on services from abroad.
+        choices.reverse_charge |= !sale
+            && party.abroad
+            && lines.iter().any(|line| line.services && line.rate != 0)
+            && lines.iter().all(|line| line.services || line.taxable == 0);
+        let charged = charged && !choices.reverse_charge;
         let mut taxes: BTreeMap<i64, i64> = BTreeMap::new();
         let mut by_rate: BTreeMap<(i64, i64), i128> = BTreeMap::new();
         for line in lines.iter().filter(|l| l.taxability == "Taxable") {
             *by_rate.entry((line.rate, line.cess)).or_default() += i128::from(line.taxable);
         }
         let mut tax = TaxTotals::default();
-        let due = !(party.abroad || sez) || choices.export_with_tax;
+        let due =
+            !(party.abroad || sez) || choices.export_with_tax || (choices.reverse_charge && !sale);
+        // Without input credit the tax is part of what the goods cost.
+        let cost = !sale
+            && ["Composition", "Unregistered", "Unregistered/Consumer"]
+                .iter()
+                .any(|kind| business.registration_type.eq_ignore_ascii_case(kind));
         for ((rate, cess), taxable) in by_rate {
             let share = |rate: i64| -> Result<i64> {
                 i64::try_from((taxable * i128::from(rate) * 2 + 100_000) / 200_000)
@@ -291,7 +322,7 @@ impl Store {
                     Head::Integrated => tax.igst += amount,
                     Head::Cess => tax.cess += amount,
                 }
-                if charged {
+                if charged && !cost {
                     *taxes.entry(book.tax_ledger(head, sale, rate)?).or_default() += amount;
                 }
             }
@@ -300,6 +331,13 @@ impl Store {
             tax = TaxTotals::default();
         }
         spread_tax(&mut lines, tax);
+        if charged && cost && tax.total() != 0 {
+            draft.adjustments.push(InvoiceAdjustment {
+                ledger_id: draft.trade_ledger_id,
+                amount: tax.total(),
+                description: "GST without input credit".into(),
+            });
+        }
         if !taxes.is_empty() {
             let mut taxes = taxes.into_iter().map(|(ledger_id, amount)| InvoiceTaxLine {
                 ledger_id,
@@ -584,6 +622,9 @@ impl Store {
                 state_code(&supply.pos)
             };
             supply.pos = place.unwrap_or_default().into();
+            supply.stateless = !supply.abroad
+                && party_state.is_none()
+                && party_ledger.is_some_and(|id| !book.is_till(id));
             let supplier = if outward { home } else { party_state };
             supply.interstate = supply.abroad
                 || supply.sez()

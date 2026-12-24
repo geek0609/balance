@@ -181,10 +181,16 @@ impl Store {
             ledger_id: d.ledger_id,
             amount: d.amount * sign,
         }));
+        let written_off = matches!(
+            crate::inventory::ledger_category(&self.conn, company, money.bank_ledger_id)?,
+            crate::Category::Income | crate::Category::Expense
+        );
         let id = self.post_voucher_draft(
             company,
             VoucherDraft {
-                kind: if money.kind == InvoiceKind::Sale {
+                kind: if written_off {
+                    VoucherKind::Journal
+                } else if money.kind == InvoiceKind::Sale {
                     VoucherKind::Receipt
                 } else {
                     VoucherKind::Payment

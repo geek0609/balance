@@ -284,13 +284,23 @@ impl Gstr1 {
                     4 => "Debit note",
                     _ => "Credit note",
                 };
-                let cancelled = numbers.iter().filter(|n| n.2).count();
+                let live = numbers.iter().filter(|n| !n.2).count();
+                // A number left out was used and cancelled, unless the numbers
+                // follow no order at all.
+                let span = match (numbers.first(), numbers.last()) {
+                    (Some(first), Some(last)) => usize::try_from(last.0 - first.0 + 1).ok(),
+                    _ => None,
+                };
+                let total = span
+                    .filter(|span| *span > numbers.len() && *span <= 10 * numbers.len())
+                    .unwrap_or(numbers.len());
+                let cancelled = total - live;
                 (
                     nature,
                     name,
                     numbers.first().map(|n| n.1.clone()).unwrap_or_default(),
                     numbers.last().map(|n| n.1.clone()).unwrap_or_default(),
-                    numbers.len(),
+                    total,
                     cancelled,
                 )
             })
@@ -648,6 +658,15 @@ impl Gstr1 {
     }
 }
 
+/// 30 November after the financial year of an invoice: credit notes after it no
+/// longer lower the tax.
+fn last_note_day(invoice: &str) -> Option<String> {
+    use chrono::Datelike;
+    let date = crate::parse_date(invoice).ok()?;
+    let year = date.year() + i32::from(date.month() >= 4);
+    Some(format!("{year}-11-30"))
+}
+
 /// MMYYYY of the last month of the period.
 fn return_period(period: &Period) -> String {
     format!("{}{}", &period.to[5..7], &period.to[..4])
@@ -673,6 +692,12 @@ pub struct Gstr3b {
     pub credit: TaxTotals,
     /// Exempt and non-GST purchases, each interstate and within the state.
     pub inward: [[i64; 2]; 2],
+    /// Credit left from the months before.
+    pub brought: TaxTotals,
+    /// Tax of earlier months' notes that no liability has absorbed yet.
+    pub excess_notes: TaxTotals,
+    /// The business may not claim credit for its purchases.
+    without_credit: bool,
 }
 
 fn plus(total: &mut TaxTotals, line: &GstLine, sign: i64) {
@@ -740,6 +765,62 @@ pub fn set_off(due: TaxTotals, credit: TaxTotals) -> Payment {
 }
 
 impl Gstr3b {
+    fn add_supplies(&mut self, supplies: &[Supply]) {
+        let r = self;
+        for s in supplies {
+            let registration = s.registration.to_lowercase();
+            for line in &s.lines {
+                let value = line.taxable * s.sign;
+                let taxed = line.taxability == "Taxable";
+                if s.outward {
+                    match line.taxability.as_str() {
+                        "Non-GST" => r.outside += value,
+                        "Taxable" if s.abroad || s.sez() => r.zero_rated.add(line, s.sign),
+                        // The customer pays the tax on these.
+                        "Taxable" if s.reverse_charge => {}
+                        "Taxable" if line.rate != 0 => {
+                            r.taxed.add(line, s.sign);
+                            let kind = if registration.contains("uin") {
+                                2
+                            } else if registration.contains("composition") {
+                                1
+                            } else if s.gstin.is_empty() {
+                                0
+                            } else {
+                                continue;
+                            };
+                            if s.interstate {
+                                let slot = r.interstate[kind].entry(s.pos.clone()).or_default();
+                                slot.0 += value;
+                                slot.1 += line.igst * s.sign;
+                            }
+                        }
+                        _ => r.untaxed += value,
+                    }
+                } else if s.reverse_charge && taxed {
+                    r.reverse.add(line, s.sign);
+                    if r.without_credit {
+                        continue;
+                    }
+                    let total = if s.abroad {
+                        &mut r.import_services
+                    } else {
+                        &mut r.reverse_credit
+                    };
+                    plus(total, line, s.sign);
+                } else if s.abroad && !line.services {
+                    plus(&mut r.import_goods, line, s.sign);
+                } else if line.taxability == "Non-GST" {
+                    r.inward[1][usize::from(!s.interstate)] += value;
+                } else if !taxed || line.rate == 0 || registration.contains("composition") {
+                    r.inward[0][usize::from(!s.interstate)] += value;
+                } else if !r.without_credit {
+                    plus(&mut r.credit, line, s.sign);
+                }
+            }
+        }
+    }
+
     fn all_credit(&self) -> TaxTotals {
         let mut total = TaxTotals::default();
         for part in [
@@ -757,13 +838,43 @@ impl Gstr3b {
     }
 
     pub fn payment(&self) -> Payment {
-        let due = TaxTotals {
-            igst: self.taxed.tax.igst + self.zero_rated.tax.igst,
-            cgst: self.taxed.tax.cgst,
-            sgst: self.taxed.tax.sgst,
-            cess: self.taxed.tax.cess + self.zero_rated.tax.cess,
+        self.settle().0
+    }
+
+    /// The payment, and what notes in excess of the sales leave to later months.
+    fn settle(&self) -> (Payment, TaxTotals) {
+        let mut due = [
+            self.taxed.tax.igst + self.zero_rated.tax.igst - self.excess_notes.igst,
+            self.taxed.tax.cgst - self.excess_notes.cgst,
+            self.taxed.tax.sgst - self.excess_notes.sgst,
+            self.taxed.tax.cess + self.zero_rated.tax.cess - self.excess_notes.cess,
+        ];
+        let (own, brought) = (self.all_credit(), self.brought);
+        let mut credit = [
+            own.igst + brought.igst,
+            own.cgst + brought.cgst,
+            own.sgst + brought.sgst,
+            own.cess + brought.cess,
+        ];
+        let mut excess = [0; 4];
+        for ((due, credit), excess) in due.iter_mut().zip(&mut credit).zip(&mut excess) {
+            // Returned purchases beyond the credit are tax to pay.
+            if *credit < 0 {
+                *due -= *credit;
+                *credit = 0;
+            }
+            if *due < 0 {
+                *excess = -*due;
+                *due = 0;
+            }
+        }
+        let totals = |[igst, cgst, sgst, cess]: [i64; 4]| TaxTotals {
+            igst,
+            cgst,
+            sgst,
+            cess,
         };
-        set_off(due, self.all_credit())
+        (set_off(totals(due), totals(credit)), totals(excess))
     }
 
     pub fn table(&self) -> ReportTable {
@@ -864,6 +975,8 @@ impl Gstr3b {
         heading(&mut table, "6.1  Payment");
         let payment = self.payment();
         for (text, tax) in [
+            ("Credit brought forward", self.brought),
+            ("Excess credit notes brought forward", self.excess_notes),
             ("Paid from credit", payment.from_credit),
             ("Paid in cash", payment.cash),
             ("Reverse charge, paid in cash", self.reverse.tax),
@@ -872,7 +985,7 @@ impl Gstr3b {
             row(&mut table, text, None, Some(tax));
         }
         table.notes.push(
-            "Credit left from earlier periods, blocked credit and reversals are not known to the books. Check them against the portal's credit ledger and GSTR-2B.".into(),
+            "Credit brought forward starts with the opening balances of the input tax ledgers and follows every month since. Blocked credit and reversals are not known to the books. Check both against the portal's credit ledger and GSTR-2B.".into(),
         );
         table
     }
@@ -983,58 +1096,65 @@ impl Store {
             gstin: self.company_profile(company)?.tax_id.trim().to_uppercase(),
             subtitle: period.label(),
             fp: return_period(period),
+            without_credit: self
+                .company_profile(company)?
+                .registration_type
+                .eq_ignore_ascii_case("composition"),
             ..Default::default()
         };
-        for s in self.gst_supplies(company, &period.from, &period.to)? {
-            let registration = s.registration.to_lowercase();
-            for line in &s.lines {
-                let value = line.taxable * s.sign;
-                let taxed = line.taxability == "Taxable";
-                if s.outward {
-                    match line.taxability.as_str() {
-                        "Non-GST" => r.outside += value,
-                        "Taxable" if s.abroad || s.sez() => r.zero_rated.add(line, s.sign),
-                        // The customer pays the tax on these.
-                        "Taxable" if s.reverse_charge => {}
-                        "Taxable" if line.rate != 0 => {
-                            r.taxed.add(line, s.sign);
-                            let kind = if registration.contains("uin") {
-                                2
-                            } else if registration.contains("composition") {
-                                1
-                            } else if s.gstin.is_empty() {
-                                0
-                            } else {
-                                continue;
-                            };
-                            if s.interstate {
-                                let slot = r.interstate[kind].entry(s.pos.clone()).or_default();
-                                slot.0 += value;
-                                slot.1 += line.igst * s.sign;
-                            }
-                        }
-                        _ => r.untaxed += value,
-                    }
-                } else if s.reverse_charge && taxed {
-                    r.reverse.add(line, s.sign);
-                    let total = if s.abroad {
-                        &mut r.import_services
-                    } else {
-                        &mut r.reverse_credit
-                    };
-                    plus(total, line, s.sign);
-                } else if s.abroad && !line.services {
-                    plus(&mut r.import_goods, line, s.sign);
-                } else if line.taxability == "Non-GST" {
-                    r.inward[1][usize::from(!s.interstate)] += value;
-                } else if !taxed || line.rate == 0 || registration.contains("composition") {
-                    r.inward[0][usize::from(!s.interstate)] += value;
-                } else {
-                    plus(&mut r.credit, line, s.sign);
-                }
+        let start: Option<String> = self.conn.query_row(
+            "SELECT MIN(date) FROM vouchers WHERE company_id = ?1",
+            [company],
+            |r| r.get(0),
+        )?;
+        r.brought = self.opening_tax_credit(company, &period.from)?;
+        if let Some(start) = start.filter(|start| *start < period.from) {
+            let mut months: BTreeMap<String, Vec<Supply>> = BTreeMap::new();
+            for supply in self.gst_supplies(company, &start, &period.day_before()?)? {
+                months
+                    .entry(supply.date[..7].to_owned())
+                    .or_default()
+                    .push(supply);
+            }
+            for supplies in months.values() {
+                let mut month = Gstr3b {
+                    brought: r.brought,
+                    excess_notes: r.excess_notes,
+                    ..Default::default()
+                };
+                month.add_supplies(supplies);
+                let (payment, excess) = month.settle();
+                r.brought = payment.carried_forward;
+                r.excess_notes = excess;
             }
         }
+        r.add_supplies(&self.gst_supplies(company, &period.from, &period.to)?);
         Ok(r)
+    }
+
+    /// Credit in the input tax ledgers when the books were opened.
+    fn opening_tax_credit(&self, company: i64, before: &str) -> Result<TaxTotals> {
+        let mut total = TaxTotals::default();
+        let mut opening = self.conn.prepare_cached(
+            "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+             WHERE p.ledger_id = ?1 AND v.company_id = ?2 AND v.date <= ?3
+               AND EXISTS(SELECT 1 FROM postings o JOIN company_controls c
+                          ON c.opening_difference_ledger_id = o.ledger_id
+                          WHERE o.voucher_id = v.id)",
+        )?;
+        for (ledger, head) in TaxBook::load(&self.conn, company)?.tax_ledgers() {
+            // A credit balance is tax of the last period waiting for its challan.
+            let amount: i64 =
+                opening.query_row(rusqlite::params![ledger, company, before], |r| r.get(0))?;
+            let amount = amount.max(0);
+            match head {
+                super::Head::Integrated => total.igst += amount,
+                super::Head::Central => total.cgst += amount,
+                super::Head::State => total.sgst += amount,
+                super::Head::Cess => total.cess += amount,
+            }
+        }
+        Ok(total)
     }
 
     /// Documents that need attention before a return is filed.
@@ -1081,6 +1201,34 @@ impl Store {
                 }
             } else if !valid_gstin(&s.gstin) {
                 problems.push(format!("GSTIN {} is not valid", s.gstin));
+            }
+            if s.stateless && !s.pos.is_empty() {
+                problems.push(
+                    "The party has no state, so it counts as local. Set the state or the country"
+                        .into(),
+                );
+            }
+            if !s.outward && s.abroad && !s.reverse_charge {
+                if s.taxed().any(|l| l.services && l.rate != 0) {
+                    problems.push(
+                        "Services from abroad are taxed under reverse charge. Save the bill again"
+                            .into(),
+                    );
+                } else if s.taxed().any(|l| l.rate != 0) && s.tax().igst == 0 {
+                    problems.push(
+                        "Goods from abroad: the IGST paid at customs is not in this return".into(),
+                    );
+                }
+            }
+            if s.outward && s.note && s.sign < 0 && s.taxed().next().is_some() {
+                if let Some(last) = last_note_day(&s.original_date) {
+                    if s.date > last {
+                        problems.push(format!(
+                            "The tax on an invoice of {} could be lowered until {last} only",
+                            s.original_date
+                        ));
+                    }
+                }
             }
             if s.pos.is_empty() {
                 problems.push("The place of supply is unknown. Set the party's state".into());

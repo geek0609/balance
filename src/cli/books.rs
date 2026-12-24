@@ -169,7 +169,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("under", Name, "Account group").must(),
             arg("opening", Text, "Opening balance, such as 5000 or 5000 Cr"),
             arg("opening-date", Date, "Defaults to the start of the financial year"),
-            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
+            GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_create,
     },
@@ -181,7 +181,7 @@ pub(super) const COMMANDS: &[Command] = &[
             LEDGER,
             arg("rename", Text, "New name"),
             arg("under", Name, "New account group"),
-            GSTIN, STATE, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
+            GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_update,
     },
@@ -308,6 +308,7 @@ pub(super) const COMMANDS: &[Command] = &[
 
 const GSTIN: Arg = arg("gstin", Text, "GSTIN");
 const STATE: Arg = arg("state", Text, "State");
+const COUNTRY: Arg = arg("country", Text, "Country, when it is not India");
 const ADDRESS: Arg = arg("address", Text, "Postal address");
 const PINCODE: Arg = arg("pincode", Text, "Postal code");
 const EMAIL: Arg = arg("email", Text, "Email address");
@@ -534,6 +535,7 @@ fn save_ledger_facts(c: &mut Context<'_>, company: i64, ledger: i64) -> Result<(
     for (name, value) in [
         ("address", &mut profile.address),
         ("state", &mut profile.region),
+        ("country", &mut profile.country),
         ("pincode", &mut profile.postal_code),
         ("email", &mut profile.email),
         ("phone", &mut profile.phone),
