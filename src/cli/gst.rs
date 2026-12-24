@@ -1,7 +1,7 @@
 //! GST rates, returns, e-invoices and e-way bills.
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, FROM, TO};
 use crate::{
-    gst::{parse_percent, GstPayment, Rate, RateOwner, Section, TaxTotals, Transport},
+    gst::{parse_percent, GstPayment, Rate, RateOwner, Return, Section, TaxTotals, Transport},
     reports::Period,
     Error, Result, VoucherKind,
 };
@@ -11,6 +11,17 @@ const MONTH: Arg = arg(
     "month",
     Text,
     "Return month such as 2026-04. Defaults to last month. --from and --to give another period",
+);
+const COMPOSITION_RATE: Arg = arg(
+    "rate",
+    Text,
+    "Total rate in percent: 1 for traders and makers, 5 for restaurants, 6 for services",
+)
+.must();
+const TAXABLE_ONLY: Arg = arg(
+    "taxable-only",
+    Flag,
+    "Leave exempt sales out of the turnover, as traders may",
 );
 pub(super) const HSN: Arg = arg("hsn", Text, "HSN or SAC code");
 pub(super) const GST_RATE: Arg = arg("gst-rate", Text, "GST rate such as 18");
@@ -80,6 +91,7 @@ pub(super) const COMMANDS: &[Command] = &[
                     "b2cs",
                     "cdnr",
                     "cdnur",
+                    "amendments",
                 ]),
                 "Defaults to summary",
             ),
@@ -92,6 +104,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 "" | "summary" => r.summary_table(),
                 "documents" => r.documents_table(None),
                 "hsn" => r.hsn_table(),
+                "amendments" => r.amendments_table(),
                 "series" => r.series_table(),
                 "b2b" => r.documents_table(Some(Section::Registered)),
                 "b2cl" => r.documents_table(Some(Section::LargeConsumer)),
@@ -113,6 +126,46 @@ pub(super) const COMMANDS: &[Command] = &[
             Ok(Output::Value(
                 c.store.gstr1(company, &period)?.portal_json()?,
             ))
+        },
+    },
+    Command {
+        name: "gst filed",
+        about: "Record that a return was filed. Bills changed or added afterwards go into the next return as amendments",
+        writes: true,
+        args: &[
+            arg("return", Choice(&["gstr1", "gstr3b"]), "Which return").must(),
+            MONTH,
+            arg("arn", Text, "Acknowledgement number"),
+            arg("date", Date, "Day it was filed. Defaults to today"),
+            arg("undo", Flag, "Take back the last record of this return instead"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let kind = if c.text("return") == "gstr1" {
+                Return::Gstr1
+            } else {
+                Return::Gstr3b
+            };
+            if c.flag("undo") {
+                let month = c.store.undo_filing(company, kind)?;
+                return Ok(Output::Value(json!({
+                    "message": format!("{} of {month} is no longer recorded as filed", kind.label()),
+                })));
+            }
+            let period = return_period(c)?;
+            let (date, arn) = (c.date_or_today("date")?, c.text("arn").to_owned());
+            let id = c.store.record_filing(company, kind, &period, &date, &arn)?;
+            done(id, format!("{} recorded as filed", kind.label()))
+        },
+    },
+    Command {
+        name: "gst filings",
+        about: "Returns recorded as filed",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.gst_filings_table(company)?))
         },
     },
     Command {
@@ -283,6 +336,91 @@ pub(super) const COMMANDS: &[Command] = &[
                     crate::format_amount(paid.cash)
                 ),
             })))
+        },
+    },
+    Command {
+        name: "gst cmp08",
+        about: "What a composition dealer pays on turnover, for CMP-08 by quarter and GSTR-4 by year",
+        writes: false,
+        args: &[FROM, TO, COMPOSITION_RATE, TAXABLE_ONLY],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            let rate = parse_percent(c.text("rate"))?;
+            Ok(Output::Table(c.store.composition_table(
+                company,
+                &period,
+                rate,
+                c.flag("taxable-only"),
+            )?))
+        },
+    },
+    Command {
+        name: "gst pay-composition",
+        about: "Pay a composition dealer's tax for a quarter from the bank",
+        writes: true,
+        args: &[
+            FROM,
+            TO,
+            COMPOSITION_RATE,
+            TAXABLE_ONLY,
+            arg("expense", Name, "Expense ledger for the tax").must(),
+            arg("bank", Name, "Bank ledger").must(),
+            arg("challan", Text, "Challan number (CPIN)").must(),
+            arg("date", Date, "Defaults to today"),
+            arg("interest", Amount, "Interest and late fee paid with it"),
+            arg("number", Text, "Voucher number. Defaults to the next one"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = return_period(c)?;
+            let date = c.date_or_today("date")?;
+            let number = match c.optional("number") {
+                Some(number) => number.to_owned(),
+                None => c
+                    .store
+                    .next_voucher_number(company, VoucherKind::Payment, &date)?,
+            };
+            let challan = c.text("challan").to_owned();
+            let payment = GstPayment {
+                period: &period,
+                bank: c.ledger(company, "bank")?,
+                date: &date,
+                number: &number,
+                challan: &challan,
+                extra: c.amount("interest")?.unwrap_or(0),
+                extra_ledger: None,
+                round_off: None,
+            };
+            let rate = parse_percent(c.text("rate"))?;
+            let expense = c.ledger(company, "expense")?;
+            let only = c.flag("taxable-only");
+            let paid = c.store.pay_composition(company, &payment, rate, only, expense)?;
+            Ok(Output::Value(json!({
+                "voucher": paid.voucher,
+                "number": number,
+                "paid": crate::format_amount(paid.cash),
+                "message": format!("GST for {} paid", period.label()),
+            })))
+        },
+    },
+    Command {
+        name: "gst gstr9",
+        about: "Figures of the annual return, tables 4 to 9, 17 and 18",
+        writes: false,
+        args: &[
+            arg("year", Number, "Year it starts in, such as 2026 for 2026-27").must(),
+            arg("show", Choice(&["summary", "hsn-out", "hsn-in"]), "Defaults to summary"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let year = c.number("year")?.unwrap_or(0);
+            let period = Period::new(&format!("{year}-04-01"), &format!("{}-03-31", year + 1))?;
+            Ok(Output::Table(match c.text("show") {
+                "hsn-out" => c.store.yearly_hsn_table(company, &period, true)?,
+                "hsn-in" => c.store.yearly_hsn_table(company, &period, false)?,
+                _ => c.store.gstr9_table(company, &period)?,
+            }))
         },
     },
     Command {

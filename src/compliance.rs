@@ -73,20 +73,29 @@ impl Store {
             && !profile
                 .registration_type
                 .eq_ignore_ascii_case("composition");
+        let filings = self.gst_filings(company)?;
         let mut month = start;
         while month <= as_of {
             let last = month + Months::new(1) - Days::new(1);
             let label = month.format("%B %Y").to_string();
             if registered {
                 let whole = Period::new(&month.to_string(), &last.to_string())?;
+                let filed = |kind: &str| {
+                    filings
+                        .iter()
+                        .find(|f| f.kind == kind && f.from <= whole.from && f.to >= whole.to)
+                        .map(|f| parse_date(&f.filed_on))
+                        .transpose()
+                };
+                let (first, second) = (filed("gstr1")?, filed("gstr3b")?);
                 duties.push(Duty {
                     due: next_month(month, 11),
                     what: "File GSTR-1".into(),
                     period: label.clone(),
                     amount: None,
-                    paid: None,
+                    paid: first,
                     interest: 0,
-                    state: "",
+                    state: if first.is_some() { "Filed" } else { "" },
                 });
                 let due = next_month(month, 20);
                 let paid = match self.gst_payment(company, &whole)? {
@@ -108,8 +117,13 @@ impl Store {
                     period: label.clone(),
                     amount: Some(cash),
                     interest: gst_interest(cash, due, paid.unwrap_or(as_of)),
-                    paid,
-                    state: "",
+                    paid: if cash == 0 { paid.or(second) } else { paid },
+                    state: match (paid.is_some() || cash == 0, second.is_some()) {
+                        (true, true) => "Filed",
+                        (true, false) => "To file",
+                        (false, true) => "Filed, payment not entered",
+                        _ => "",
+                    },
                 });
             }
             month = month + Months::new(1);
@@ -184,7 +198,7 @@ impl Store {
             None,
         );
         table.notes.push(
-            "Dates are for monthly GST filers and do not follow extensions or holidays. The books do not know whether a return was filed. Interest is 18% a year on GST paid in cash and 1.5% a month on TDS and TCS; late fees are left out.".into(),
+            "Dates are for monthly GST filers and do not follow extensions or holidays. Record filed GST returns with gst filed; other returns are not tracked. Interest is 18% a year on GST paid in cash and 1.5% a month on TDS and TCS; late fees are left out.".into(),
         );
         Ok(table)
     }

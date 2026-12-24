@@ -1745,6 +1745,160 @@ mod tests {
     }
 
     #[test]
+    fn changes_after_filing_become_amendments() {
+        let desk = gst_company("filing");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("item create Wheat --unit Nos --hsn 100190 --gst-rate 5");
+        run("ledger create Corner --under \"Sundry Debtors\" --state Karnataka");
+        let sale = |party: &str, number: &str, date: &str, qty: i64| {
+            run(&format!(
+                "invoice create --kind sale --party \"{party}\" --number {number} --date {date} --line \"Wheat;qty={qty};rate=100\""
+            ))
+        };
+        sale("Mumbai Co", "A1", "2026-06-05", 10);
+        let gone = sale("Mumbai Co", "A2", "2026-06-06", 20);
+        sale("Corner", "A3", "2026-06-07", 5);
+        run("gst filed --return gstr1 --month 2026-06 --arn AA1 --date 2026-07-11");
+        run("gst filed --return gstr3b --month 2026-06 --arn AA2 --date 2026-07-20");
+        let filed = run("gst gstr1-file --month 2026-06");
+        // One bill changes, one goes, one is entered late and one small sale is added.
+        run("invoice update A1 --line \"Wheat;qty=12;rate=100\"");
+        desk.ok(&["voucher", "delete", &gone["voucher"].to_string()]);
+        sale("Mumbai Co", "A4", "2026-06-20", 1);
+        sale("Corner", "A5", "2026-06-21", 1);
+        sale("Mumbai Co", "A6", "2026-07-02", 3);
+        assert_eq!(run("gst gstr1-file --month 2026-06"), filed);
+        let july = run("gst gstr1-file --month 2026-07");
+        let rows = july["b2ba"][0]["inv"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{july}");
+        let find = |number: &str| rows.iter().find(|r| r["oinum"] == number).unwrap();
+        assert_eq!(find("A1")["itms"][0]["itm_det"]["txval"], 1200.0);
+        assert_eq!(find("A2")["val"], 0);
+        assert_eq!(july["b2b"][0]["inv"].as_array().unwrap().len(), 2, "{july}");
+        assert_eq!(
+            (
+                &july["b2csa"][0]["omon"],
+                &july["b2csa"][0]["itms"][0]["txval"]
+            ),
+            (&json!("062026"), &json!(600.0)),
+            "{july}"
+        );
+        assert!(july.get("b2cs").is_none(), "{july}");
+        // June stays as filed and July pays the difference: 200 - 2000 + 100 + 300 at 5% interstate.
+        let line = |month: &str| {
+            let table = run(&format!("gst gstr3b --month {month}"));
+            let row = table["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["particulars"].as_str().unwrap().starts_with("(a)"))
+                .unwrap()
+                .clone();
+            (row["taxable_value"].clone(), row["igst"].clone())
+        };
+        assert_eq!(line("2026-06"), (json!("3500.00"), json!("150.00")));
+        assert_eq!(line("2026-07"), (json!("-1300.00"), json!("-70.00")));
+        // Once July is filed there is nothing left to correct.
+        run("gst filed --return gstr1 --month 2026-07 --arn AA3 --date 2026-08-11");
+        run("gst filed --return gstr3b --month 2026-07 --arn AA4 --date 2026-08-20");
+        let august = run("gst gstr1-file --month 2026-08");
+        assert!(
+            august.get("b2ba").is_none()
+                && august.get("b2b").is_none()
+                && august.get("b2csa").is_none(),
+            "{august}"
+        );
+        assert_eq!(line("2026-08"), (json!("0.00"), json!("0.00")));
+        desk.refused(
+            &[
+                "gst", "filed", "--return", "gstr1", "--month", "2026-10", "--arn", "X",
+            ],
+            1,
+            "next month first",
+        );
+        run("gst filed --return gstr1 --undo");
+        assert_eq!(run("gst filings")["rows"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_composition_dealer_pays_on_turnover() {
+        let desk = gst_company("composition");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("company update --registration Composition");
+        run("item create Wheat --unit Nos --hsn 100190 --gst-rate 5");
+        run("ledger create Corner --under \"Sundry Debtors\" --state Karnataka");
+        run("ledger create \"Turnover tax\" --under \"Indirect Expenses\"");
+        run("ledger create \"Main Bank\" --under \"Bank Accounts\"");
+        run("invoice create --kind sale --party Corner --number B1 --date 2026-06-05 --line \"Wheat;qty=1000;rate=100\"");
+        let form = run("gst cmp08 --from 2026-04-01 --to 2026-06-30 --rate 1");
+        assert_eq!(
+            (&form["rows"][0]["taxable_value"], &form["rows"][0]["cgst"]),
+            (&json!("100000.00"), &json!("500.00")),
+            "{form}"
+        );
+        let paid = run("gst pay-composition --from 2026-04-01 --to 2026-06-30 --rate 1 --expense \"Turnover tax\" --bank \"Main Bank\" --challan 9 --date 2026-07-18");
+        assert_eq!(paid["paid"], "1000.00");
+        desk.refused(
+            &[
+                "gst",
+                "pay-composition",
+                "--from",
+                "2026-04-01",
+                "--to",
+                "2026-06-30",
+                "--rate",
+                "1",
+                "--expense",
+                "Turnover tax",
+                "--bank",
+                "Main Bank",
+                "--challan",
+                "9",
+            ],
+            1,
+            "already pays",
+        );
+    }
+
+    #[test]
+    fn the_annual_return_adds_up_the_months() {
+        let desk = gst_company("annual");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("item create Wheat --unit Nos --hsn 100190 --gst-rate 5");
+        run("ledger create Corner --under \"Sundry Debtors\" --state Karnataka");
+        run("invoice create --kind sale --party \"Mumbai Co\" --number B1 --date 2026-06-05 --line \"Wheat;qty=10;rate=100\"");
+        run("invoice create --kind sale --party Corner --number B2 --date 2026-09-05 --line \"Wheat;qty=4;rate=100\"");
+        let form = run("gst gstr9 --year 2026");
+        let row = |start: &str| {
+            let rows = form["rows"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|r| r["particulars"].as_str().unwrap().starts_with(start))
+                .unwrap_or_else(|| panic!("{form}"));
+            (
+                row["taxable_value"].clone(),
+                row["igst"].clone(),
+                row["cgst"].clone(),
+            )
+        };
+        let three = |a: &str, b: &str, c: &str| (json!(a), json!(b), json!(c));
+        assert_eq!(row("4A"), three("400.00", "0.00", "10.00"));
+        assert_eq!(row("4B"), three("1000.00", "50.00", "0.00"));
+        assert_eq!(row("5N"), three("1400.00", "50.00", "10.00"));
+        let hsn = run("gst gstr9 --year 2026 --show hsn-out");
+        assert_eq!(hsn["rows"][0]["taxable_value"], "1400.00", "{hsn}");
+    }
+
+    #[test]
     fn each_cost_category_shares_the_whole_amount() {
         let desk = Desk::new("categories");
         desk.traders();

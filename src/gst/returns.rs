@@ -1,5 +1,10 @@
 //! GSTR-1 and GSTR-3B figures, tables and upload files.
-use super::{rates::*, supplies::Supply, GstLine, TaxTotals};
+use super::{
+    filing::{Listed, Return},
+    rates::*,
+    supplies::Supply,
+    GstLine, TaxTotals,
+};
 use crate::{
     reports::Period,
     tables::{Cell, ColumnKind::*, ReportTable, RowStyle},
@@ -16,7 +21,7 @@ pub struct Figures {
 }
 
 impl Figures {
-    fn add(&mut self, line: &GstLine, sign: i64) {
+    pub(super) fn add(&mut self, line: &GstLine, sign: i64) {
         self.taxable += line.taxable * sign;
         self.tax.igst += line.igst * sign;
         self.tax.cgst += line.cgst * sign;
@@ -140,6 +145,111 @@ fn items(supply: &Supply) -> Value {
         .collect()
 }
 
+type SmallKey<'a> = (&'a str, bool, i64);
+
+/// Small sales to consumers by state, whether interstate, and rate.
+pub(super) fn small_sales<'a>(
+    supplies: impl Iterator<Item = &'a Supply>,
+) -> BTreeMap<SmallKey<'a>, Figures> {
+    let mut small: BTreeMap<SmallKey<'a>, Figures> = BTreeMap::new();
+    for s in supplies.filter(|s| s.section() == Section::Consumer) {
+        for line in s.taxed() {
+            small
+                .entry((&s.pos, s.interstate, line.rate))
+                .or_default()
+                .add(line, s.sign);
+        }
+    }
+    small
+}
+
+pub(super) fn small_item(inter: bool, rate: i64, f: Figures) -> Value {
+    let mut row = json!({ "rt": percent(rate), "txval": rupees(f.taxable) });
+    if inter {
+        row["iamt"] = rupees(f.tax.igst);
+    } else {
+        row["camt"] = rupees(f.tax.cgst);
+        row["samt"] = rupees(f.tax.sgst);
+    }
+    row["csamt"] = rupees(f.tax.cess);
+    row
+}
+
+impl Supply {
+    /// The document as the portal lists it. Small sales are only listed by state.
+    pub(super) fn listed(&self) -> Option<Listed> {
+        self.taxed().next()?;
+        let row = |section: &str, party: &str, value: Value| {
+            Some(Listed {
+                section: section.into(),
+                party: party.into(),
+                value,
+            })
+        };
+        let invoice = || {
+            json!({
+                "inum": self.number,
+                "idt": portal_date(&self.date),
+                "val": rupees(self.total),
+                "itms": items(self),
+            })
+        };
+        let note = || {
+            json!({
+                "ntty": if self.sign < 0 { "C" } else { "D" },
+                "nt_num": self.number,
+                "nt_dt": portal_date(&self.date),
+                "val": rupees(self.total),
+                "pos": self.pos,
+                "itms": items(self),
+            })
+        };
+        let registered = |mut value: Value| {
+            value["pos"] = json!(self.pos);
+            value["rchrg"] = json!(if self.reverse_charge { "Y" } else { "N" });
+            value["inv_typ"] = json!(invoice_type(self));
+            value
+        };
+        let paid = self.tax().igst != 0;
+        match self.section() {
+            Section::Consumer => None,
+            Section::Registered => row("b2b", &self.gstin, registered(invoice())),
+            Section::RegisteredNote => row("cdnr", &self.gstin, registered(note())),
+            Section::LargeConsumer => row("b2cl", &self.pos, invoice()),
+            Section::Export => {
+                let mut value = invoice();
+                value["itms"] = self
+                    .by_rate(1)
+                    .iter()
+                    .map(|(rate, f)| {
+                        json!({
+                            "txval": rupees(f.taxable),
+                            "rt": percent(if paid { *rate } else { 0 }),
+                            "iamt": rupees(f.tax.igst),
+                            "csamt": rupees(f.tax.cess),
+                        })
+                    })
+                    .collect();
+                row("exp", if paid { "WPAY" } else { "WOPAY" }, value)
+            }
+            Section::ConsumerNote => {
+                let mut value = note();
+                value["typ"] = json!(match (self.abroad, paid) {
+                    (true, true) => "EXPWP",
+                    (true, false) => "EXPWOP",
+                    _ => "B2CL",
+                });
+                if self.abroad {
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("pos");
+                    }
+                }
+                row("cdnur", "", value)
+            }
+        }
+    }
+}
+
 fn invoice_type(supply: &Supply) -> &'static str {
     let kind = supply.registration.to_lowercase();
     if supply.sez() {
@@ -171,6 +281,9 @@ pub struct Gstr1 {
     supplies: Vec<Supply>,
     cancelled: Vec<(String, String)>,
     advances: super::AdvanceTax,
+    amendments: Vec<super::filing::Amendment>,
+    /// The file as it was filed.
+    filed: Option<Value>,
 }
 
 const TAX_COLUMNS: [(&str, crate::tables::ColumnKind); 5] = [
@@ -260,7 +373,8 @@ impl Gstr1 {
                 .or_default()
                 .push((tail.parse().unwrap_or(0), number.to_owned(), cancelled));
         };
-        for supply in &self.supplies {
+        // Bills of a filed month were counted there.
+        for supply in self.supplies.iter().filter(|s| s.date >= self.period.from) {
             let nature = match (supply.note, supply.sign) {
                 (false, _) => 1,
                 (true, 1) => 4,
@@ -356,6 +470,30 @@ impl Gstr1 {
             cells.extend(f.cells());
             table.push(cells);
         }
+        if !self.amendments.is_empty() {
+            let mut change = Figures::default();
+            for a in &self.amendments {
+                change.taxable += a.change.taxable;
+                change.tax.igst += a.change.tax.igst;
+                change.tax.cgst += a.change.tax.cgst;
+                change.tax.sgst += a.change.tax.sgst;
+                change.tax.cess += a.change.tax.cess;
+            }
+            all.taxable += change.taxable;
+            all.tax.igst += change.tax.igst;
+            all.tax.cgst += change.tax.cgst;
+            all.tax.sgst += change.tax.sgst;
+            all.tax.cess += change.tax.cess;
+            let mut cells = vec![
+                "9A, 9C, 10  Amendments, by the difference".into(),
+                self.amendments.len().into(),
+            ];
+            cells.extend(change.cells());
+            table.push(cells);
+        }
+        if self.filed.is_some() {
+            table.notes.push("This return is recorded as filed. These are today's figures; the file is the one that was filed, and changes since go into the next return.".into());
+        }
         let mut cells = vec!["Total".into(), self.supplies.len().into()];
         cells.extend(all.cells());
         table.push_styled(cells, RowStyle::Total, 0, None);
@@ -406,6 +544,49 @@ impl Gstr1 {
                 table.push_styled(cells, RowStyle::Normal, 0, Some(s.voucher));
             }
         }
+        table
+    }
+
+    /// Rows that correct earlier returns.
+    pub fn amendments_table(&self) -> ReportTable {
+        let mut columns = vec![
+            ("Section", Text),
+            ("Filed as", Text),
+            ("Now", Text),
+            ("Customer or state", Text),
+        ];
+        columns.extend(TAX_COLUMNS);
+        let mut table = self.table("GSTR-1 amendments", &columns);
+        for a in &self.amendments {
+            let value = &a.row.value;
+            let text = |names: [&str; 2]| {
+                names
+                    .iter()
+                    .find_map(|name| value[*name].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let mut cells = vec![
+                format!("{}a", a.row.section).to_uppercase().into(),
+                match value["omon"].as_str() {
+                    Some(month) => month.to_owned(),
+                    None => text(["oinum", "ont_num"]),
+                }
+                .into(),
+                text(["inum", "nt_num"]).into(),
+                if a.row.party.is_empty() {
+                    state_name(value["pos"].as_str().unwrap_or_default()).to_owned()
+                } else {
+                    a.row.party.clone()
+                }
+                .into(),
+            ];
+            cells.extend(a.change.cells());
+            table.push(cells);
+        }
+        table
+            .notes
+            .push("Amounts are the difference from what was filed. The file carries the full new amounts.".into());
         table
     }
 
@@ -467,6 +648,9 @@ impl Gstr1 {
 
     /// The return in the layout the GST portal's offline upload takes.
     pub fn portal_json(&self) -> Result<Value> {
+        if let Some(filed) = &self.filed {
+            return Ok(filed.clone());
+        }
         if !valid_gstin(&self.gstin) {
             return Err(Error::Validation(
                 "Enter the company's GSTIN before making this file".into(),
@@ -475,100 +659,20 @@ impl Gstr1 {
         let mut out = Map::new();
         out.insert("gstin".into(), json!(self.gstin));
         out.insert("fp".into(), json!(return_period(&self.period)));
-        let of = |section: Section| {
-            self.supplies
-                .iter()
-                .filter(move |s| s.section() == section && s.taxed().next().is_some())
-        };
-        let mut b2b: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for s in of(Section::Registered) {
-            b2b.entry(&s.gstin).or_default().push(json!({
-                "inum": s.number,
-                "idt": portal_date(&s.date),
-                "val": rupees(s.total),
-                "pos": s.pos,
-                "rchrg": if s.reverse_charge { "Y" } else { "N" },
-                "inv_typ": invoice_type(s),
-                "itms": items(s),
-            }));
-        }
-        let mut large: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for s in of(Section::LargeConsumer) {
-            large.entry(&s.pos).or_default().push(json!({
-                "inum": s.number,
-                "idt": portal_date(&s.date),
-                "val": rupees(s.total),
-                "itms": items(s),
-            }));
-        }
-        let mut exports: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for s in of(Section::Export) {
-            let paid = s.tax().igst != 0;
-            let lines: Vec<Value> = s
-                .by_rate(1)
-                .iter()
-                .map(|(rate, f)| {
-                    json!({
-                        "txval": rupees(f.taxable),
-                        "rt": percent(if paid { *rate } else { 0 }),
-                        "iamt": rupees(f.tax.igst),
-                        "csamt": rupees(f.tax.cess),
-                    })
-                })
-                .collect();
-            exports
-                .entry(if paid { "WPAY" } else { "WOPAY" })
+        let mut groups: BTreeMap<String, BTreeMap<String, Vec<Value>>> = BTreeMap::new();
+        for row in self.supplies.iter().filter_map(Supply::listed) {
+            groups
+                .entry(row.section)
                 .or_default()
-                .push(json!({
-                    "inum": s.number,
-                    "idt": portal_date(&s.date),
-                    "val": rupees(s.total),
-                    "itms": lines,
-                }));
+                .entry(row.party)
+                .or_default()
+                .push(row.value);
         }
-        let mut small: BTreeMap<(&str, bool, i64), Figures> = BTreeMap::new();
-        for s in of(Section::Consumer) {
-            for line in s.taxed() {
-                small
-                    .entry((&s.pos, s.interstate, line.rate))
-                    .or_default()
-                    .add(line, s.sign);
-            }
-        }
-        let note = |s: &Supply| {
-            json!({
-                "ntty": if s.sign < 0 { "C" } else { "D" },
-                "nt_num": s.number,
-                "nt_dt": portal_date(&s.date),
-                "val": rupees(s.total),
-                "pos": s.pos,
-                "itms": items(s),
-            })
-        };
-        let mut registered: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for s in of(Section::RegisteredNote) {
-            let mut value = note(s);
-            value["rchrg"] = json!(if s.reverse_charge { "Y" } else { "N" });
-            value["inv_typ"] = json!(invoice_type(s));
-            registered.entry(&s.gstin).or_default().push(value);
-        }
-        let consumer: Vec<Value> = of(Section::ConsumerNote)
-            .map(|s| {
-                let mut value = note(s);
-                value["typ"] = json!(match (s.abroad, s.tax().igst != 0) {
-                    (true, true) => "EXPWP",
-                    (true, false) => "EXPWOP",
-                    _ => "B2CL",
-                });
-                if s.abroad {
-                    if let Some(object) = value.as_object_mut() {
-                        object.remove("pos");
-                    }
-                }
-                value
-            })
-            .collect();
-        let grouped = |key: &str, list: &str, map: BTreeMap<&str, Vec<Value>>| -> Vec<Value> {
+        let mut take = |section: &str| groups.remove(section).unwrap_or_default();
+        let (b2b, large, exports) = (take("b2b"), take("b2cl"), take("exp"));
+        let (registered, consumer) = (take("cdnr"), take("cdnur"));
+        let small = small_sales(self.supplies.iter().filter(|s| s.date >= self.period.from));
+        let grouped = |key: &str, list: &str, map: BTreeMap<String, Vec<Value>>| -> Vec<Value> {
             map.into_iter()
                 .map(|(name, rows)| json!({ key: name, list: rows }))
                 .collect()
@@ -586,27 +690,18 @@ impl Gstr1 {
                 .into_iter()
                 .filter(|(_, f)| !f.is_zero())
                 .map(|((pos, inter, rate), f)| {
-                    let mut row = json!({
-                        "sply_ty": if inter { "INTER" } else { "INTRA" },
-                        "rt": percent(rate),
-                        "typ": "OE",
-                        "pos": pos,
-                        "txval": rupees(f.taxable),
-                    });
-                    if inter {
-                        row["iamt"] = rupees(f.tax.igst);
-                    } else {
-                        row["camt"] = rupees(f.tax.cgst);
-                        row["samt"] = rupees(f.tax.sgst);
-                    }
-                    row["csamt"] = rupees(f.tax.cess);
+                    let mut row = small_item(inter, rate, f);
+                    row["sply_ty"] = json!(if inter { "INTER" } else { "INTRA" });
+                    row["typ"] = json!("OE");
+                    row["pos"] = json!(pos);
                     row
                 })
                 .collect(),
         );
         section("cdnr", grouped("ctin", "nt", registered));
-        section("cdnur", consumer);
+        section("cdnur", consumer.into_values().flatten().collect());
         section("exp", grouped("exp_typ", "inv", exports));
+        out.extend(super::filing::amended_sections(&self.amendments));
         let untaxed: Vec<Value> = self
             .untaxed()
             .into_iter()
@@ -758,6 +853,10 @@ pub struct Gstr3b {
     pub changes: super::CreditChanges,
     /// The business may not claim credit for its purchases.
     without_credit: bool,
+    /// These are the figures recorded as filed.
+    pub filed: bool,
+    /// Changes to bills of filed months are included.
+    pub corrected: bool,
 }
 
 fn plus(total: &mut TaxTotals, line: &GstLine, sign: i64) {
@@ -835,6 +934,81 @@ pub fn set_off(due: TaxTotals, credit: TaxTotals) -> Payment {
 }
 
 impl Gstr3b {
+    /// Every figure that is reported for the month itself.
+    fn amounts(&mut self) -> Vec<&mut i64> {
+        let mut all = vec![&mut self.untaxed, &mut self.outside];
+        for f in [&mut self.taxed, &mut self.zero_rated, &mut self.reverse] {
+            all.push(&mut f.taxable);
+            all.extend([
+                &mut f.tax.igst,
+                &mut f.tax.cgst,
+                &mut f.tax.sgst,
+                &mut f.tax.cess,
+            ]);
+        }
+        for t in [
+            &mut self.import_goods,
+            &mut self.import_services,
+            &mut self.reverse_credit,
+            &mut self.credit,
+            &mut self.blocked,
+            &mut self.changes.rules,
+            &mut self.changes.other,
+            &mut self.changes.reclaimed,
+        ] {
+            all.extend([&mut t.igst, &mut t.cgst, &mut t.sgst, &mut t.cess]);
+        }
+        all.extend(self.inward.iter_mut().flatten());
+        all
+    }
+
+    pub(super) fn combine(&mut self, other: &Self, sign: i64) {
+        let mut other = other.clone();
+        for (own, more) in self.amounts().into_iter().zip(other.amounts()) {
+            *own += *more * sign;
+        }
+        for (own, more) in self.interstate.iter_mut().zip(&other.interstate) {
+            for (state, (value, tax)) in more {
+                let slot = own.entry(state.clone()).or_default();
+                slot.0 += value * sign;
+                slot.1 += tax * sign;
+            }
+            own.retain(|_, sums| *sums != (0, 0));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        let mut own = self.clone();
+        own.amounts().iter().all(|amount| **amount == 0)
+            && self.interstate.iter().all(BTreeMap::is_empty)
+    }
+
+    /// What to keep of a filed return.
+    pub(super) fn saved(&self) -> Value {
+        let mut own = self.clone();
+        let amounts: Vec<i64> = own.amounts().iter().map(|amount| **amount).collect();
+        json!({ "amounts": amounts, "interstate": self.interstate })
+    }
+
+    pub(super) fn restored(value: &Value) -> Self {
+        let mut own = Self::default();
+        let amounts = value["amounts"].as_array().cloned().unwrap_or_default();
+        for (slot, amount) in own.amounts().into_iter().zip(&amounts) {
+            *slot = amount.as_i64().unwrap_or(0);
+        }
+        for (states, saved) in own.interstate.iter_mut().zip(
+            value["interstate"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice),
+        ) {
+            for (state, sums) in saved.as_object().into_iter().flatten() {
+                let sum = |index: usize| sums[index].as_i64().unwrap_or(0);
+                states.insert(state.clone(), (sum(0), sum(1)));
+            }
+        }
+        own
+    }
+
     fn add_advances(&mut self, tax: &super::AdvanceTax) {
         for (rows, sign) in [(&tax.received, 1), (&tax.adjusted, -1)] {
             let f = super::AdvanceTax::sum(rows);
@@ -1107,6 +1281,16 @@ impl Gstr3b {
         ] {
             row(&mut table, text, None, Some(tax));
         }
+        if self.filed {
+            table
+                .notes
+                .push("This return is recorded as filed and shows what was filed.".into());
+        }
+        if self.corrected {
+            table
+                .notes
+                .push("Changes to bills of filed months are included.".into());
+        }
         table.notes.push(
             "Credit brought forward starts with the opening balances of the input tax ledgers and follows every month since. Give credit back with gst reverse-credit. Check the credit against the portal's credit ledger and GSTR-2B.".into(),
         );
@@ -1195,6 +1379,8 @@ impl Store {
     pub fn gstr1(&self, company: i64, period: &Period) -> Result<Gstr1> {
         let mut supplies = self.gst_supplies(company, &period.from, &period.to)?;
         supplies.retain(|s| s.outward);
+        let changes = self.gst_amendments(company, period)?;
+        supplies.extend(changes.late);
         let mut stmt = self.conn.prepare_cached(
             "SELECT voucher_type, reference FROM cancelled_vouchers
              WHERE company_id = ?1 AND date BETWEEN ?2 AND ?3 AND reference != ''",
@@ -1211,6 +1397,8 @@ impl Store {
             supplies,
             cancelled,
             advances: self.advance_tax(company, period)?,
+            amendments: changes.rows,
+            filed: self.filed_contents(company, Return::Gstr1, period)?,
         })
     }
 
@@ -1231,6 +1419,7 @@ impl Store {
             [company],
             |r| r.get(0),
         )?;
+        let filed = self.filed_summaries(company)?;
         r.brought = self.opening_tax_credit(company, &period.from)?;
         if let Some(start) = start.filter(|start| *start < period.from) {
             let mut months: BTreeMap<String, Vec<Supply>> = BTreeMap::new();
@@ -1250,11 +1439,26 @@ impl Store {
                 let mut month = Gstr3b {
                     brought: r.brought,
                     excess_notes: r.excess_notes,
+                    without_credit: r.without_credit,
                     ..Default::default()
                 };
-                month.changes =
-                    self.credit_changes(company, &format!("{name}-01"), &format!("{name}-31"))?;
                 let whole = whole_month(name)?;
+                // A filed month counts as it was filed.
+                if let Some((_, said)) = filed.iter().find(|(p, _)| *p == whole) {
+                    month.combine(said, 1);
+                    let (payment, excess) = month.settle();
+                    r.brought = payment.carried_forward;
+                    r.excess_notes = excess;
+                    continue;
+                }
+                if let Some(changes) = self.summary_changes(company, &whole, &filed)? {
+                    month.combine(&changes, 1);
+                }
+                let mut own = Gstr3b {
+                    changes: self.credit_changes(company, &whole.from, &whole.to)?,
+                    ..Default::default()
+                };
+                month.combine(&std::mem::take(&mut own), 1);
                 month.add_advances(&self.advance_tax(company, &whole)?);
                 month.add_supplies(supplies);
                 let (payment, excess) = month.settle();
@@ -1262,10 +1466,32 @@ impl Store {
                 r.excess_notes = excess;
             }
         }
-        r.changes = self.credit_changes(company, &period.from, &period.to)?;
-        r.add_advances(&self.advance_tax(company, period)?);
-        r.add_supplies(&self.gst_supplies(company, &period.from, &period.to)?);
+        if let Some((_, said)) = filed.iter().find(|(p, _)| p == period) {
+            r.combine(said, 1);
+            r.filed = true;
+            return Ok(r);
+        }
+        r.combine(&self.month_figures(company, period)?, 1);
+        if let Some(changes) = self.summary_changes(company, period, &filed)? {
+            r.corrected = !changes.is_empty();
+            r.combine(&changes, 1);
+        }
         Ok(r)
+    }
+
+    /// The figures of a period by today's books, before credit from other months.
+    pub(super) fn month_figures(&self, company: i64, period: &Period) -> Result<Gstr3b> {
+        let mut month = Gstr3b {
+            without_credit: self
+                .company_profile(company)?
+                .registration_type
+                .eq_ignore_ascii_case("composition"),
+            changes: self.credit_changes(company, &period.from, &period.to)?,
+            ..Default::default()
+        };
+        month.add_advances(&self.advance_tax(company, period)?);
+        month.add_supplies(&self.gst_supplies(company, &period.from, &period.to)?);
+        Ok(month)
     }
 
     /// Credit in the input tax ledgers when the books were opened.

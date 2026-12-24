@@ -161,6 +161,16 @@ impl Store {
         number: &str,
     ) -> Result<(i64, i64)> {
         let date = parse_date(date)?.to_string();
+        if self
+            .company_profile(company)?
+            .registration_type
+            .eq_ignore_ascii_case("composition")
+        {
+            return Err(Error::Validation(
+                "Without input credit this tax is a cost. gst pay-composition enters it when it is paid"
+                    .into(),
+            ));
+        }
         let due = self.reverse_charge_due(company, period)?;
         let mut totals = [0_i64; 4];
         for row in &due {
