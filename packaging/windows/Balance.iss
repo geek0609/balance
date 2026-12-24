@@ -25,6 +25,7 @@ MinVersion=10.0
 CloseApplications=yes
 CloseApplicationsFilter=balance.exe,WinSparkle.dll
 RestartApplications=no
+SetupIconFile=..\..\assets\balance.ico
 UninstallDisplayIcon={app}\balance.exe
 OutputBaseFilename=balance-{#Version}-windows-x64-setup
 Compression=lzma2/max
