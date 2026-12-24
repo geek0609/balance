@@ -80,7 +80,7 @@ fn spawn(work: impl FnOnce(Sender<Event>, Arc<AtomicBool>) + Send + 'static, tex
 }
 
 fn copy(
-    database: &std::path::Path,
+    (database, user): (&std::path::Path, Option<balance::access::User>),
     read: impl FnOnce(&mut dyn FnMut(&str, f32) -> bool) -> balance::Result<TallyData>,
     options: MigrationOptions,
     sender: &Sender<Event>,
@@ -91,6 +91,7 @@ fn copy(
         !stop.load(Ordering::Relaxed)
     })?;
     let mut store = Store::open_existing(database)?;
+    store.resume(user);
     store.migrate_from_tally(&data, &options, &mut |Progress { stage, done, total }| {
         let part = done as f32 / total.max(1) as f32;
         let start = match stage {
@@ -312,11 +313,12 @@ impl App {
                 source: format!("{company} on {}:{}", link.host, link.port),
             };
             let database = self.database_path.clone();
+            let user = self.store.signed_in();
             screen.error.clear();
             screen.job = Some(spawn(
                 move |sender, stop| {
                     let result = copy(
-                        &database,
+                        (&database, user),
                         |progress| link.read_company(&company, &from, &to, progress),
                         options,
                         &sender,
@@ -386,6 +388,7 @@ impl App {
                 source: names.join(", "),
             };
             let database = self.database_path.clone();
+            let user = self.store.signed_in();
             screen.error.clear();
             screen.job = Some(spawn(
                 move |sender, stop| {
@@ -405,7 +408,7 @@ impl App {
                         }
                         Ok(data)
                     };
-                    let result = copy(&database, read, options, &sender, &stop);
+                    let result = copy((&database, user), read, options, &sender, &stop);
                     let _ = sender.send(Event::Finished(result.map_err(|e| e.to_string())));
                 },
                 "Reading files",

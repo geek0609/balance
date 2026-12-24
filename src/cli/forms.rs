@@ -36,6 +36,7 @@ pub enum Input {
     Flag,
     Choice(&'static [&'static str]),
     File,
+    Secret,
     Name(Source),
     /// Rows of a name and an amount or quantity.
     Pairs(Source, &'static str),
@@ -113,6 +114,7 @@ fn input(command: &Command, arg: &super::Arg) -> Input {
         Kind::Flag => Input::Flag,
         Kind::Choice(options) => Input::Choice(options),
         Kind::File => Input::File,
+        Kind::Secret => Input::Secret,
         Kind::Name => Input::Name(source(command.name, arg.name)),
         // The help shows an example such as "Item; qty=10; rate=50".
         Kind::Fields => Input::Rows(

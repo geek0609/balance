@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod admin;
 mod books;
 mod documents;
 pub mod forms;
@@ -40,6 +41,8 @@ pub(crate) enum Kind {
     File,
     /// A name or numeric id.
     Name,
+    /// A password, hidden on screen.
+    Secret,
     /// Structured text: "value; key=value; ...", or a JSON object.
     Fields,
 }
@@ -55,6 +58,7 @@ impl Kind {
             Self::Choice(_) => "choice",
             Self::File => "file",
             Self::Name => "name or id",
+            Self::Secret => "password",
             Self::Fields => "fields",
         }
     }
@@ -143,6 +147,10 @@ impl Context<'_> {
     /// The text when the argument was given at all, even to blank it.
     pub fn given(&self, name: &str) -> Option<&str> {
         self.values.get(name).and_then(Value::as_str).map(str::trim)
+    }
+    /// The text with any spaces around it.
+    pub fn given_exactly(&self, name: &str) -> Option<&str> {
+        self.values.get(name).and_then(Value::as_str)
     }
     pub fn flag(&self, name: &str) -> bool {
         self.values.get(name) == Some(&Value::Bool(true))
@@ -293,6 +301,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         reporting::COMMANDS,
         gst::COMMANDS,
         tally::COMMANDS,
+        admin::COMMANDS,
     ]
     .into_iter()
     .flatten()
@@ -327,6 +336,7 @@ impl From<Error> for Failure {
 struct Globals {
     database: Option<PathBuf>,
     company: Option<String>,
+    user: Option<String>,
     format: Option<String>,
     output: Option<PathBuf>,
     dry_run: bool,
@@ -409,6 +419,19 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
     } else {
         Store::open(&database)?
     };
+    if store.needs_sign_in()? {
+        let user = globals
+            .user
+            .clone()
+            .or_else(|| std::env::var("BALANCE_USER").ok());
+        let (Some(user), Ok(password)) = (user, std::env::var("BALANCE_PASSWORD")) else {
+            return Err(Failure {
+                message: "These books need a user. Set BALANCE_USER and BALANCE_PASSWORD".into(),
+                code: 1,
+            });
+        };
+        store.sign_in(&user, &password)?;
+    }
     let output = if command.writes && globals.dry_run {
         let mut output = rehearse(&store, |copy| {
             run_command(command, values, copy, &database, globals)
@@ -464,6 +487,7 @@ fn rehearse<T>(
     )));
     store.backup_to(&scratch.0)?;
     let mut copy = Store::open_existing(&scratch.0)?;
+    copy.resume(store.signed_in());
     let result = work(&mut copy);
     drop(copy);
     result
@@ -500,6 +524,7 @@ fn take_globals(
         match name {
             "--database" => globals.database = Some(value()?.into()),
             "--company" => globals.company = Some(value()?),
+            "--as-user" => globals.user = Some(value()?),
             "--output" => globals.output = Some(value()?.into()),
             "--format" => {
                 let format = value()?;
@@ -739,6 +764,9 @@ fn overview() -> String {
 
 const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
     --company NAME     Company name or id. Not needed when there is only one, or set BALANCE_COMPANY\n  \
+    --as-user NAME     Who is working, when the books have users, or set BALANCE_USER. The
+                       password is read from BALANCE_PASSWORD
+  \
     --database PATH    Another database file, or set BALANCE_DATABASE\n  \
     --format FORMAT    table, json, csv, html or xlsx. Default: table in a terminal, json otherwise\n  \
     --output FILE      Save the result to a new file\n  \
@@ -818,7 +846,7 @@ fn catalogue() -> Value {
                 option
             }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "global_options": ["company", "database", "format", "output", "dry-run"],
+        "global_options": ["company", "as-user", "database", "format", "output", "dry-run"],
     })
 }
 

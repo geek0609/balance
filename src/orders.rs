@@ -1492,6 +1492,7 @@ mod tests {
                 },
             )
             .unwrap();
+        crate::access::pause_recording(&store.conn).unwrap();
         store
             .conn
             .execute_batch(
@@ -1677,6 +1678,7 @@ mod tests {
                 },
             )
             .unwrap();
+        crate::access::pause_recording(&store.conn).unwrap();
         store
             .conn
             .execute_batch(

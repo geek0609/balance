@@ -339,6 +339,14 @@ pub(crate) const NAV: &[NavSection] = &[
                 "Everything the command line can do, as forms",
                 "action command cli form other more create list",
             ),
+            nav(
+                Page::Access,
+                "🔑",
+                "Users & audit log",
+                "Users and audit log",
+                "Who can open the books, what they may do, and every change made",
+                "user role password permission security audit trail edit log",
+            ),
         ],
     },
 ];
@@ -380,6 +388,14 @@ const SHORTCUTS: &[(&str, &str, Action)] = &[
     ("F8", "Sales", Action::Invoice(InvoiceKind::Sale)),
     ("F9", "Purchase", Action::Invoice(InvoiceKind::Purchase)),
 ];
+
+/// The form shown until someone signs in.
+#[derive(Default)]
+pub(crate) struct SignIn {
+    name: String,
+    password: String,
+    error: String,
+}
 
 struct GoTo {
     query: String,
@@ -542,6 +558,9 @@ fn truncate(text: &str, max: usize) -> String {
 impl App {
     pub(crate) fn shell_update(&mut self, ctx: &egui::Context) {
         let p = theme::palette(ctx);
+        if self.store.needs_sign_in().unwrap_or(true) {
+            return self.sign_in_screen(ctx, &p);
+        }
         self.handle_shortcuts(ctx);
         self.sidebar(ctx, &p);
         self.status_bar(ctx, &p);
@@ -565,6 +584,69 @@ impl App {
                     });
             });
         self.go_to_palette(ctx, &p);
+    }
+
+    fn sign_in_screen(&mut self, ctx: &egui::Context, p: &Palette) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.24);
+                    ui.set_max_width(360.0);
+                    theme::card(ui, |ui| {
+                        ui.label(
+                            RichText::new("Sign in to Balance")
+                                .font(theme::semibold(22.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(10.0);
+                        let width = ui.available_width();
+                        let name = ui.add(
+                            egui::TextEdit::singleline(&mut self.sign_in.name)
+                                .hint_text("Name")
+                                .desired_width(width),
+                        );
+                        let password = ui.add(
+                            egui::TextEdit::singleline(&mut self.sign_in.password)
+                                .hint_text("Password")
+                                .password(true)
+                                .desired_width(width),
+                        );
+                        if self.sign_in.name.is_empty() && ui.memory(|m| m.focused().is_none()) {
+                            name.request_focus();
+                        }
+                        let enter =
+                            password.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.add_space(8.0);
+                        if theme::primary_button(ui, "Sign in").clicked() || enter {
+                            let password = std::mem::take(&mut self.sign_in.password);
+                            match self.store.sign_in(&self.sign_in.name, &password) {
+                                Ok(_) => self.sign_in = SignIn::default(),
+                                Err(error) => self.sign_in.error = error.to_string(),
+                            }
+                        }
+                        if !self.sign_in.error.is_empty() {
+                            ui.colored_label(p.danger, &self.sign_in.error);
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Forget what is on screen before someone else signs in.
+    fn sign_out(&mut self) {
+        if self.has_unsaved_edits() {
+            self.message = "Save or discard the current edits before signing out.".into();
+            return;
+        }
+        if let Err(error) = self.store.sign_out() {
+            return self.failure(error);
+        }
+        self.company = None;
+        self.reset_company_forms();
+        self.message.clear();
+        self.shell.dashboard = None;
+        self.page = Page::Home;
     }
 
     pub(crate) fn navigate(&mut self, page: Page) {
@@ -1059,6 +1141,13 @@ impl App {
                         {
                             self.run(ctx, Action::ToggleTheme);
                         }
+                        if let Some(user) = self.store.signed_in() {
+                            if ui.button("Sign out").clicked() {
+                                self.sign_out();
+                            }
+                            ui.label(RichText::new(&user.name).color(p.text_muted))
+                                .on_hover_text(user.role.as_str());
+                        }
                         #[cfg(all(windows, target_arch = "x86_64", feature = "windows-updater"))]
                         self.updates.show(ui);
                         if let Some(company) = self.company {
@@ -1179,7 +1268,7 @@ impl App {
             Page::Invoice => self.invoice_page(ui, company),
             Page::Orders => self.orders_page(ui, company),
             Page::Import => self.import_page(ui, company),
-            Page::Reports | Page::Gst | Page::BankStatements | Page::Actions => {
+            Page::Reports | Page::Gst | Page::BankStatements | Page::Actions | Page::Access => {
                 self.desk_page(ui, company)
             }
             Page::CostCentres => self.cost_page(ui, company),
@@ -2127,7 +2216,7 @@ mod tests {
         pages.sort_by_key(|p| format!("{p:?}"));
         pages.dedup();
         assert_eq!(pages.len(), total);
-        assert_eq!(total, 32);
+        assert_eq!(total, 33);
     }
 
     #[test]

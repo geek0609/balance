@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::{collections::HashMap, path::Path, str::FromStr};
 use thiserror::Error;
+pub mod access;
 pub mod actual_cost;
 pub mod advances;
 pub mod bank_statements;
@@ -72,7 +73,7 @@ pub mod taxes;
 pub mod terms;
 pub mod valuation;
 
-const SCHEMA_VERSION: i64 = 110;
+const SCHEMA_VERSION: i64 = 111;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -89,6 +90,11 @@ impl From<rusqlite::Error> for Error {
             {
                 return Self::Validation(message.clone());
             }
+        }
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) {
+            return Self::Validation(
+                "Your role does not allow this, or you are not signed in".into(),
+            );
         }
         Self::Database(error)
     }
@@ -295,6 +301,7 @@ pub fn format_amount(value: i64) -> String {
 
 pub struct Store {
     conn: Connection,
+    session: access::Session,
 }
 fn snapshot_to(conn: &Connection, destination: &Path) -> Result<()> {
     if !destination.is_absolute() {
@@ -349,7 +356,7 @@ fn check_database_signature(conn: &Connection) -> Result<()> {
 }
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_connection(Connection::open(path)?)
+        Self::from_connection(Connection::open(path)?)?.lock_for_users()
     }
     pub fn memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
@@ -367,12 +374,12 @@ impl Store {
         )?;
         conn.execute_batch("PRAGMA trusted_schema = OFF;")?;
         check_database_signature(&conn)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn)?.lock_for_users()
     }
     /// Create a consistent snapshot at a new path. Existing files are never
     /// intentionally overwritten; on failure, an incomplete file may remain.
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> Result<()> {
-        snapshot_to(&self.conn, destination.as_ref())
+        self.copying(|conn| snapshot_to(conn, destination.as_ref()))
     }
     /// Restore into a new file; the running database and source are never replaced.
     /// The resulting copy is checked and upgraded to the current schema.
@@ -555,6 +562,7 @@ impl Store {
         .chain(details::TABLES)
         .chain(gst::TABLES)
         .chain(migration::TABLES)
+        .chain(access::TABLES)
         {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -590,6 +598,8 @@ impl Store {
     }
     fn from_connection(mut conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let session = access::Session::default();
+        access::connect(&conn, &session)?;
         conn.set_prepared_statement_cache_capacity(512);
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
@@ -598,6 +608,9 @@ impl Store {
             ));
         }
         let tx = conn.transaction()?;
+        if (1..SCHEMA_VERSION).contains(&version) {
+            access::pause_recording(&tx)?;
+        }
         if version == 0 {
             tx.execute_batch("
             CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
@@ -1168,6 +1181,7 @@ impl Store {
                 (108, details::migrate),
                 (109, gst::migrate),
                 (110, migration::migrate),
+                (111, access::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1177,9 +1191,10 @@ impl Store {
                     tx.pragma_update(None, "user_version", target)?;
                 }
             }
+            access::record_changes(&tx)?;
             tx.commit()?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, session })
     }
     pub fn create_company(&self, name: &str) -> Result<i64> {
         let name = required(name, "Company name")?;

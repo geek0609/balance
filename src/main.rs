@@ -101,6 +101,7 @@ enum Page {
     Gst,
     BankStatements,
     Actions,
+    Access,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InvoiceSource {
@@ -110,6 +111,7 @@ enum InvoiceSource {
 
 struct App {
     store: Store,
+    sign_in: shell::SignIn,
     desks: std::collections::HashMap<Page, desk_ui::Desk>,
     shell: shell::Shell,
     opening_bill: opening_bill_ui::OpeningBillForm,
@@ -471,6 +473,7 @@ impl App {
     fn new(store: Store, database_path: std::path::PathBuf) -> Self {
         Self {
             desks: Default::default(),
+            sign_in: Default::default(),
             store,
             shell: shell::Shell::default(),
             opening_bill: opening_bill_ui::OpeningBillForm::default(),

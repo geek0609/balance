@@ -434,6 +434,7 @@ mod tests {
                 "On site",
             )
             .unwrap();
+        crate::access::pause_recording(&store.conn).unwrap();
         store
             .conn
             .execute_batch(

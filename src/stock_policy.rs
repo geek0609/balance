@@ -224,6 +224,7 @@ mod tests {
                 "Opening receipt",
             )
             .unwrap();
+        crate::access::pause_recording(&store.conn).unwrap();
         store
             .conn
             .execute_batch(

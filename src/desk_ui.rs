@@ -103,6 +103,25 @@ const BANK: Menu = &[(
     ],
 )];
 
+const ACCESS: Menu = &[
+    (
+        "Users",
+        &[
+            ("user list", "Users and roles"),
+            ("user create", "Add a user"),
+            ("user update", "Change a role"),
+            ("user password", "Set a password"),
+        ],
+    ),
+    (
+        "Audit log",
+        &[
+            ("audit list", "Changes"),
+            ("audit verify", "Check for tampering"),
+        ],
+    ),
+];
+
 enum Draft {
     Text(String),
     Flag(bool),
@@ -232,7 +251,7 @@ fn label(name: &str) -> String {
 
 /// The name of a command on screen.
 fn title(command: &str) -> String {
-    [REPORTS, GST, BANK]
+    [REPORTS, GST, BANK, ACCESS]
         .into_iter()
         .flatten()
         .flat_map(|(_, items)| *items)
@@ -432,6 +451,7 @@ impl App {
         let menu = match page {
             Page::Gst => GST,
             Page::BankStatements => BANK,
+            Page::Access => ACCESS,
             Page::Actions => &[],
             _ => REPORTS,
         };
@@ -688,6 +708,7 @@ impl App {
                                 let response = ui.add(
                                     egui::TextEdit::singleline(text)
                                         .id(id)
+                                        .password(field.input == Input::Secret)
                                         .hint_text(hint)
                                         .desired_width(184.0),
                                 );
@@ -992,7 +1013,7 @@ mod tests {
     #[test]
     fn menus_name_commands_that_exist() {
         let known: Vec<&str> = forms::forms().iter().map(|form| form.name).collect();
-        for (_, items) in [REPORTS, GST, BANK].into_iter().flatten() {
+        for (_, items) in [REPORTS, GST, BANK, ACCESS].into_iter().flatten() {
             for (name, _) in *items {
                 assert!(known.contains(name), "{name}");
             }
