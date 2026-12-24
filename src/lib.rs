@@ -20,9 +20,11 @@ pub mod company;
 pub mod contacts;
 pub mod costs;
 pub mod currencies;
+pub mod details;
 pub mod documents;
 pub mod exchange;
 pub mod grouped_reports;
+pub mod gst;
 pub mod inventory;
 pub mod invoice_credit_allocations;
 pub mod invoice_credits;
@@ -34,6 +36,7 @@ pub mod invoice_reversals;
 pub mod invoice_stock_links;
 pub mod ledgers;
 pub mod manufacturing;
+pub mod migration;
 pub mod opening;
 pub mod opening_bills;
 mod order_lots;
@@ -59,12 +62,14 @@ pub mod stock_returns;
 pub mod stock_sales;
 pub mod stock_transit;
 pub mod stock_units;
+pub mod tables;
+pub mod tally_link;
 pub mod tax_profiles;
 pub mod taxes;
 pub mod terms;
 pub mod valuation;
 
-const SCHEMA_VERSION: i64 = 107;
+const SCHEMA_VERSION: i64 = 110;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -85,6 +90,7 @@ impl From<rusqlite::Error> for Error {
         Self::Database(error)
     }
 }
+pub use migration::TallyData;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A voucher classification. Tax and stock effects are not inferred from it.
@@ -305,7 +311,7 @@ fn snapshot_to(conn: &Connection, destination: &Path) -> Result<()> {
     Ok(())
 }
 fn check_database_integrity(conn: &Connection) -> Result<()> {
-    let mut check = conn.prepare("PRAGMA quick_check")?;
+    let mut check = conn.prepare_cached("PRAGMA quick_check")?;
     let mut ok = false;
     for row in check.query_map([], |r| r.get::<_, String>(0))? {
         if row? != "ok" {
@@ -318,7 +324,7 @@ fn check_database_integrity(conn: &Connection) -> Result<()> {
             "Database integrity check returned no result".into(),
         ));
     }
-    let mut foreign_keys = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut foreign_keys = conn.prepare_cached("PRAGMA foreign_key_check")?;
     if foreign_keys.exists([])? {
         return Err(Error::Validation("Database has broken references".into()));
     }
@@ -331,10 +337,10 @@ fn check_database_signature(conn: &Connection) -> Result<()> {
             "Database has an unsupported version".into(),
         ));
     }
-    conn.prepare("SELECT id, name FROM companies LIMIT 0")?;
-    conn.prepare("SELECT id, company_id, name, category FROM ledgers LIMIT 0")?;
-    conn.prepare("SELECT id, company_id, date, narration FROM vouchers LIMIT 0")?;
-    conn.prepare("SELECT voucher_id, ledger_id, amount FROM postings LIMIT 0")?;
+    conn.prepare_cached("SELECT id, name FROM companies LIMIT 0")?;
+    conn.prepare_cached("SELECT id, company_id, name, category FROM ledgers LIMIT 0")?;
+    conn.prepare_cached("SELECT id, company_id, date, narration FROM vouchers LIMIT 0")?;
+    conn.prepare_cached("SELECT voucher_id, ledger_id, amount FROM postings LIMIT 0")?;
     Ok(())
 }
 impl Store {
@@ -540,7 +546,12 @@ impl Store {
             "invoice_refund_credits",
             "invoice_credit_refunds",
             "invoice_credit_allocations",
-        ] {
+        ]
+        .iter()
+        .chain(details::TABLES)
+        .chain(gst::TABLES)
+        .chain(migration::TABLES)
+        {
             let exists: bool = store.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
                 [table],
@@ -552,29 +563,30 @@ impl Store {
                 )));
             }
         }
+        store.conn.prepare_cached(
+            "SELECT id, fulfilled, preclosed FROM order_line_availability LIMIT 0",
+        )?;
+        store.conn.prepare_cached(
+            "SELECT quantity, closed_on, reopened_on FROM order_line_closures LIMIT 0",
+        )?;
         store
             .conn
-            .prepare("SELECT id, fulfilled, preclosed FROM order_line_availability LIMIT 0")?;
+            .prepare_cached("SELECT company_id, order_id, item_id, remaining FROM stock_reservation_balances LIMIT 0")?;
         store
             .conn
-            .prepare("SELECT quantity, closed_on, reopened_on FROM order_line_closures LIMIT 0")?;
+            .prepare_cached("SELECT company_id, item_id, location_id, quantity FROM stock_transfer_location_movements LIMIT 0")?;
         store
             .conn
-            .prepare("SELECT company_id, order_id, item_id, remaining FROM stock_reservation_balances LIMIT 0")?;
+            .prepare_cached("SELECT item_id, location_id, batch_id, date, quantity FROM warehouse_stock_movements LIMIT 0")?;
         store
             .conn
-            .prepare("SELECT company_id, item_id, location_id, quantity FROM stock_transfer_location_movements LIMIT 0")?;
-        store
-            .conn
-            .prepare("SELECT item_id, location_id, batch_id, date, quantity FROM warehouse_stock_movements LIMIT 0")?;
-        store
-            .conn
-            .prepare("SELECT credit_id, voucher_id, amount, reversal_date FROM bill_note_refund_history LIMIT 0")?;
-        store.conn.prepare("SELECT allocation_id, voucher_id, reversal_voucher_id FROM invoice_stock_return_history LIMIT 0")?;
+            .prepare_cached("SELECT credit_id, voucher_id, amount, reversal_date FROM bill_note_refund_history LIMIT 0")?;
+        store.conn.prepare_cached("SELECT allocation_id, voucher_id, reversal_voucher_id FROM invoice_stock_return_history LIMIT 0")?;
         Ok(())
     }
     fn from_connection(mut conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.set_prepared_statement_cache_capacity(512);
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(Error::Validation(
@@ -606,7 +618,7 @@ impl Store {
             tx.execute_batch("CREATE TABLE account_groups(id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), name TEXT NOT NULL, category TEXT NOT NULL, parent_id INTEGER REFERENCES account_groups(id), UNIQUE(company_id, name));
                 ALTER TABLE ledgers ADD COLUMN group_id INTEGER REFERENCES account_groups(id);")?;
             let companies = {
-                let mut stmt = tx.prepare("SELECT id FROM companies")?;
+                let mut stmt = tx.prepare_cached("SELECT id FROM companies")?;
                 let values = stmt
                     .query_map([], |r| r.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1146,6 +1158,23 @@ impl Store {
             }
             tx.commit()?;
         }
+        if version < SCHEMA_VERSION {
+            type Migration = fn(&Connection) -> Result<()>;
+            const STEPS: &[(i64, Migration)] = &[
+                (108, details::migrate),
+                (109, gst::migrate),
+                (110, migration::migrate),
+            ];
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            for &(target, step) in STEPS {
+                if current < target {
+                    step(&tx)?;
+                    tx.pragma_update(None, "user_version", target)?;
+                }
+            }
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
     pub fn create_company(&self, name: &str) -> Result<i64> {
@@ -1162,7 +1191,7 @@ impl Store {
     pub fn companies(&self) -> Result<Vec<Company>> {
         let mut s = self
             .conn
-            .prepare("SELECT id, name FROM companies ORDER BY name")?;
+            .prepare_cached("SELECT id, name FROM companies ORDER BY name")?;
         let rows = s
             .query_map([], |r| {
                 Ok(Company {
@@ -1209,7 +1238,7 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
     pub fn ledgers(&self, company_id: i64) -> Result<Vec<Ledger>> {
-        let mut s = self.conn.prepare(
+        let mut s = self.conn.prepare_cached(
             "SELECT id, name, category, group_id FROM ledgers WHERE company_id = ?1 ORDER BY name",
         )?;
         let rows = s
@@ -1229,7 +1258,7 @@ impl Store {
             .collect()
     }
     pub fn account_groups(&self, company_id: i64) -> Result<Vec<AccountGroup>> {
-        let mut stmt = self.conn.prepare("SELECT id, name, category, parent_id FROM account_groups WHERE company_id = ?1 ORDER BY name")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, category, parent_id FROM account_groups WHERE company_id = ?1 ORDER BY name")?;
         let rows = stmt
             .query_map([company_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?))
@@ -1478,13 +1507,13 @@ impl Store {
     }
     /// Read only vouchers belonging to the given company, newest first.
     pub fn vouchers(&self, company_id: i64) -> Result<Vec<Voucher>> {
-        let mut stmt = self.conn.prepare("SELECT id, date, narration, kind, reference FROM vouchers WHERE company_id = ?1 ORDER BY date DESC, id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, date, narration, kind, reference FROM vouchers WHERE company_id = ?1 ORDER BY date DESC, id DESC")?;
         let rows = stmt
             .query_map([company_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<Vec<(i64, String, String, String, String)>>>()?;
-        let mut postings_stmt = self.conn.prepare(
+        let mut postings_stmt = self.conn.prepare_cached(
             "SELECT ledger_id, amount, is_party FROM postings WHERE voucher_id = ?1 ORDER BY id",
         )?;
         let mut vouchers = Vec::with_capacity(rows.len());
@@ -1565,7 +1594,7 @@ impl Store {
         company_id: i64,
         voucher_id: i64,
     ) -> Result<Vec<VoucherRevision>> {
-        let mut stmt = self.conn.prepare("SELECT id, changed_at, date, narration, kind, reference FROM voucher_revisions WHERE company_id = ?1 AND voucher_id = ?2 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, changed_at, date, narration, kind, reference FROM voucher_revisions WHERE company_id = ?1 AND voucher_id = ?2 ORDER BY id DESC")?;
         let rows = stmt
             .query_map(params![company_id, voucher_id], |r| {
                 Ok((
@@ -1578,7 +1607,7 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<(i64, String, String, String, String, String)>>>()?;
-        let mut posting_stmt = self.conn.prepare(
+        let mut posting_stmt = self.conn.prepare_cached(
             "SELECT ledger_id, amount, is_party FROM revision_postings WHERE revision_id = ?1 ORDER BY id",
         )?;
         let mut revisions = Vec::with_capacity(rows.len());
@@ -1670,7 +1699,7 @@ impl Store {
         }
         let ledgers = self.ledgers(company_id)?;
         let mut sums = HashMap::<i64, i128>::new();
-        let mut s = self.conn.prepare("SELECT p.ledger_id, p.amount, v.date FROM postings p JOIN vouchers v ON p.voucher_id = v.id WHERE v.company_id = ?1")?;
+        let mut s = self.conn.prepare_cached("SELECT p.ledger_id, p.amount, v.date FROM postings p JOIN vouchers v ON p.voucher_id = v.id WHERE v.company_id = ?1")?;
         let rows = s.query_map([company_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -1877,7 +1906,7 @@ fn write_voucher_postings(
     party_lines: &[usize],
 ) -> Result<()> {
     let flags = party_posting_flags(postings.len(), party_lines)?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO postings(voucher_id, ledger_id, amount, is_party) VALUES (?1, ?2, ?3, ?4)",
     )?;
     for (posting, is_party) in postings.iter().zip(flags) {

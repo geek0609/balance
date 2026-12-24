@@ -213,14 +213,16 @@ pub(crate) const NAV: &[NavSection] = &[
     },
     NavSection {
         title: "Banking",
-        items: &[nav(
-            Page::Bank,
-            "🏦",
-            "Bank reconciliation",
-            "Bank clearance",
-            "Clear bank entries and match imported statements",
-            "bank reconciliation brs clearance statement csv",
-        )],
+        items: &[
+            nav(
+                Page::Bank,
+                "🏦",
+                "Bank reconciliation",
+                "Bank clearance",
+                "Clear bank entries and match imported statements",
+                "bank reconciliation brs clearance statement csv",
+            ),
+        ],
     },
     NavSection {
         title: "Reports",
@@ -302,6 +304,14 @@ pub(crate) const NAV: &[NavSection] = &[
                 "Snapshot the database or restore a backup into a new file",
                 "backup restore snapshot",
             ),
+            nav(
+                Page::Migration,
+                "🔀",
+                "Move from Tally",
+                "Move from Tally",
+                "Copy companies straight from TallyPrime or from its XML exports and check every balance",
+                "tally migrate import wizard xml connect port 9000",
+            ),
         ],
     },
 ];
@@ -319,7 +329,10 @@ pub(crate) fn nav_item(page: Page) -> (&'static NavSection, &'static NavItem) {
 }
 
 fn needs_company(page: Page) -> bool {
-    !matches!(page, Page::Home | Page::Company | Page::Backup)
+    !matches!(
+        page,
+        Page::Home | Page::Company | Page::Backup | Page::Migration
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -359,7 +372,7 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct Shell {
     go_to: Option<GoTo>,
-    dashboard: Option<Dashboard>,
+    pub(crate) dashboard: Option<Dashboard>,
     message_seen: String,
     message_since: Option<Instant>,
     pub last_failure: String,
@@ -371,7 +384,7 @@ impl Shell {
     }
 }
 
-struct Dashboard {
+pub(crate) struct Dashboard {
     company: i64,
     loaded: Instant,
     data: Result<DashboardData, String>,
@@ -397,7 +410,7 @@ struct DashboardData {
     recent: Vec<DayBookEntry>,
 }
 
-fn today() -> String {
+pub(crate) fn today() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -801,7 +814,7 @@ impl App {
             if current.is_some() {
                 initials(name)
             } else {
-                "＋".into()
+                "+".into()
             },
             theme::semibold(12.0),
             if current.is_some() {
@@ -1106,13 +1119,14 @@ impl App {
             Page::Home => return self.dashboard(ui),
             Page::Company => return theme::card(ui, |ui| self.company_page(ui)),
             Page::Backup => return theme::card(ui, |ui| self.backup_page(ui)),
+            Page::Migration => return theme::card(ui, |ui| self.migration_page(ui)),
             _ => {}
         }
         let Some(company) = self.company else {
             return self.choose_company_first(ui);
         };
         theme::card(ui, |ui| match self.page {
-            Page::Home | Page::Company | Page::Backup => {}
+            Page::Home | Page::Company | Page::Backup | Page::Migration => {}
             Page::Ledger => self.ledger_page(ui, company),
             Page::Voucher => self.voucher_page(ui, company),
             Page::Recurring => self.show_recurring_journals(ui, company),
@@ -1805,6 +1819,7 @@ impl App {
         let companies = self.store.companies().unwrap_or_default();
         let mut chosen = None;
         let mut create = false;
+        let mut migrate = false;
         let width = ui.available_width().min(640.0);
         ui.vertical_centered(|ui| {
             ui.add_space(24.0);
@@ -1888,12 +1903,13 @@ impl App {
                     create = theme::primary_button(
                         ui,
                         if companies.is_empty() {
-                            "＋  Create your first company"
+                            "+  Create your first company"
                         } else {
-                            "＋  New company"
+                            "+  New company"
                         },
                     )
                     .clicked();
+                    migrate = ui.button("Move from Tally").clicked();
                 });
                 ui.add_space(4.0);
             });
@@ -1906,6 +1922,9 @@ impl App {
         });
         if let Some(id) = chosen {
             self.switch_company(id);
+        }
+        if migrate {
+            self.navigate(Page::Migration);
         }
         if create {
             self.navigate(Page::Company);
@@ -2075,7 +2094,7 @@ mod tests {
         pages.sort_by_key(|p| format!("{p:?}"));
         pages.dedup();
         assert_eq!(pages.len(), total);
-        assert_eq!(total, 28);
+        assert_eq!(total, 29);
     }
 
     #[test]

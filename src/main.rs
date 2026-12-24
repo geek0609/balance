@@ -29,9 +29,11 @@ mod budget_ui;
 mod cash_flow_ui;
 mod cost_ui;
 mod currency_ui;
+mod dialogs;
 mod invoice_credit_ui;
 mod invoice_refund_ui;
 mod manufacturing_ui;
+mod migration_ui;
 mod opening_bill_ui;
 mod order_ui;
 mod payroll_ui;
@@ -42,6 +44,7 @@ mod stock_journal_ui;
 mod stock_note_ui;
 mod stock_policy_ui;
 mod stock_transit_ui;
+mod table_ui;
 mod tax_ui;
 mod theme;
 #[cfg(all(windows, target_arch = "x86_64", feature = "windows-updater"))]
@@ -93,6 +96,7 @@ enum Page {
     Currencies,
     CashFlow,
     Recurring,
+    Migration,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InvoiceSource {
@@ -283,6 +287,7 @@ struct App {
     payroll_screen: PayrollScreen,
     currency_screen: CurrencyScreen,
     cash_flow_screen: CashFlowScreen,
+    migration_screen: migration_ui::MigrationScreen,
     invoice_document_path: String,
     settlement_invoice: Option<BillSettlementTarget>,
     settlement_bank: Option<i64>,
@@ -644,6 +649,7 @@ impl App {
             payroll_screen: PayrollScreen::default(),
             currency_screen: CurrencyScreen::default(),
             cash_flow_screen: CashFlowScreen::default(),
+            migration_screen: Default::default(),
             invoice_document_path: String::new(),
             settlement_invoice: None,
             settlement_bank: None,
@@ -787,6 +793,7 @@ impl App {
         self.payroll_screen = PayrollScreen::default();
         self.currency_screen = CurrencyScreen::default();
         self.cash_flow_screen = CashFlowScreen::default();
+        self.migration_screen = Default::default();
         self.invoice_reference.clear();
         self.invoice_external_number.clear();
         self.invoice_external_date.clear();

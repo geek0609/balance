@@ -17,6 +17,24 @@ roxmltree = "0.21"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rust_decimal = "1.39"
 thiserror = "2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+rust_xlsxwriter = "0.92"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+argon2 = "0.5"
+getrandom = "0.3"
+
+# SQLite in an unoptimised build makes the test suite several times slower.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+[profile.dev.package.rusqlite]
+opt-level = 3
+[profile.dev.package.roxmltree]
+opt-level = 3
+[profile.dev.package.egui]
+opt-level = 2
+[profile.dev.package.epaint]
+opt-level = 2
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 libloading = { version = "0.8.9", optional = true }

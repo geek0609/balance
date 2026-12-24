@@ -348,12 +348,12 @@ impl BillChange {
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct SourceMetadata {
-    guid: String,
-    remote_id: String,
-    master_id: String,
-    alteration_id: String,
-    voucher_key: String,
+pub(crate) struct SourceMetadata {
+    pub(crate) guid: String,
+    pub(crate) remote_id: String,
+    pub(crate) master_id: String,
+    pub(crate) alteration_id: String,
+    pub(crate) voucher_key: String,
 }
 impl SourceMetadata {
     fn is_empty(&self) -> bool {
@@ -845,7 +845,7 @@ fn register_metadata(
         }
     }
 }
-fn save_metadata(
+pub(crate) fn save_metadata(
     conn: &Connection,
     company: i64,
     kind: &str,
@@ -872,54 +872,30 @@ fn save_metadata(
         ));
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT kind, guid, remote_id, master_id, voucher_key FROM imported_record_metadata
-         WHERE company_id = ?1 AND (
-             kind = ?2 OR (?3 AND kind IN (?4, ?5))
-             OR (?6 AND kind IN ('voucher', 'stocknote', 'order', 'stockreturn', 'stockcount', 'stockjournal'))
-         )",
+        "SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?2 != '' AND lower(guid) = ?2
+         UNION ALL SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?3 != '' AND lower(remote_id) = ?3
+         UNION ALL SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?4 != '' AND kind = ?6 AND lower(master_id) = ?4
+         UNION ALL SELECT kind FROM imported_record_metadata WHERE company_id = ?1 AND ?5 != '' AND lower(voucher_key) = ?5",
     )?;
-    let rows = stmt.query_map(
-        params![
-            company,
-            kind,
-            cancelled::is_posted_kind(kind) || cancelled::is_inactive_kind(kind),
-            cancelled::KIND,
-            cancelled::OPTIONAL_KIND,
-            cancelled::is_inactive_kind(kind)
-        ],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                [
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ],
-            ))
-        },
-    )?;
-    let identities = meta
+    let [guid, remote, master, key] = meta
         .identities()
-        .map(|(key, value)| (key, normalized(value)));
+        .map(|(_, value)| value.trim().to_ascii_lowercase());
+    let rows = stmt.query_map(params![company, guid, remote, master, key, kind], |r| {
+        r.get::<_, String>(0)
+    })?;
     for row in rows {
-        let (saved_kind, saved_values) = row?;
-        if identities
-            .iter()
-            .zip(saved_values)
-            .any(|((key, value), saved)| {
-                !value.is_empty()
-                    && (saved_kind == kind || *key != "master")
-                    && *value == normalized(&saved)
-            })
-        {
-            if saved_kind != kind {
-                return Err(Error::Validation(
-                    "A source voucher already exists with a different posting status".into(),
-                ));
-            }
+        let saved = row?;
+        if saved == kind {
             return Err(Error::Validation(
                 "An imported identifier already exists".into(),
+            ));
+        }
+        let status_conflict = (cancelled::is_inactive_kind(kind)
+            && (cancelled::is_posted_kind(&saved) || cancelled::is_inactive_kind(&saved)))
+            || (cancelled::is_posted_kind(kind) && cancelled::is_inactive_kind(&saved));
+        if status_conflict {
+            return Err(Error::Validation(
+                "A source voucher already exists with a different posting status".into(),
             ));
         }
     }
@@ -2123,6 +2099,8 @@ fn parse_imported_bill_note(
         narration: direct_text(node, "NARRATION").unwrap_or_default(),
     })
 }
+/// Rate text that prices an item line as a whole.
+pub(crate) const WHOLE_LINE_RATE: &str = "=";
 const INVOICE_TAX_RATE_FIELD: &str = "BASICRATEOFINVOICETAX";
 const INVOICE_TAX_RATE_LIST: &str = "BASICRATEOFINVOICETAX.LIST";
 
@@ -2774,32 +2752,46 @@ fn parse_invoice_stock(
         } else {
             InvoiceDiscount::None
         };
-        let (unit_price, rate_basis) =
-            if let Some(rate) = direct_text(item_node, "RATE").filter(|v| !v.is_empty()) {
-                let (price, rate_unit) = rate
-                    .split_once('/')
-                    .ok_or_else(|| Error::Validation("rate must specify the base unit".into()))?;
-                let basis = unit.rate_basis(rate_unit)?;
-                (parse_amount(price)?, basis)
-            } else if source_amount == 0 {
-                (0, None)
-            } else {
-                if posting.is_none() || !matches!(discount, InvoiceDiscount::None) {
-                    return Err(Error::Validation("item rate is missing".into()));
-                }
-                let numerator = i128::from(source_amount).abs() * 1000;
-                let quantity = i128::from(billed_quantity);
-                if quantity == 0 || numerator % quantity != 0 {
-                    return Err(Error::Validation(
-                        "An omitted item rate cannot be derived exactly in hundredths".into(),
-                    ));
-                }
-                (
-                    i64::try_from(numerator / quantity)
-                        .map_err(|_| Error::Validation("item rate is too large".into()))?,
-                    None,
-                )
-            };
+        // Migrated lines whose rate has more precision than the books keep
+        // state their exact value for the whole billed quantity instead.
+        let whole_line = direct_text(item_node, "RATE").is_some_and(|v| v == WHOLE_LINE_RATE);
+        let (unit_price, rate_basis) = if whole_line {
+            if billed_quantity == 0 {
+                return Err(Error::Validation("quantity is missing".into()));
+            }
+            let quantity = rust_decimal::Decimal::new(billed_quantity, 3).normalize();
+            (
+                source_amount.checked_abs().unwrap_or_default(),
+                Some(InvoiceRateBasis {
+                    quantity: billed_quantity,
+                    unit: format!("{quantity} {}", unit.stock_symbol()),
+                }),
+            )
+        } else if let Some(rate) = direct_text(item_node, "RATE").filter(|v| !v.is_empty()) {
+            let (price, rate_unit) = rate
+                .split_once('/')
+                .ok_or_else(|| Error::Validation("rate must specify the base unit".into()))?;
+            let basis = unit.rate_basis(rate_unit)?;
+            (parse_amount(price)?, basis)
+        } else if source_amount == 0 {
+            (0, None)
+        } else {
+            if posting.is_none() || !matches!(discount, InvoiceDiscount::None) {
+                return Err(Error::Validation("item rate is missing".into()));
+            }
+            let numerator = i128::from(source_amount).abs() * 1000;
+            let quantity = i128::from(billed_quantity);
+            if quantity == 0 || numerator % quantity != 0 {
+                return Err(Error::Validation(
+                    "An omitted item rate cannot be derived exactly in hundredths".into(),
+                ));
+            }
+            (
+                i64::try_from(numerator / quantity)
+                    .map_err(|_| Error::Validation("item rate is too large".into()))?,
+                None,
+            )
+        };
         let (amount, _) = discounted_line_amount_with_basis(
             billed_quantity,
             unit_price,
@@ -3487,7 +3479,7 @@ fn preview_refund_allocations(
 
 fn find_group(conn: &Connection, company: i64, name: &str) -> Result<Option<(i64, Category)>> {
     let mut stmt =
-        conn.prepare("SELECT id, name, category FROM account_groups WHERE company_id = ?1")?;
+        conn.prepare_cached("SELECT id, name, category FROM account_groups WHERE company_id = ?1")?;
     let rows = stmt.query_map([company], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -3508,7 +3500,7 @@ fn find_group(conn: &Connection, company: i64, name: &str) -> Result<Option<(i64
     Ok(found)
 }
 fn find_ledger(conn: &Connection, company: i64, name: &str) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare("SELECT id, name FROM ledgers WHERE company_id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT id, name FROM ledgers WHERE company_id = ?1")?;
     let rows = stmt.query_map([company], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     })?;
@@ -4010,7 +4002,7 @@ fn apply_stock_return(
     save_metadata(conn, company, "voucher", voucher, &source.metadata)
 }
 fn find_stock_item(conn: &Connection, company: i64, name: &str) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare("SELECT id, name FROM stock_items WHERE company_id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT id, name FROM stock_items WHERE company_id = ?1")?;
     let mut found = None;
     for row in stmt.query_map([company], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -4026,7 +4018,8 @@ fn find_stock_item(conn: &Connection, company: i64, name: &str) -> Result<Option
     Ok(found)
 }
 fn find_stock_location(conn: &Connection, company: i64, name: &str) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare("SELECT id, name FROM stock_locations WHERE company_id = ?1")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT id, name FROM stock_locations WHERE company_id = ?1")?;
     let mut found = None;
     for row in stmt.query_map([company], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -4044,8 +4037,9 @@ fn find_stock_location(conn: &Connection, company: i64, name: &str) -> Result<Op
     Ok(found)
 }
 fn find_stock_unit(conn: &Connection, company: i64, symbol: &str) -> Result<Option<(i64, u8)>> {
-    let mut stmt =
-        conn.prepare("SELECT id, symbol, decimal_places FROM stock_units WHERE company_id = ?1")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, symbol, decimal_places FROM stock_units WHERE company_id = ?1",
+    )?;
     let mut found = None;
     for row in stmt.query_map([company], |r| {
         Ok((
@@ -4148,7 +4142,8 @@ fn resolve_imported_allocation(
 type InvoiceStockItems = HashMap<String, (Option<i64>, Arc<UnitMeasure>)>;
 
 fn find_stock_group(conn: &Connection, company: i64, name: &str) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare("SELECT id, name FROM stock_groups WHERE company_id = ?1")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT id, name FROM stock_groups WHERE company_id = ?1")?;
     let mut found = None;
     for row in stmt.query_map([company], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -4280,7 +4275,7 @@ impl Store {
         };
         let mut seen_metadata = HashSet::<(String, String, String)>::new();
         {
-            let mut stmt = self.conn.prepare("SELECT kind, guid, remote_id, master_id, voucher_key FROM imported_record_metadata WHERE company_id = ?1")?;
+            let mut stmt = self.conn.prepare_cached("SELECT kind, guid, remote_id, master_id, voucher_key FROM imported_record_metadata WHERE company_id = ?1")?;
             let rows = stmt.query_map([company_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -5340,7 +5335,7 @@ impl Store {
         let mut invoice_references = HashSet::<(String, String, String)>::new();
         let mut bill_references = HashSet::<(String, String, String)>::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT i.kind, l.name, v.reference,
                         CASE WHEN EXISTS(SELECT 1 FROM postings p WHERE p.voucher_id = v.id)
                              THEN COALESCE(b.reference, i.bill_reference, v.reference) END
@@ -5387,22 +5382,28 @@ impl Store {
                 }
             }
         }
-        let mut references: HashSet<(String, String, String)> = self
-            .vouchers(company_id)?
-            .iter()
-            .filter(|v| !v.reference.is_empty())
-            .map(|v| {
-                (
-                    normalized(v.kind.as_str()),
-                    v.date.clone(),
-                    normalized(&v.reference),
-                )
-            })
-            .collect();
+        let mut references = HashSet::<(String, String, String)>::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1 AND reference != ''",
+            )?;
+            let rows = stmt.query_map([company_id], |row| {
+                Ok((
+                    normalized(&row.get::<_, String>(0)?),
+                    row.get::<_, String>(1)?,
+                    normalized(&row.get::<_, String>(2)?),
+                ))
+            })?;
+            for row in rows {
+                let (kind, date, reference) = row?;
+                let date = parse_date(&date)?.format("%Y-%m-%d").to_string();
+                references.insert((kind, date, reference));
+            }
+        }
         let mut stock_note_references = HashSet::new();
         let mut order_references = HashSet::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT o.kind, l.name, o.reference_key FROM orders o
                  JOIN ledgers l ON l.id = o.party_ledger_id WHERE o.company_id = ?1",
             )?;
@@ -5418,7 +5419,7 @@ impl Store {
             }
         }
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT n.kind, l.name, n.reference_key FROM stock_notes n
                  JOIN ledgers l ON l.id = n.party_ledger_id WHERE n.company_id = ?1",
             )?;
@@ -6404,9 +6405,11 @@ impl Store {
                     .any(|allocation| allocation.tracking.is_some()))
         {
             // Exercise the same stock and ledger checks without persisting the preview.
-            let tx = self.conn.unchecked_transaction()?;
-            let rehearsal = Self::write_xml_import(&tx, &plan);
-            tx.rollback()?;
+            // A savepoint also works inside a migration's own transaction.
+            self.conn.execute_batch("SAVEPOINT import_rehearsal")?;
+            let rehearsal = Self::write_xml_import(&self.conn, &plan);
+            self.conn
+                .execute_batch("ROLLBACK TO import_rehearsal; RELEASE import_rehearsal")?;
             match rehearsal {
                 Ok((_, preview)) => plan.stock_preview = Some(preview),
                 Err(error) => plan
@@ -6444,6 +6447,10 @@ impl Store {
         Ok(counts)
     }
 
+    /// Post records already proved importable by a preview, inside the caller's transaction.
+    pub(crate) fn write_previewed_import(&self, plan: &ImportPlan) -> Result<()> {
+        Self::write_xml_import(&self.conn, plan).map(|_| ())
+    }
     fn write_xml_import(
         conn: &Connection,
         plan: &ImportPlan,
@@ -6808,8 +6815,9 @@ impl Store {
             }
         }
         for voucher in &plan.transactions {
-            let mut stmt =
-                conn.prepare("SELECT kind, date, reference FROM vouchers WHERE company_id = ?1")?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1",
+            )?;
             let rows = stmt.query_map([plan.company_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -7242,8 +7250,9 @@ impl Store {
             } else {
                 VoucherKind::Purchase
             };
-            let mut stmt =
-                conn.prepare("SELECT kind, date, reference FROM vouchers WHERE company_id = ?1")?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT kind, date, reference FROM vouchers WHERE company_id = ?1",
+            )?;
             for row in stmt.query_map([plan.company_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
