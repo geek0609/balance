@@ -1,0 +1,4 @@
+# Connections then share no page cache or memory counters, which lets the tests
+# run side by side instead of waiting for each other.
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"

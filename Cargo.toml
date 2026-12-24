@@ -26,17 +26,13 @@ argon2 = "0.5"
 getrandom = "0.3"
 qrcodegen = "1.8"
 
-# SQLite in an unoptimised build makes the test suite several times slower.
-[profile.dev.package.libsqlite3-sys]
+# Dependencies are built once, so optimise them: SQLite, password hashing and
+# XML make the test suite several times slower otherwise.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
 opt-level = 3
-[profile.dev.package.rusqlite]
-opt-level = 3
-[profile.dev.package.roxmltree]
-opt-level = 3
-[profile.dev.package.egui]
-opt-level = 2
-[profile.dev.package.epaint]
-opt-level = 2
+debug = false
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 libloading = { version = "0.8.9", optional = true }
