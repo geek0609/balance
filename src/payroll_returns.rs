@@ -12,7 +12,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::fmt::Write;
 
-pub(crate) const TABLES: &[&str] = &["employee_details", "pay_head_uses", "earlier_salaries"];
+pub(crate) const TABLES: &[&str] = &[
+    "employee_details",
+    "pay_head_uses",
+    "earlier_salaries",
+    "tax_declarations",
+];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -29,6 +34,24 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             head_id INTEGER PRIMARY KEY REFERENCES payroll_heads(id),
             company_id INTEGER NOT NULL REFERENCES companies(id),
             use TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn migrate_declarations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tax_declarations(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            employee_id INTEGER NOT NULL REFERENCES payroll_employees(id),
+            year INTEGER NOT NULL,
+            old_regime INTEGER NOT NULL CHECK(old_regime IN (0, 1)),
+            exempt INTEGER NOT NULL CHECK(exempt >= 0),
+            deductions INTEGER NOT NULL CHECK(deductions >= 0),
+            other_income INTEGER NOT NULL CHECK(other_income >= 0),
+            age INTEGER NOT NULL CHECK(age >= 0),
+            UNIQUE(employee_id, year)
         );",
     )?;
     Ok(())
@@ -127,30 +150,96 @@ const REBATE_LIMIT: i128 = 1_200_000;
 /// Surcharge in percent on income above these.
 const SURCHARGE: [(i128, i128); 3] = [(5_000_000, 10), (10_000_000, 15), (20_000_000, 25)];
 
-/// Yearly tax with surcharge and cess on a salary under the new regime, to the
-/// nearest ten rupees.
-fn yearly_tax(salary: i128) -> i128 {
-    let income = (salary - STANDARD_DEDUCTION).max(0);
-    // Four percent health and education cess.
-    (with_surcharge(income) * 104 + 5_000_000) / 10_000_000 * 10
+/// What an employee declared for the income tax of a year. Amounts are in hundredths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaxDeclaration {
+    pub old_regime: bool,
+    /// Allowances free of tax, such as for house rent.
+    pub exempt: i64,
+    /// Deductions for savings, insurance and so on, at their legal limits.
+    pub deductions: i64,
+    /// Other income to deduct tax on.
+    pub other_income: i64,
+    /// 60 and 80 have higher limits under the old regime.
+    pub age: i64,
 }
 
-/// Tax before cess in hundredths of a paisa.
-fn with_surcharge(income: i128) -> i128 {
-    if income <= REBATE_LIMIT {
-        return 0;
+/// Slabs of the old regime above its first limit.
+const OLD_SLABS: [(i128, i128); 3] = [(250_000, 5), (500_000, 20), (1_000_000, 30)];
+const OLD_REBATE_LIMIT: i128 = 500_000;
+
+impl TaxDeclaration {
+    fn standard_deduction(&self) -> i128 {
+        if self.old_regime {
+            50_000
+        } else {
+            STANDARD_DEDUCTION
+        }
     }
-    let mut percent = 0;
-    for (index, (above, rate)) in SLABS.iter().enumerate() {
-        let to = SLABS.get(index + 1).map_or(i128::MAX, |next| next.0);
-        percent += (income.min(to) - above).max(0) * rate;
+
+    /// What the declaration takes off the salary besides the standard deduction, in rupees.
+    fn less(&self) -> i128 {
+        if self.old_regime {
+            (i128::from(self.exempt) + i128::from(self.deductions)) / 100
+        } else {
+            0
+        }
     }
-    let tax = percent.min((income - REBATE_LIMIT) * 100);
-    match SURCHARGE.iter().rev().find(|(above, _)| income > *above) {
-        None => tax * 100,
-        // Going over a limit never costs more than what is earned above it.
-        Some((above, rate)) => {
-            (tax * (100 + rate)).min(with_surcharge(*above) + (income - above) * 10_000)
+
+    /// Taxable income in rupees for a salary in rupees.
+    fn income(&self, salary: i128) -> i128 {
+        (salary - self.standard_deduction()).max(0) + i128::from(self.other_income) / 100
+            - self.less().min(
+                (salary - self.standard_deduction()).max(0) + i128::from(self.other_income) / 100,
+            )
+    }
+
+    /// Yearly tax with surcharge and cess on a salary, to the nearest ten rupees.
+    fn yearly_tax(&self, salary: i128) -> i128 {
+        // Four percent health and education cess.
+        (self.with_surcharge(self.income(salary)) * 104 + 5_000_000) / 10_000_000 * 10
+    }
+
+    /// Tax before cess in hundredths of a paisa.
+    fn with_surcharge(&self, income: i128) -> i128 {
+        let rebate = if self.old_regime {
+            OLD_REBATE_LIMIT
+        } else {
+            REBATE_LIMIT
+        };
+        if income <= rebate {
+            return 0;
+        }
+        let slabs: &[(i128, i128)] = if self.old_regime { &OLD_SLABS } else { &SLABS };
+        // Older people pay nothing up to a higher limit under the old regime.
+        let free = match (self.old_regime, self.age) {
+            (true, 80..) => 500_000,
+            (true, 60..) => 300_000,
+            _ => 0,
+        };
+        let mut percent = 0;
+        for (index, (above, rate)) in slabs.iter().enumerate() {
+            let to = slabs.get(index + 1).map_or(i128::MAX, |next| next.0);
+            percent += (income.min(to) - free.max(*above)).max(0) * rate;
+        }
+        // Just above the rebate the new regime takes no more than the excess.
+        let tax = if self.old_regime {
+            percent
+        } else {
+            percent.min((income - rebate) * 100)
+        };
+        let highest = (self.old_regime && income > 50_000_000).then_some((50_000_000, 37));
+        match highest.or(SURCHARGE
+            .iter()
+            .rev()
+            .copied()
+            .find(|(above, _)| income > *above))
+        {
+            None => tax * 100,
+            // Going over a limit never costs more than what is earned above it.
+            Some((above, rate)) => {
+                (tax * (100 + rate)).min(self.with_surcharge(above) + (income - above) * 10_000)
+            }
         }
     }
 }
@@ -619,10 +708,11 @@ impl Store {
                 .checked_add_months(Months::new(1))
                 .ok_or_else(|| Error::Validation("The month is out of range".into()))?;
         }
-        let mut tax = yearly_tax(earned / 100) * 100;
+        let declared = self.tax_declaration(employee, april)?;
+        let mut tax = declared.yearly_tax(earned / 100) * 100;
         // Without a PAN at least a fifth of the income is deducted.
         if tax > 0 && self.employee_details(employee)?.pan.is_empty() {
-            tax = tax.max((earned - STANDARD_DEDUCTION * 100) / 5 / 100 * 100);
+            tax = tax.max(declared.income(earned / 100) / 5 * 100);
         }
         let share = if left == 0 {
             0
@@ -684,8 +774,10 @@ impl Store {
         let money = |value: i128| grouped(value, 2, true);
         let earned: i128 = rows.iter().map(|row| row.1).sum();
         let deducted: i128 = rows.iter().map(|row| row.2).sum();
-        let income = (earned / 100 - STANDARD_DEDUCTION).max(0);
-        let tax = yearly_tax(earned / 100);
+        let declared = self.tax_declaration(employee, year)?;
+        let income = declared.income(earned / 100);
+        let tax = declared.yearly_tax(earned / 100);
+        let standard = declared.standard_deduction().min(earned / 100) * 100;
         let profile = self.company_profile(company)?;
         let mut h = format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>Salary statement</title><style>@page{{size:A4;margin:16mm}}body{{font:13px 'Segoe UI',Arial,sans-serif;color:#182430;max-width:760px;margin:24px auto}}h1{{font-size:20px;margin:0}}h2{{font-size:15px;margin:14px 0 8px}}p{{margin:2px 0;color:#445}}table{{border-collapse:collapse;width:100%;margin-top:10px}}td,th{{padding:6px 8px;border:1px solid #c5d0d8;text-align:left}}.n{{text-align:right;font-variant-numeric:tabular-nums}}.t td{{font-weight:700;background:#f0f4f7}}</style></head><body><h1>{}</h1><p>{}</p><h2>Salary and income tax, 1 April {year} to 31 March {}</h2><table><tr><th>Employee</th><td>{} ({})</td><th>PAN</th><td>{}</td></tr></table><table><tr><th>Month</th><th class=\"n\">Salary</th><th class=\"n\">Tax deducted</th></tr>",
@@ -715,11 +807,17 @@ impl Store {
             money(earned),
             money(deducted)
         );
-        let before_cess = with_surcharge(income);
+        let before_cess = declared.with_surcharge(income);
+        let other = i128::from(declared.other_income);
         for (label, value) in [
             ("Salary", earned),
-            ("Less standard deduction", -(earned - income * 100)),
-            ("Taxable salary", income * 100),
+            ("Less standard deduction", -standard),
+            ("Other income", other),
+            (
+                "Less exempt allowances and deductions",
+                income * 100 - (earned - standard) - other,
+            ),
+            ("Taxable income", income * 100),
             ("Tax after rebate, with surcharge", (before_cess + 50) / 100),
             (
                 "Health and education cess, rounded",
@@ -736,14 +834,71 @@ impl Store {
                 (tax * 100 - deducted).abs(),
             ),
         ] {
+            if value == 0
+                && matches!(
+                    label,
+                    "Other income" | "Less exempt allowances and deductions"
+                )
+            {
+                continue;
+            }
             let _ = write!(
                 h,
                 "<tr><td>{label}</td><td class=\"n\">{}</td></tr>",
                 money(value)
             );
         }
-        h.push_str("</table><p style=\"margin-top:12px\">Worked out under the new tax regime from the salaries in the books. This page does not replace the certificate in Form 130, which is downloaded from the income tax portal.</p></body></html>");
+        let _ = write!(h, "</table><p style=\"margin-top:12px\">Worked out under the {} tax regime from the salaries in the books. This page does not replace the certificate in Form 130, which is downloaded from the income tax portal.</p></body></html>", if declared.old_regime { "old" } else { "new" });
         Ok(h)
+    }
+
+    pub fn tax_declaration(&self, employee: i64, year: i32) -> Result<TaxDeclaration> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT old_regime, exempt, deductions, other_income, age FROM tax_declarations
+                 WHERE employee_id = ?1 AND year = ?2",
+            )?
+            .query_row(params![employee, year], |r| {
+                Ok(TaxDeclaration {
+                    old_regime: r.get(0)?,
+                    exempt: r.get(1)?,
+                    deductions: r.get(2)?,
+                    other_income: r.get(3)?,
+                    age: r.get(4)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Keep what an employee declared for a year, which is its April's.
+    pub fn save_tax_declaration(
+        &mut self,
+        company: i64,
+        employee: i64,
+        year: i32,
+        d: &TaxDeclaration,
+    ) -> Result<()> {
+        if [d.exempt, d.deductions, d.other_income, d.age]
+            .iter()
+            .any(|value| *value < 0)
+        {
+            return Err(Error::Validation("Amounts must not be negative".into()));
+        }
+        if !d.old_regime && (d.exempt != 0 || d.deductions != 0) {
+            return Err(Error::Validation(
+                "Exempt allowances and deductions count only under the old regime".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO tax_declarations(company_id, employee_id, year, old_regime, exempt, deductions, other_income, age)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(employee_id, year) DO UPDATE SET old_regime = excluded.old_regime, exempt = excluded.exempt,
+                 deductions = excluded.deductions, other_income = excluded.other_income, age = excluded.age",
+            params![company, employee, year, d.old_regime, d.exempt, d.deductions, d.other_income, d.age],
+        )?;
+        Ok(())
     }
 
     /// Record salary and tax of a year that these books do not have: from
@@ -809,7 +964,7 @@ impl Store {
             table.push(cells);
         }
         table.notes.push(
-            "New tax regime with the slabs of 2026-27 and the standard deduction. Later months count at the present salary".into(),
+            "New tax regime with the slabs of 2026-27 and the standard deduction, or the old one where the employee chose it. Later months count at the present salary".into(),
         );
         Ok(table)
     }
@@ -821,6 +976,7 @@ mod tests {
 
     #[test]
     fn yearly_tax_follows_the_slabs_and_the_rebate() {
+        let yearly_tax = |salary| TaxDeclaration::default().yearly_tax(salary);
         // 12.75 lakh of salary is 12 lakh of income, where the rebate ends.
         assert_eq!(yearly_tax(1_275_000), 0);
         // Just above, no more than the excess is due, and cess on it.
@@ -834,6 +990,24 @@ mod tests {
         assert_eq!(yearly_tax(5_075_000), 1_123_200);
         assert_eq!(yearly_tax(5_085_000), 1_133_600);
         assert_eq!(yearly_tax(6_075_000), 1_578_720);
+        let old = TaxDeclaration {
+            old_regime: true,
+            deductions: 15_000_000,
+            ..Default::default()
+        };
+        // 5 lakh of income is free after the rebate; a little more is taxed in full.
+        assert_eq!(old.yearly_tax(700_000), 0);
+        assert_eq!(old.yearly_tax(710_000), 15_080);
+        // 10 lakh of income: 12,500 + 1,00,000, and cess. From 60 the first slab is 2,500 less.
+        assert_eq!(old.yearly_tax(1_200_000), 117_000);
+        assert_eq!(
+            TaxDeclaration { age: 62, ..old }.yearly_tax(1_200_000),
+            114_400
+        );
+        assert_eq!(
+            TaxDeclaration { age: 81, ..old }.yearly_tax(1_200_000),
+            104_000
+        );
     }
 
     #[test]

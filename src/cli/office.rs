@@ -508,6 +508,37 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "employee tax-declaration",
+        about: "What an employee declared for the income tax of a year: the regime, allowances, deductions and other income",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("year", Number, "Year in which the financial year starts, such as 2026").must(),
+            arg("regime", Choice(&["new", "old"]), "Tax regime").must(),
+            arg("exempt", Amount, "Allowances free of tax, such as for house rent. Old regime only"),
+            arg("deductions", Amount, "Savings, insurance, professional tax and so on, within their limits. Old regime only"),
+            arg("other-income", Amount, "Other income to deduct tax on"),
+            arg("age", Number, "Age in the year when 60 or more"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let id = employee(c, company)?;
+            let year = i32::try_from(c.number("year")?.unwrap_or(0))
+                .ok()
+                .filter(|year| (2000..2100).contains(year))
+                .ok_or_else(|| Error::Validation("Give the year as 2026".into()))?;
+            let declaration = crate::payroll_returns::TaxDeclaration {
+                old_regime: c.text("regime") == "old",
+                exempt: c.amount("exempt")?.unwrap_or(0),
+                deductions: c.amount("deductions")?.unwrap_or(0),
+                other_income: c.amount("other-income")?.unwrap_or(0),
+                age: c.number("age")?.unwrap_or(0),
+            };
+            c.store.save_tax_declaration(company, id, year, &declaration)?;
+            done(id, "Declaration saved")
+        },
+    },
+    Command {
         name: "pay-head slabs",
         about: "Set fixed amounts by monthly earnings, as for professional tax. Your state sets them. Then use slab=yes in salary set",
         writes: true,
