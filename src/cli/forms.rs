@@ -313,11 +313,12 @@ mod tests {
     fn a_form_can_be_tried_before_it_is_saved() {
         let mut store = Store::memory().unwrap();
         let company = store.create_company("Forms").unwrap();
+        let path = std::env::temp_dir().join(format!("balance-forms-{}.db", std::process::id()));
         let values = json!({"name": "Rent", "under": "Indirect Expenses"});
         let mut submit = |values: &Value, rehearsal| {
             submit(
                 &mut store,
-                Path::new("forms.db"),
+                &path,
                 company,
                 "ledger create",
                 values.as_object().unwrap(),
@@ -329,5 +330,6 @@ mod tests {
         assert!(submit(&values, false).is_err());
         let error = submit(&json!({"name": "Tea"}), false).err().unwrap();
         assert!(!error.to_string().contains("--"));
+        let _ = std::fs::remove_file(path.with_extension("db.lock"));
     }
 }
