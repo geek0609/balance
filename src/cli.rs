@@ -3976,6 +3976,21 @@ mod tests {
             ["1320.00", "1220.00"]
         );
         assert_eq!(table("report reorder")[0]["to_order"], "5");
+        let store = Store::open(&desk.0).unwrap();
+        let company = store.companies().unwrap()[0].id;
+        let figures = store.key_figures(company, "2026-06-30").unwrap();
+        let rows = table("report profit-loss --to 2026-06-30");
+        assert_eq!(
+            rows.last().unwrap()["amount"],
+            crate::format_amount(figures.profit as i64)
+        );
+        assert_eq!(figures.profit, 525_00);
+        let rows = table("report balance-sheet --as-of 2026-06-30");
+        let assets = rows.iter().find(|row| row["particulars"] == "Assets");
+        assert_eq!(
+            assets.unwrap()["amount"],
+            crate::format_amount(figures.assets as i64)
+        );
 
         assert_eq!(table("report msme --as-of 2026-09-30").len(), 1);
         run("ledger msme Metro --size small --udyam udyam-mh-01-0001234 --activity services");

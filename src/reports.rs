@@ -39,6 +39,19 @@ impl Period {
     }
 }
 
+/// The headline figures of a company.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyFigures {
+    /// First day of the financial year.
+    pub from: String,
+    pub income: i128,
+    /// With what the stock went down by, or less what it went up by.
+    pub expenses: i128,
+    pub profit: i128,
+    pub assets: i128,
+    pub liabilities: i128,
+}
+
 fn day_before(date: &str) -> Result<String> {
     parse_date(date)?
         .checked_sub_days(Days::new(1))
@@ -534,6 +547,31 @@ impl Store {
             closing_stock: closing.0,
             unvalued: closing.1,
         })
+    }
+
+    /// The year so far and how things stand, as the statements have them.
+    pub fn key_figures(&self, company: i64, date: &str) -> Result<KeyFigures> {
+        let year = Period::new(&self.financial_year(company, date)?.from, date)?;
+        let tree = Tree::load(self, company)?;
+        let trading = self.trading(company, &year)?;
+        let mut figures = KeyFigures {
+            expenses: trading.opening_stock - trading.closing_stock,
+            from: year.from.clone(),
+            ..KeyFigures::default()
+        };
+        for (id, values) in self.movements(company, &year)? {
+            let moved = values[1] + values[2];
+            match tree.categories[&id] {
+                Category::Income => figures.income -= moved,
+                Category::Expense => figures.expenses += moved,
+                Category::Liability => figures.liabilities -= values[3],
+                Category::Asset => figures.assets += values[3],
+                Category::Equity => {}
+            }
+        }
+        figures.profit = figures.income - figures.expenses;
+        figures.assets += trading.closing_stock;
+        Ok(figures)
     }
 
     /// Trading and profit and loss account, with stock valued at average cost.

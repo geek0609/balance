@@ -384,16 +384,18 @@ pub fn caption(text: &str, color: Color32) -> RichText {
 pub fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
     let p = ui_palette(ui);
     let (fg, bg) = tone.colors(&p);
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(CORNER))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            // A plain label would stretch to the full height of a tall row.
-            ui.spacing_mut().interact_size.y = 0.0;
-            ui.horizontal(|ui| ui.label(RichText::new(text).font(semibold(11.5)).color(fg)));
-        })
-        .response
+    // Its size has to be known before it is placed, or it hangs below the
+    // middle of its row.
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), semibold(11.5), fg);
+    let (rect, response) =
+        ui.allocate_exact_size(text.size() + Vec2::new(16.0, 4.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(CORNER), bg);
+    ui.painter()
+        .galley(rect.min + Vec2::new(8.0, 2.0), text, fg);
+    response
 }
 
 /// A keyboard key cap, e.g. "Ctrl K".
@@ -494,7 +496,8 @@ pub fn amount(value: i128, currency: Option<&str>) -> String {
     let n = value.unsigned_abs();
     let whole = (n / 100).to_string();
     let cents = n % 100;
-    let indian = currency.is_some_and(|c| c.eq_ignore_ascii_case("INR"));
+    // The reports group in the Indian way too when no currency is set.
+    let indian = currency.is_none_or(|c| c.eq_ignore_ascii_case("INR"));
     let mut groups: Vec<&str> = Vec::new();
     let mut rest = whole.as_str();
     if rest.len() > 3 {
@@ -539,7 +542,8 @@ mod tests {
         assert_eq!(amount(0, None), "0.00");
         assert_eq!(amount(-5, None), "-0.05");
         assert_eq!(amount(123_456, None), "1,234.56");
-        assert_eq!(amount(123_456_789_00, None), "123,456,789.00");
+        assert_eq!(amount(123_456_789_00, None), "12,34,56,789.00");
+        assert_eq!(amount(123_456_789_00, Some("USD")), "123,456,789.00");
         assert_eq!(amount(123_456_789_00, Some("INR")), "12,34,56,789.00");
         assert_eq!(amount(-100_000_00, Some("inr")), "-1,00,000.00");
         assert_eq!(amount(99_900, Some("INR")), "999.00");

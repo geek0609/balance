@@ -456,7 +456,7 @@ struct DashboardData {
     profit: i128,
     assets: i128,
     liabilities: i128,
-    equity: i128,
+    from: String,
     receivable: i128,
     receivable_count: usize,
     overdue: i128,
@@ -1565,7 +1565,7 @@ impl App {
         let today = today();
         let report = self
             .store
-            .financial_report(company, None, Some(&today))
+            .key_figures(company, &today)
             .map_err(|e| e.to_string())?;
         let outstanding = self
             .store
@@ -1588,7 +1588,7 @@ impl App {
             profit: report.profit,
             assets: report.assets,
             liabilities: report.liabilities,
-            equity: report.equity,
+            from: report.from,
             receivable: 0,
             receivable_count: 0,
             overdue: 0,
@@ -1665,28 +1665,29 @@ impl App {
         });
         ui.add_space(12.0);
 
+        let since = format!("Since {}", d.from);
         let tiles = [
             (
                 "Income",
                 money(d.income),
-                "Cumulative income".to_owned(),
+                since.clone(),
                 Tone::Success,
                 Page::Reports,
             ),
             (
                 "Expenses",
                 money(d.expenses),
-                "Cumulative expenses".to_owned(),
-                Tone::Warning,
+                "With the change in stock".to_owned(),
+                Tone::Neutral,
                 Page::Reports,
             ),
             (
                 "Net profit",
                 money(d.profit),
                 if d.profit >= 0 {
-                    "Income less expenses".to_owned()
+                    since.clone()
                 } else {
-                    "Net loss: expenses exceed income".to_owned()
+                    format!("A loss {}", since.to_lowercase())
                 },
                 if d.profit >= 0 {
                     Tone::Success
@@ -1912,7 +1913,7 @@ impl App {
                         for (label, value) in [
                             ("Assets", d.assets),
                             ("Liabilities", d.liabilities),
-                            ("Equity incl. profit", d.equity),
+                            ("Owners' funds and profit", d.assets - d.liabilities),
                         ] {
                             ui.label(RichText::new(label).color(p.text_muted));
                             ui.label(
@@ -1923,13 +1924,6 @@ impl App {
                             ui.end_row();
                         }
                     });
-                let difference = d.assets - d.liabilities - d.equity;
-                ui.add_space(4.0);
-                if difference == 0 {
-                    theme::badge(ui, "✔ Balance sheet agrees", Tone::Success);
-                } else {
-                    theme::badge(ui, &format!("⚠ Out by {}", money(difference)), Tone::Danger);
-                }
             });
         };
         if wide {
@@ -2241,7 +2235,8 @@ mod tests {
         let income = store
             .create_ledger(company, "Services", Category::Income)
             .unwrap();
-        for (date, amount) in [("2000-01-01", 1000), ("9999-12-31", 9000)] {
+        let today = super::today();
+        for (date, amount) in [(today.as_str(), 1000), ("9999-12-31", 9000)] {
             store
                 .post_voucher(
                     company,
@@ -2281,7 +2276,7 @@ mod tests {
         }
         let dashboard = app.shell.dashboard.as_ref().unwrap().data.as_ref().unwrap();
         assert_eq!(dashboard.voucher_count, 1);
-        assert_eq!(dashboard.recent[0].voucher.date, "2000-01-01");
+        assert_eq!(dashboard.recent[0].voucher.date, today);
         assert_eq!(dashboard.income, 1000);
         assert_eq!(dashboard.assets, 1000);
     }
