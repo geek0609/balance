@@ -1290,6 +1290,58 @@ mod tests {
     }
 
     #[test]
+    fn notes_salaries_and_attachments_can_be_deleted() {
+        let desk = Desk::new("unnote");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let count = || {
+            desk.ok(&["query", "SELECT (SELECT COUNT(*) FROM vouchers) || ' ' || (SELECT COUNT(*) FROM postings) || ' ' || (SELECT COUNT(*) FROM stock_adjustments) || ' ' || (SELECT SUM(quantity) FROM warehouse_stock_movements) || ' ' || (SELECT COUNT(*) FROM attachments) || ' ' || (SELECT COUNT(*) FROM payroll_accruals) AS n"])["rows"][0]["n"].clone()
+        };
+        let invoice = run(
+            r#"invoice create --kind sale --party Asha --date 2026-06-01 --line "Bolt;qty=5;rate=100" --no-gst"#,
+        );
+        let voucher = invoice["voucher"].to_string();
+        let before = count();
+        let note = run(r#"invoice return 1 --date 2026-06-02 --reason Faulty --line "Bolt;qty=2""#);
+        assert_ne!(count(), before);
+        desk.refused(&["voucher", "delete", &voucher], 1, "note");
+        let file = std::env::temp_dir().join(format!("balance-bill-{}.txt", std::process::id()));
+        std::fs::write(&file, "bill").unwrap();
+        desk.ok(&[
+            "attachment",
+            "add",
+            &note["voucher"].to_string(),
+            "--file",
+            file.to_str().unwrap(),
+        ]);
+        let _ = std::fs::remove_file(&file);
+        let folder = std::env::temp_dir().display().to_string();
+        desk.ok(&["attachment", "save", "1", "--folder", &folder]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bill");
+        let _ = std::fs::remove_file(&file);
+        run(&format!("voucher delete {}", note["voucher"]));
+        assert_eq!(count(), before);
+        run(r#"ledger create Salaries --under "Indirect Expenses""#);
+        run(r#"ledger create Payable --under "Current Liabilities""#);
+        run("pay-head create Basic --kind earning --ledger Salaries");
+        run("employee create Ravi --code E1 --payable Payable");
+        run(r#"salary set E1 --from 2026-04-01 --line "Basic;amount=1000""#);
+        run("payroll run 2026-06");
+        let salary = desk.ok(&["query", "SELECT voucher_id AS n FROM payroll_accruals"])["rows"][0]
+            ["n"]
+            .clone();
+        let salary = salary
+            .as_str()
+            .map_or_else(|| salary.to_string(), str::to_owned);
+        run(&format!("voucher delete {salary}"));
+        assert_eq!(count(), before);
+        desk.ok(&["audit", "verify"]);
+    }
+
+    #[test]
     fn a_partys_price_list_fills_the_rate() {
         let desk = Desk::new("levels");
         desk.traders();

@@ -33,6 +33,7 @@ const REPORTS: Menu = &[
             ("ledger list", "Ledger balances"),
             ("report exceptions", "Exceptions"),
             ("held list", "Held vouchers"),
+            ("attachment list", "Attachments"),
         ],
     ),
     (

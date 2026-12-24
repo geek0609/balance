@@ -181,6 +181,69 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "attachment add",
+        about: "Keep a file such as the supplier's bill with a voucher",
+        writes: true,
+        args: &[VOUCHER, arg("file", File, "File of up to 20 MB").must()],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            let content = c.file("file")?;
+            let name = std::path::Path::new(c.text("file"))
+                .file_name()
+                .map_or_else(|| "File".to_owned(), |name| name.to_string_lossy().into_owned());
+            done(
+                c.store.attach_file(company, voucher, &name, &content)?,
+                format!("{name} attached"),
+            )
+        },
+    },
+    Command {
+        name: "attachment list",
+        about: "Files kept with vouchers",
+        writes: false,
+        args: &[arg("voucher", Number, "One voucher id").bare()],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = c.number("voucher")?;
+            Ok(Output::Table(c.store.attachment_table(company, voucher)?))
+        },
+    },
+    Command {
+        name: "attachment save",
+        about: "Copy an attached file to a folder",
+        writes: false,
+        args: &[
+            arg("attachment", Number, "Attachment id").must().bare(),
+            arg("folder", Text, "Full path of an existing folder").must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let id = c.number("attachment")?.unwrap_or(0);
+            let (name, content) = c.store.attached_file(company, id)?;
+            // The name came from a path once, but it is only a name here.
+            let name: String = name
+                .chars()
+                .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
+                .collect();
+            let path = std::path::Path::new(c.text("folder")).join(name);
+            crate::tables::write_new(&path, &content)?;
+            done(id, format!("Saved {}", path.display()))
+        },
+    },
+    Command {
+        name: "attachment delete",
+        about: "Remove a file from a voucher",
+        writes: true,
+        args: &[arg("attachment", Number, "Attachment id").must().bare()],
+        run: |c| {
+            let company = c.company()?;
+            let id = c.number("attachment")?.unwrap_or(0);
+            c.store.detach_file(company, id)?;
+            done(id, "Attachment removed")
+        },
+    },
+    Command {
         name: "voucher print",
         about: "Receipt, payment voucher or other voucher as a page to print",
         writes: false,

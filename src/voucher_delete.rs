@@ -32,6 +32,20 @@ const OWNED: &[(&str, &str)] = &[
     ("settlement_discounts", "voucher_id"),
     ("advance_vouchers", "voucher_id"),
     ("party_advances", "voucher_id"),
+    // Credit and debit notes, with the goods sent back.
+    ("invoice_credit_notes", "voucher_id"),
+    ("invoice_credit_lines", "note_id"),
+    ("invoice_refund_credits", "note_id"),
+    ("bill_split_note_credits", "note_id"),
+    ("invoice_return_lines", "voucher_id"),
+    ("invoice_return_spans", "return_line_id"),
+    ("order_lot_returns", "invoice_return_line_id"),
+    ("stock_receipt_costs", "adjustment_id"),
+    // Payroll.
+    ("payroll_accruals", "voucher_id"),
+    ("payroll_lines", "accrual_id"),
+    ("payroll_payments", "voucher_id"),
+    ("attachments", "voucher_id"),
     // Invoices.
     ("invoices", "voucher_id"),
     ("invoice_additional_taxes", "invoice_id"),
@@ -81,8 +95,9 @@ fn obstacle(table: &str, column: &str) -> &'static str {
         ("voucher_reversals" | "settlement_reversals" | "invoice_reversals", _) => {
             "It is reversed or reverses another voucher. The pair stays in the books"
         }
-        ("payroll_accruals" | "payroll_payments", _) => {
-            "It belongs to the payroll. Reverse it there"
+        ("payroll_payments", "accrual_id") => "The salary is paid. Delete the payment first",
+        ("invoice_credit_refunds" | "invoice_credit_allocations", _) => {
+            "The credit is refunded or used on another bill. Undo that first"
         }
         ("opening_balances" | "opening_balance_clears" | "opening_bills", _) => {
             "It holds an opening balance. Change the opening balance instead"
@@ -206,7 +221,7 @@ impl Store {
         let orders = tx
             .prepare(
                 "SELECT DISTINCT l.order_id FROM invoice_order_links l JOIN invoices i ON i.id = l.invoice_id
-                 WHERE i.voucher_id = ?1",
+                 WHERE i.voucher_id = ?1 OR i.id IN (SELECT invoice_id FROM invoice_credit_notes WHERE voucher_id = ?1)",
             )?
             .query_map([voucher], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
@@ -216,13 +231,42 @@ impl Store {
             |r| r.get(0),
         )?;
         let mut found = Vec::new();
-        collect(&tx, &links(&tx)?, "vouchers", voucher, &mut found)?;
+        let links = links(&tx)?;
+        collect(&tx, &links, "vouchers", voucher, &mut found)?;
+        // Goods sent back are stock movements of their own.
+        let mut movements = Vec::new();
+        for (table, row) in &found {
+            let reversed: bool = match table.as_str() {
+                "invoice_credit_notes" | "payroll_accruals" | "payroll_payments" => tx.query_row(
+                    &format!(
+                        "SELECT reversal_voucher_id IS NOT NULL FROM {table} WHERE rowid = ?1"
+                    ),
+                    [row],
+                    |r| r.get(0),
+                )?,
+                "invoice_return_lines" => {
+                    movements.push(tx.query_row(
+                        "SELECT adjustment_id FROM invoice_return_lines WHERE id = ?1",
+                        [row],
+                        |r| r.get(0),
+                    )?);
+                    false
+                }
+                _ => false,
+            };
+            if reversed {
+                return Err(Error::Validation(obstacle("voucher_reversals", "").into()));
+            }
+        }
+        for movement in &movements {
+            collect(&tx, &links, "stock_adjustments", *movement, &mut found)?;
+        }
         // The links are checked together at the end, so the order is free.
         tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
         for (table, row) in found.iter().rev() {
             tx.execute(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"), [row])?;
         }
-        if moves_stock {
+        if moves_stock || !movements.is_empty() {
             crate::stock_policy::check_import(&tx, company)?;
         }
         for order in orders {
