@@ -33,10 +33,11 @@ pub enum Source {
     Dispatch,
     Job,
     Scenario,
+    View,
 }
 
 impl Source {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Company,
         Self::Ledger,
         Self::AccountGroup,
@@ -62,6 +63,7 @@ impl Source {
         Self::Dispatch,
         Self::Job,
         Self::Scenario,
+        Self::View,
     ];
 }
 
@@ -200,6 +202,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("name", "budget") => Source::Budget,
         ("name", "recipe") => Source::Recipe,
         ("name", "scenario") => Source::Scenario,
+        ("name", "view") => Source::View,
         ("into" | "other-company", _) => Source::Company,
         ("type" | "voucher-type", _) => Source::VoucherType,
         ("line", "salary") => Source::PayHead,
@@ -255,6 +258,7 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
             .map(|j| (j.id, j.reference))
             .collect(),
         Source::Scenario => names!(store.scenarios(company)),
+        Source::View => names!(store.saved_views(company)),
         Source::Job => store
             .job_orders(company)?
             .into_iter()

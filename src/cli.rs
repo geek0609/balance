@@ -34,6 +34,7 @@ mod stock;
 mod tally;
 mod taxes;
 mod trade;
+mod views;
 mod vouchers;
 
 pub struct Outcome {
@@ -380,6 +381,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         gst::COMMANDS,
         taxes::COMMANDS,
         tally::COMMANDS,
+        views::COMMANDS,
         admin::COMMANDS,
     ]
     .into_iter()
@@ -411,7 +413,7 @@ impl From<Error> for Failure {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Globals {
     database: Option<PathBuf>,
     company: Option<String>,
@@ -422,6 +424,7 @@ struct Globals {
     with_held: bool,
     scenario: Option<String>,
     registration: Option<String>,
+    shape: crate::tables::Shape,
     help: bool,
     remote: bool,
 }
@@ -635,7 +638,17 @@ fn run_command(
         let id = context.store.find_gst_registration(company, name)?;
         context.store.use_gst_registration(Some((company, id)))?;
     }
-    Ok((command.run)(&mut context)?)
+    if !globals.shape.is_empty() && command.writes {
+        return Err(usage("where, sort and columns are for reports and lists"));
+    }
+    let mut output = (command.run)(&mut context)?;
+    if !globals.shape.is_empty() {
+        let Output::Table(table) = &mut output else {
+            return Err(usage("where, sort and columns are for reports and lists"));
+        };
+        table.shape(&globals.shape)?;
+    }
+    Ok(output)
 }
 
 /// Do the work on a temporary copy of the database, leaving the real one as
@@ -714,6 +727,9 @@ fn take_globals(
             "--with-held" => globals.with_held = true,
             "--scenario" => globals.scenario = Some(value()?),
             "--gst-registration" => globals.registration = Some(value()?),
+            "--where" => globals.shape.conditions.push(value()?),
+            "--sort" => globals.shape.sort = Some(value()?),
+            "--columns" => globals.shape.columns = Some(value()?),
             "--help" | "-h" => globals.help = true,
             _ => rest.push(word.clone()),
         }
@@ -962,6 +978,9 @@ const GLOBAL_HELP: &str = "\nOptions for every command:\n  \
     --with-held        Show a report as if held vouchers were posted. See held list\n  \
     --scenario NAME    The same with only the held vouchers of a scenario. See scenario save\n  \
     --gst-registration NAME  Work under another GSTIN of the company. See gst registrations\n  \
+    --where CONDITION  Keep rows of a report or list, such as \"Debit > 1000\" or \"Party ~ traders\". Can be repeated\n  \
+    --sort COLUMN      Sort the rows. -COLUMN puts the largest first\n  \
+    --columns A,B      Show only these columns\n  \
     --help             Show the options of a command\n\n\
     \"balance-cli commands\" lists every command and option as JSON.\n\
     Exit codes: 0 done, 1 refused or failed, 2 wrong usage.\n";
@@ -1037,7 +1056,7 @@ fn catalogue() -> Value {
                 option
             }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held", "scenario", "gst-registration"],
+        "global_options": ["company", "as-user", "database", "format", "output", "dry-run", "with-held", "scenario", "gst-registration", "where", "sort", "columns"],
     })
 }
 
@@ -4782,6 +4801,93 @@ mod tests {
     }
 
     #[test]
+    fn any_report_can_be_filtered_and_sorted() {
+        let desk = Desk::new("shape");
+        desk.traders();
+        for (date, amount) in [
+            ("2026-04-02", "50"),
+            ("2026-04-03", "900"),
+            ("2026-05-04", "70.50"),
+        ] {
+            let debit = format!("Rent={amount}");
+            let credit = format!("Bank={amount}");
+            desk.ok(&[
+                "voucher", "post", "--type", "payment", "--date", date, "--debit", &debit,
+                "--credit", &credit,
+            ]);
+        }
+        let book = [
+            "report",
+            "ledger",
+            "Rent",
+            "--from",
+            "2026-04-01",
+            "--to",
+            "2026-05-31",
+        ];
+        let with = |more: &[&str]| desk.ok(&[&book[..], more].concat());
+        let rows = |value: &Value| value["rows"].as_array().unwrap().clone();
+        let big = with(&[
+            "--where",
+            "Debit > 60",
+            "--sort",
+            "-debit",
+            "--columns",
+            "Date,Debit",
+        ]);
+        assert_eq!(rows(&big)[0]["debit"], "900.00", "{big}");
+        assert_eq!(rows(&big)[1]["debit"], "70.50");
+        assert_eq!(rows(&big)[0].get("balance"), None);
+        assert!(big["notes"][0].as_str().unwrap().contains("Debit > 60"));
+        let may = with(&["--where", "date>=2026-05-01", "--where", "Debit<100"]);
+        assert_eq!(rows(&may)[0]["debit"], "70.50", "{may}");
+        let named = desk.ok(&["ledger", "list", "--where", "asha"]);
+        assert_eq!(rows(&named)[0]["name"], "Asha");
+        // The same under a name.
+        let line = "report ledger Rent --where 'Debit > 60' --sort -Debit";
+        desk.ok(&["view", "save", "Big rent", "--report", line]);
+        let view = desk.ok(&[
+            "view",
+            "run",
+            "big rent",
+            "--from",
+            "2026-05-01",
+            "--to",
+            "2026-05-31",
+        ]);
+        assert_eq!(rows(&view)[0]["debit"], "70.50", "{view}");
+        for (line, reason) in [
+            ("ledger delete Rent", "cannot be a view"),
+            ("report ledger Rent --output x.csv", "Give the others"),
+            ("report ledger", "is required"),
+            ("report ledger 'Rent", "not closed"),
+        ] {
+            desk.refused(&["view", "save", "Bad", "--report", line], 1, reason);
+        }
+        desk.refused(
+            &["view", "run", "big rent", "--as-of", "2026-05-01"],
+            1,
+            "no --as-of",
+        );
+        desk.ok(&["view", "delete", "Big rent"]);
+        assert!(rows(&desk.ok(&["view", "list"])).is_empty());
+        desk.refused(&["ledger", "list", "--where", "Size > 3"], 1, "Use one of");
+        desk.refused(
+            &[
+                "group",
+                "create",
+                "X",
+                "--under",
+                "Capital Account",
+                "--sort",
+                "a",
+            ],
+            2,
+            "for reports",
+        );
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();
@@ -4799,6 +4905,9 @@ mod tests {
                 "with-held",
                 "scenario",
                 "gst-registration",
+                "where",
+                "sort",
+                "columns",
                 "json",
                 "help",
             ];

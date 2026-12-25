@@ -1,7 +1,10 @@
 //! A small report model shared by on-screen tables and Excel, CSV and
 //! printable HTML exports, so every report looks and exports the same way.
 use crate::{Error, Result};
+
+mod shape;
 use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Workbook};
+pub use shape::Shape;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

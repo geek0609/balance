@@ -106,11 +106,12 @@ pub mod tds_returns;
 pub mod terms;
 pub mod trade_reports;
 pub mod valuation;
+pub mod views;
 pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 143;
+const SCHEMA_VERSION: i64 = 144;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -628,6 +629,7 @@ impl Store {
         .chain(gst::FILING_TABLES)
         .chain(job_work::TABLES)
         .chain(held::SCENARIO_TABLES)
+        .chain(views::TABLES)
         .chain(budgets::GROUP_TABLES)
         .chain(group_companies::TABLES)
         .chain(tds_returns::TABLES)
@@ -1286,6 +1288,7 @@ impl Store {
                 // More records are written to the audit log.
                 (142, |_| Ok(())),
                 (143, gst::migrate_ims),
+                (144, views::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -29,6 +29,9 @@ fn tools() -> Value {
         } else {
             json!({
                 "with_held": {"type": "boolean", "description": "Count held vouchers too"},
+                "where": {"type": "array", "items": {"type": "string"}, "description": "Keep rows that fit all conditions, such as \"Debit > 1000\" or \"Party ~ traders\""},
+                "sort": {"type": "string", "description": "Column to sort by. -Column puts the largest first"},
+                "columns": {"type": "string", "description": "Only these columns, separated by commas"},
                 "limit": {"type": "integer", "minimum": 1, "description": "Most rows to return. Defaults to 200"},
             })
         };

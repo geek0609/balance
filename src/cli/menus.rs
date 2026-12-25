@@ -14,6 +14,8 @@ pub const REPORTS: Menu = &[
             ("report cash-flow", "Cash flow"),
             ("report funds-flow", "Funds flow"),
             ("report ratios", "Ratios"),
+            ("view run", "Saved views"),
+            ("view save", "Save a view"),
             ("combined report", "Several companies"),
             ("company link", "Ledger for another company"),
             ("company links", "Ledgers for other companies"),

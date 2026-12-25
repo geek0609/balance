@@ -48,6 +48,19 @@ impl Call {
             Value::Bool(yes) => Ok(*yes),
             _ => Err(usage(format!("\"{name}\" must be true or false"))),
         };
+        let conditions = match &request["where"] {
+            Value::Array(list) => list
+                .iter()
+                .map(|one| one.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| usage("\"where\" must be a list of texts"))?,
+            _ => text("where")?.into_iter().collect(),
+        };
+        let shape = crate::tables::Shape {
+            conditions,
+            sort: text("sort")?,
+            columns: text("columns")?,
+        };
         let name = text("command")?.unwrap_or_default();
         let command = commands()
             .find(|command| command.name == name)
@@ -79,6 +92,7 @@ impl Call {
             with_held: flag("with_held")?,
             scenario: text("scenario")?,
             registration: text("gst_registration")?,
+            shape,
             remote,
             ..Globals::default()
         };
