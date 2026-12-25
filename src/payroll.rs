@@ -183,7 +183,11 @@ fn supported_amount(amount: i128) -> Result<i64> {
     i64::try_from(amount).map_err(|_| Error::Validation("Payroll amount is too large".into()))
 }
 
-pub(crate) fn write_employee(tx: &Connection, company: i64, draft: &EmployeeDraft) -> Result<i64> {
+fn check_employee<'a>(
+    tx: &Connection,
+    company: i64,
+    draft: &'a EmployeeDraft,
+) -> Result<(&'a str, &'a str)> {
     let code = required(&draft.code, "Employee code")?;
     let name = required(&draft.name, "Employee name")?;
     let from = draft.start_date.as_deref().map(parse_date).transpose()?;
@@ -198,6 +202,11 @@ pub(crate) fn write_employee(tx: &Connection, company: i64, draft: &EmployeeDraf
             "Employee payable ledger must be a liability".into(),
         ));
     }
+    Ok((code, name))
+}
+
+pub(crate) fn write_employee(tx: &Connection, company: i64, draft: &EmployeeDraft) -> Result<i64> {
+    let (code, name) = check_employee(tx, company, draft)?;
     let wrote = tx.change(
             "INSERT INTO payroll_employees(company_id, code, code_key, name, department, title, start_date, end_date, payable_ledger_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -251,6 +260,40 @@ impl Store {
         let id = write_employee(&tx, company, draft)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    pub fn update_employee(
+        &mut self,
+        company: i64,
+        employee: i64,
+        draft: &EmployeeDraft,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (code, name) = check_employee(&tx, company, draft)?;
+        let taken: bool = tx.read_row(
+            "SELECT EXISTS(SELECT 1 FROM payroll_employees WHERE company_id = ?1 AND code_key = ?2 AND id != ?3)",
+            params![company, code.to_lowercase(), employee],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(Error::Validation(
+                "This employee code already exists".into(),
+            ));
+        }
+        let changed = tx.change(
+            "UPDATE payroll_employees SET code = ?1, code_key = ?2, name = ?3, department = ?4, title = ?5,
+                    start_date = ?6, end_date = ?7, payable_ledger_id = ?8 WHERE id = ?9 AND company_id = ?10",
+            params![code, code.to_lowercase(), name, draft.department.trim(), draft.title.trim(),
+                canonical_date(draft.start_date.as_deref())?, canonical_date(draft.end_date.as_deref())?,
+                draft.payable_ledger_id, employee, company],
+        )?;
+        if changed != 1 {
+            return Err(Error::Validation("Employee not found".into()));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn employees(&self, company: i64) -> Result<Vec<Employee>> {

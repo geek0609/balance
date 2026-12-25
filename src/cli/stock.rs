@@ -32,6 +32,11 @@ pub(super) const COMMANDS: &[Command] = &[
             NAME,
             arg("unit", Name, "Unit of measure").must(),
             arg("group", Name, "Stock group. Defaults to the first one"),
+            arg(
+                "alias",
+                Text,
+                "Another name to find it by, such as a part number",
+            ),
             arg("description", Text, "Description"),
             arg("opening-qty", Text, "Opening quantity"),
             arg("opening-value", Amount, "Value of the opening quantity"),
@@ -423,6 +428,10 @@ fn item_create(c: &mut Context<'_>) -> Result<Output> {
     }
     if c.flag("service") {
         c.store.set_item_supply(company, id, true)?;
+    }
+    if let Some(alias) = c.given("alias").map(str::to_owned) {
+        c.store
+            .set_alias(company, crate::masters::Master::StockItem, id, &alias)?;
     }
     done(id, format!("Stock item {} created", c.text("name")))
 }

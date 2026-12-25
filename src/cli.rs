@@ -20,6 +20,7 @@ mod goods;
 mod gst;
 mod job;
 mod lookup;
+mod masters;
 mod mcp;
 pub mod menus;
 mod office;
@@ -366,6 +367,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         vouchers::COMMANDS,
         documents::COMMANDS,
         stock::COMMANDS,
+        masters::COMMANDS,
         goods::COMMANDS,
         job::COMMANDS,
         office::COMMANDS,
@@ -4306,6 +4308,120 @@ mod tests {
             due.iter().any(|row| row["for"] == "June 2026, Mumbai"),
             "{due:?}"
         );
+    }
+
+    #[test]
+    fn masters_can_be_changed_and_deleted_while_unused() {
+        let desk = Desk::new("masters");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str, reason: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                reason,
+            );
+        };
+        // Groups.
+        run("group create North --under \"Sundry Debtors\"");
+        run("group create Delhi --under North");
+        run("ledger create Zed --under Delhi --alias Z1 --opening 500 --gst-rate 18");
+        no("group delete Delhi", "ledgers");
+        no("group delete North", "account groups under it");
+        no("group update North --under Delhi", "under itself");
+        no(
+            "group update North --under \"Sales Accounts\"",
+            "same category",
+        );
+        no(
+            "group update \"Sundry Debtors\" --rename Customers",
+            "built in",
+        );
+        no("group update Delhi --rename north", "already exists");
+        run("group update Delhi --rename \"New Delhi\" --under \"Sundry Debtors\"");
+        run("group delete North");
+        // Ledgers, by alias too.
+        run("ledger update z1 --rename \"Zed & Sons\"");
+        no("ledger create Other --under North --alias Z1", "North");
+        no("ledger update Asha --alias Z1", "name of another");
+        run("ledger opening Z1 0");
+        no("ledger opening Z1 0", "no opening balance");
+        run("ledger opening Z1 700");
+        run("ledger delete Z1");
+        no("ledger show Z1", "no ledger");
+        run("group delete \"New Delhi\"");
+        let trial = run("report trial-balance --to 2026-12-31");
+        assert!(!trial.to_string().contains("Zed"));
+        run("invoice create --kind sale --party Asha --date 2026-05-05 --line \"Bolt; qty=1; rate=100\" --number S1");
+        no("ledger delete Asha", "invoices");
+        no("item delete Bolt", "invoices");
+        no("unit delete Nos", "stock items");
+        // Entered under the wrong head.
+        run("ledger create Fuel --under \"Current Assets\"");
+        run("voucher post --type payment --date 2026-05-01 --debit Fuel=50 --credit Bank=50");
+        run("ledger update Fuel --under \"Indirect Expenses\"");
+        let row = desk.row(&["ledger", "list"], "name", "Fuel");
+        assert_eq!(row["group"], "Indirect Expenses");
+        run("ledger update Bank --under \"Bank OD A/c\"");
+        no(
+            "ledger update Asha --under \"Indirect Expenses\"",
+            "same account category",
+        );
+        // Items and their units, godowns and groups.
+        run("unit create Pcs");
+        run("unit create Bag");
+        run("stock-group create Metal");
+        run("item create Nut --unit Pcs --opening-qty 5 --opening-value 50 --alias N1");
+        no("item update Nut --unit Bag", "stock movements");
+        run("item update N1 --rename \"Hex nut\" --group Metal --gst-rate 18 --hsn 7318 --supply goods");
+        no("stock-group delete Metal", "stock items");
+        run("unit update Pcs --rename Pc --decimals 2");
+        let row = desk.row(&["item", "list"], "name", "Hex nut");
+        assert_eq!(row["unit"], "Pc");
+        run("item create Cap --unit Pc");
+        run("item update Cap --unit Bag");
+        run("item delete \"Hex nut\"");
+        run("item delete Cap");
+        run("unit delete Pc");
+        run("stock-group delete Metal");
+        run("godown create Yard");
+        run("godown create Shed --under Yard");
+        no("godown update Yard --under Shed", "under itself");
+        no("godown update Main --rename Shop", "built in");
+        run("godown update Shed --top --rename Barn");
+        run("godown delete Yard");
+        run("item adjust Bolt --qty 1 --value 10 --reason Found --godown Barn");
+        no("godown delete Barn", "stock movements");
+        // The rest.
+        run("centre create Projects");
+        run("centre create Site --under Projects");
+        run("centre update Site --top");
+        run("centre delete Projects");
+        run("price set Bolt --price 90 --list Retail --date 2026-04-01");
+        run("price-list update Retail --rename Walk-in");
+        run("price-list delete Walk-in");
+        run("ledger create Payable --under \"Current Liabilities\"");
+        run("employee create Ravi --code E1 --payable Payable");
+        run("employee update e1 --rename \"Ravi K\" --left 2026-09-30");
+        let row = desk.row(&["employee", "list"], "code", "E1");
+        assert_eq!(row["left"], "2026-09-30");
+        run("pay-head create Basic --kind earning --ledger Rent");
+        no("ledger delete Rent", "pay heads");
+        run("pay-head update Basic --rename \"Basic pay\"");
+        run("pay-head delete \"Basic pay\"");
+        run("employee delete E1");
+        run("voucher-type save Counter --base sales");
+        run("voucher-type delete Counter");
+        run("budget create Plan --from 2026-04-01 --to 2027-03-31 --target Rent=1000");
+        no("ledger delete Rent", "budgets");
+        run("budget delete Plan");
+        run("ledger delete Rent");
+        let log = run("audit list").to_string();
+        assert!(log.contains("Rent"), "{log}");
     }
 
     #[test]

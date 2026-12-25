@@ -1879,17 +1879,9 @@ fn find_unit(store: &Store, company_id: i64, symbol: &str) -> Result<Option<i64>
         .map(|unit| unit.id))
 }
 
-pub(crate) fn create_stock_item_on_connection(
-    conn: &Connection,
-    company_id: i64,
-    name: &str,
-    unit_id: i64,
-    group_id: i64,
-    description: &str,
-) -> Result<i64> {
-    let name = required(name, "Stock item name")?;
-    let unit: String = conn
-        .read_row(
+/// The symbol stock is kept in for a unit, simple or compound.
+pub(crate) fn stock_symbol(conn: &Connection, company_id: i64, unit_id: i64) -> Result<String> {
+    conn.read_row(
             "SELECT COALESCE(stock.symbol, u.symbol) FROM stock_units u
              LEFT JOIN stock_unit_compounds c ON c.unit_id = u.id
              LEFT JOIN stock_units stock ON stock.id = c.stock_unit_id AND stock.company_id = u.company_id
@@ -1902,7 +1894,19 @@ pub(crate) fn create_stock_item_on_connection(
                 Error::Validation("Unit not found in the selected company".into())
             }
             other => Error::Database(other),
-        })?;
+        })
+}
+
+pub(crate) fn create_stock_item_on_connection(
+    conn: &Connection,
+    company_id: i64,
+    name: &str,
+    unit_id: i64,
+    group_id: i64,
+    description: &str,
+) -> Result<i64> {
+    let name = required(name, "Stock item name")?;
+    let unit = stock_symbol(conn, company_id, unit_id)?;
     let group_exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_groups WHERE id = ?1 AND company_id = ?2)",
         params![group_id, company_id],

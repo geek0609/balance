@@ -1,6 +1,12 @@
 //! Finding companies, ledgers and other records by name or id.
 use super::Context;
-use crate::{Error, InvoiceKind, Result, VoucherKind};
+use crate::{masters::Master, Error, InvoiceKind, Result, VoucherKind};
+
+fn listed(list: &[(i64, String)], name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    list.iter()
+        .any(|(_, known)| known.trim().to_lowercase() == name)
+}
 
 /// Pick a record by exact name, by id, or fail with the closest names.
 pub(crate) fn pick(what: &str, wanted: &str, list: &[(i64, String)]) -> Result<i64> {
@@ -122,6 +128,11 @@ impl Context<'_> {
             .into_iter()
             .map(|l| (l.id, l.name))
             .collect();
+        if !listed(&list, name) {
+            if let Some(ledger) = self.store.by_alias(Master::Ledger, company, name)? {
+                return Ok(ledger);
+            }
+        }
         pick("ledger", name, &list)
     }
     pub fn ledger(&self, company: i64, arg: &str) -> Result<i64> {
@@ -146,9 +157,11 @@ impl Context<'_> {
             .into_iter()
             .map(|i| (i.id, i.name))
             .collect();
-        let named = |(_, known): &(i64, String)| known.trim().eq_ignore_ascii_case(name.trim());
-        if !list.iter().any(named) {
+        if !listed(&list, name) {
             if let Some(item) = self.store.item_by_code(company, name)? {
+                return Ok(item);
+            }
+            if let Some(item) = self.store.by_alias(Master::StockItem, company, name)? {
                 return Ok(item);
             }
         }

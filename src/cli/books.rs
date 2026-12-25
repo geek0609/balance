@@ -11,6 +11,11 @@ use crate::{
 use serde_json::json;
 
 const NAME: Arg = arg("name", Text, "Name").must().bare();
+const ALIAS: Arg = arg(
+    "alias",
+    Text,
+    "Another name to find it by, such as a short code",
+);
 const LEDGER: Arg = arg("ledger", Name, "Ledger").must().bare();
 const REASON: Arg = arg("reason", Text, "Why the change is made").must();
 
@@ -211,6 +216,7 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             NAME,
             arg("under", Name, "Account group").must(),
+            ALIAS,
             arg("opening", Text, "Opening balance, such as 5000 or 5000 Cr"),
             arg("opening-date", Date, "Defaults to the start of the financial year"),
             GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, ACCOUNT_NUMBER, IFSC, ACCOUNT_NAME, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
@@ -225,6 +231,7 @@ pub(super) const COMMANDS: &[Command] = &[
             LEDGER,
             arg("rename", Text, "New name"),
             arg("under", Name, "New account group"),
+            ALIAS,
             GSTIN, STATE, COUNTRY, ADDRESS, PINCODE, EMAIL, PHONE, PAN, ACCOUNT_NUMBER, IFSC, ACCOUNT_NAME, REGISTRATION, TAX_HEAD, HSN, GST_RATE, CESS_RATE, TAXABILITY,
         ],
         run: ledger_update,
@@ -235,7 +242,7 @@ pub(super) const COMMANDS: &[Command] = &[
         writes: true,
         args: &[
             LEDGER,
-            arg("amount", Text, "Such as 5000 for debit or 5000 Cr for credit").must().bare(),
+            arg("amount", Text, "Such as 5000 for debit or 5000 Cr for credit. 0 takes it away").must().bare(),
             arg("date", Date, "Defaults to the start of the financial year"),
         ],
         run: |c| {
@@ -243,6 +250,10 @@ pub(super) const COMMANDS: &[Command] = &[
             let ledger = c.ledger(company, "ledger")?;
             let date = c.date("date")?;
             let text = c.text("amount").to_owned();
+            if sided_amount(&text)? == 0 {
+                c.store.remove_opening_balance(company, ledger)?;
+                return done(ledger, "Opening balance removed");
+            }
             let id = set_opening(c, company, ledger, &text, date)?;
             done(id, "Opening balance saved")
         },
@@ -639,6 +650,10 @@ fn save_ledger_facts(c: &mut Context<'_>, company: i64, ledger: i64) -> Result<(
     }
     if details != before {
         c.store.save_ledger_details(company, ledger, &details)?;
+    }
+    if let Some(alias) = c.given("alias").map(str::to_owned) {
+        c.store
+            .set_alias(company, crate::masters::Master::Ledger, ledger, &alias)?;
     }
     Ok(())
 }

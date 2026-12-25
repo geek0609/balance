@@ -57,6 +57,7 @@ mod kept;
 pub mod ledgers;
 pub mod letters;
 pub mod manufacturing;
+pub mod masters;
 pub mod migration;
 mod ocr;
 pub mod opening;
@@ -106,7 +107,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 141;
+const SCHEMA_VERSION: i64 = 142;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -1278,6 +1279,8 @@ impl Store {
                 (138, gst::migrate_registrations),
                 (139, print_setup::migrate_bank),
                 (141, indexes::migrate),
+                // More records are written to the audit log.
+                (142, |_| Ok(())),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1980,81 +1983,82 @@ impl Store {
         })
     }
 }
+/// The groups every company starts with, each after the one it is under.
+const GROUPS: &[(&str, Category, Option<&str>)] = &[
+    ("Asset", Category::Asset, None),
+    ("Liability", Category::Liability, None),
+    ("Equity", Category::Equity, None),
+    ("Income", Category::Income, None),
+    ("Expense", Category::Expense, None),
+    ("Current Assets", Category::Asset, Some("Asset")),
+    ("Fixed Assets", Category::Asset, Some("Asset")),
+    ("Investments", Category::Asset, Some("Asset")),
+    ("Bank Accounts", Category::Asset, Some("Current Assets")),
+    ("Cash-in-Hand", Category::Asset, Some("Current Assets")),
+    ("Sundry Debtors", Category::Asset, Some("Current Assets")),
+    ("Stock-in-Hand", Category::Asset, Some("Current Assets")),
+    ("Deposits (Asset)", Category::Asset, Some("Current Assets")),
+    (
+        "Loans & Advances (Asset)",
+        Category::Asset,
+        Some("Current Assets"),
+    ),
+    (
+        "Current Liabilities",
+        Category::Liability,
+        Some("Liability"),
+    ),
+    (
+        "Sundry Creditors",
+        Category::Liability,
+        Some("Current Liabilities"),
+    ),
+    (
+        "Duties & Taxes",
+        Category::Liability,
+        Some("Current Liabilities"),
+    ),
+    (
+        "Provisions",
+        Category::Liability,
+        Some("Current Liabilities"),
+    ),
+    ("Loans (Liability)", Category::Liability, Some("Liability")),
+    (
+        "Secured Loans",
+        Category::Liability,
+        Some("Loans (Liability)"),
+    ),
+    (
+        "Unsecured Loans",
+        Category::Liability,
+        Some("Loans (Liability)"),
+    ),
+    (
+        "Bank OD A/c",
+        Category::Liability,
+        Some("Loans (Liability)"),
+    ),
+    (
+        "Bank OCC A/c",
+        Category::Liability,
+        Some("Loans (Liability)"),
+    ),
+    ("Branch / Divisions", Category::Liability, Some("Liability")),
+    ("Suspense A/c", Category::Liability, Some("Liability")),
+    ("Misc. Expenses (ASSET)", Category::Asset, Some("Asset")),
+    ("Capital Account", Category::Equity, Some("Equity")),
+    ("Reserves & Surplus", Category::Equity, Some("Equity")),
+    ("Sales Accounts", Category::Income, Some("Income")),
+    ("Direct Incomes", Category::Income, Some("Income")),
+    ("Indirect Incomes", Category::Income, Some("Income")),
+    ("Purchase Accounts", Category::Expense, Some("Expense")),
+    ("Direct Expenses", Category::Expense, Some("Expense")),
+    ("Indirect Expenses", Category::Expense, Some("Expense")),
+];
 fn seed_groups(conn: &Connection, company_id: i64) -> Result<()> {
-    let groups = [
-        ("Asset", Category::Asset, None),
-        ("Liability", Category::Liability, None),
-        ("Equity", Category::Equity, None),
-        ("Income", Category::Income, None),
-        ("Expense", Category::Expense, None),
-        ("Current Assets", Category::Asset, Some("Asset")),
-        ("Fixed Assets", Category::Asset, Some("Asset")),
-        ("Investments", Category::Asset, Some("Asset")),
-        ("Bank Accounts", Category::Asset, Some("Current Assets")),
-        ("Cash-in-Hand", Category::Asset, Some("Current Assets")),
-        ("Sundry Debtors", Category::Asset, Some("Current Assets")),
-        ("Stock-in-Hand", Category::Asset, Some("Current Assets")),
-        ("Deposits (Asset)", Category::Asset, Some("Current Assets")),
-        (
-            "Loans & Advances (Asset)",
-            Category::Asset,
-            Some("Current Assets"),
-        ),
-        (
-            "Current Liabilities",
-            Category::Liability,
-            Some("Liability"),
-        ),
-        (
-            "Sundry Creditors",
-            Category::Liability,
-            Some("Current Liabilities"),
-        ),
-        (
-            "Duties & Taxes",
-            Category::Liability,
-            Some("Current Liabilities"),
-        ),
-        (
-            "Provisions",
-            Category::Liability,
-            Some("Current Liabilities"),
-        ),
-        ("Loans (Liability)", Category::Liability, Some("Liability")),
-        (
-            "Secured Loans",
-            Category::Liability,
-            Some("Loans (Liability)"),
-        ),
-        (
-            "Unsecured Loans",
-            Category::Liability,
-            Some("Loans (Liability)"),
-        ),
-        (
-            "Bank OD A/c",
-            Category::Liability,
-            Some("Loans (Liability)"),
-        ),
-        (
-            "Bank OCC A/c",
-            Category::Liability,
-            Some("Loans (Liability)"),
-        ),
-        ("Branch / Divisions", Category::Liability, Some("Liability")),
-        ("Suspense A/c", Category::Liability, Some("Liability")),
-        ("Misc. Expenses (ASSET)", Category::Asset, Some("Asset")),
-        ("Capital Account", Category::Equity, Some("Equity")),
-        ("Reserves & Surplus", Category::Equity, Some("Equity")),
-        ("Sales Accounts", Category::Income, Some("Income")),
-        ("Direct Incomes", Category::Income, Some("Income")),
-        ("Indirect Incomes", Category::Income, Some("Income")),
-        ("Purchase Accounts", Category::Expense, Some("Expense")),
-        ("Direct Expenses", Category::Expense, Some("Expense")),
-        ("Indirect Expenses", Category::Expense, Some("Expense")),
-    ];
     let mut ids = HashMap::new();
-    for (name, category, parent) in groups {
+    for &(name, category, parent) in GROUPS {
         let parent_id = parent.map(|p| ids[p]);
         conn.change("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![company_id, name, category.as_str(), parent_id])?;
         ids.insert(name, conn.last_insert_rowid());

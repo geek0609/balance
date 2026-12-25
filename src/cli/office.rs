@@ -1261,7 +1261,7 @@ fn centre(c: &Context<'_>, company: i64, name: &str) -> Result<i64> {
     pick("cost centre", name, &list)
 }
 
-fn employee(c: &Context<'_>, company: i64) -> Result<i64> {
+pub(super) fn employee(c: &Context<'_>, company: i64) -> Result<i64> {
     let wanted = c.text("employee");
     let list = c.store.employees(company)?;
     if let Some(found) = list

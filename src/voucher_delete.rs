@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
 /// Links, by table and first column, whose rows are part of what they point to.
-const OWNED: &[(&str, &str)] = &[
+pub(crate) const OWNED: &[(&str, &str)] = &[
     ("postings", "voucher_id"),
     ("bank_clearance_events", "voucher_id"),
     ("bank_instruments", "voucher_id"),
@@ -115,13 +115,39 @@ fn obstacle(table: &str, column: &str) -> &'static str {
     }
 }
 
-struct Link {
-    child: String,
+pub(crate) struct Link {
+    pub child: String,
     /// Child and parent columns.
-    columns: Vec<(String, String)>,
+    pub columns: Vec<(String, String)>,
 }
 
-fn links(conn: &Connection) -> Result<HashMap<String, Vec<Link>>> {
+impl Link {
+    /// The rows that point to a row of the parent table.
+    pub fn rows(&self, conn: &Connection, table: &str, row: i64) -> Result<Vec<i64>> {
+        let on: Vec<String> = self
+            .columns
+            .iter()
+            .map(|(from, to)| format!("c.\"{from}\" = p.\"{to}\""))
+            .collect();
+        Ok(conn
+            .prepare_cached(&format!(
+                "SELECT c.rowid FROM \"{table}\" p JOIN \"{}\" c ON {} WHERE p.rowid = ?1",
+                self.child,
+                on.join(" AND ")
+            ))?
+            .query_map([row], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+pub(crate) fn delete_rows(conn: &Connection, rows: &[(String, i64)]) -> Result<()> {
+    for (table, row) in rows.iter().rev() {
+        conn.change(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"), [row])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn links(conn: &Connection) -> Result<HashMap<String, Vec<Link>>> {
     let mut statement = conn.prepare(
         "SELECT m.name, f.id, f.\"table\", f.\"from\", COALESCE(f.\"to\", 'rowid')
          FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
@@ -149,9 +175,10 @@ fn links(conn: &Connection) -> Result<HashMap<String, Vec<Link>>> {
     Ok(found)
 }
 
-fn collect(
+pub(crate) fn collect(
     conn: &Connection,
     links: &HashMap<String, Vec<Link>>,
+    owned: &[(&str, &str)],
     table: &str,
     row: i64,
     found: &mut Vec<(String, i64)>,
@@ -161,24 +188,12 @@ fn collect(
     }
     found.push((table.to_owned(), row));
     for link in links.get(table).into_iter().flatten() {
-        let on: Vec<String> = link
-            .columns
-            .iter()
-            .map(|(from, to)| format!("c.\"{from}\" = p.\"{to}\""))
-            .collect();
-        let rows = conn
-            .prepare_cached(&format!(
-                "SELECT c.rowid FROM \"{table}\" p JOIN \"{}\" c ON {} WHERE p.rowid = ?1",
-                link.child,
-                on.join(" AND ")
-            ))?
-            .query_map([row], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let rows = link.rows(conn, table, row)?;
         if rows.is_empty() {
             continue;
         }
         let column = link.columns[0].0.as_str();
-        if !OWNED.contains(&(link.child.as_str(), column)) {
+        if !owned.contains(&(link.child.as_str(), column)) {
             // A row that is going anyway, through another of its links.
             if rows.iter().all(|id| {
                 found
@@ -190,7 +205,7 @@ fn collect(
             return Err(Error::Validation(obstacle(&link.child, column).into()));
         }
         for id in rows {
-            collect(conn, links, &link.child, id, found)?;
+            collect(conn, links, owned, &link.child, id, found)?;
         }
     }
     Ok(())
@@ -261,7 +276,7 @@ impl Store {
         )?;
         let mut found = Vec::new();
         let links = links(&tx)?;
-        collect(&tx, &links, "vouchers", voucher, &mut found)?;
+        collect(&tx, &links, OWNED, "vouchers", voucher, &mut found)?;
         // Goods sent back are stock movements of their own.
         let mut movements = Vec::new();
         for (table, row) in &found {
@@ -288,13 +303,18 @@ impl Store {
             }
         }
         for movement in &movements {
-            collect(&tx, &links, "stock_adjustments", *movement, &mut found)?;
+            collect(
+                &tx,
+                &links,
+                OWNED,
+                "stock_adjustments",
+                *movement,
+                &mut found,
+            )?;
         }
         // The links are checked together at the end, so the order is free.
         tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
-        for (table, row) in found.iter().rev() {
-            tx.change(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"), [row])?;
-        }
+        delete_rows(&tx, &found)?;
         if moves_stock || !movements.is_empty() {
             crate::stock_policy::check_import(&tx, company)?;
         }

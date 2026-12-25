@@ -1,6 +1,6 @@
 //! Renaming and regrouping accounts while preserving their classification.
 use crate::sharing::Cached as _;
-use crate::{required, Error, Result, Store};
+use crate::{required, Category, Error, Result, Store};
 use rusqlite::params;
 
 #[derive(Debug, Clone)]
@@ -54,9 +54,16 @@ impl Store {
                 other => Error::Database(other),
             })?;
         if group_category != category {
-            return Err(Error::Validation(
-                "The new group must have the same account category".into(),
-            ));
+            crate::masters::may_change_kind(
+                &tx,
+                ledger,
+                Category::parse(&category)?,
+                Category::parse(&group_category)?,
+            )?;
+            tx.change(
+                "UPDATE ledgers SET category = ?1 WHERE id = ?2",
+                params![group_category, ledger],
+            )?;
         }
         if old_name != name || old_group != Some(group) {
             tx.change("INSERT INTO ledger_revisions(company_id, ledger_id, name, group_id) VALUES (?1, ?2, ?3, ?4)", params![company, ledger, old_name, old_group])?;
