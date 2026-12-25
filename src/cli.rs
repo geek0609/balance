@@ -12,6 +12,7 @@ use std::{
 mod admin;
 mod assets;
 mod books;
+mod classes;
 mod currency;
 mod documents;
 pub mod entry;
@@ -382,6 +383,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         taxes::COMMANDS,
         tally::COMMANDS,
         views::COMMANDS,
+        classes::COMMANDS,
         admin::COMMANDS,
     ]
     .into_iter()
@@ -748,6 +750,13 @@ fn find(words: &[&str]) -> Option<(&'static Command, usize)> {
 
 /// Read words such as "--date today" into named values.
 fn parse(command: &Command, words: &[String]) -> std::result::Result<Map<String, Value>, Failure> {
+    let values = gather(command, words)?;
+    check(command, &values)?;
+    Ok(values)
+}
+
+/// Read the options without asking whether any are missing.
+fn gather(command: &Command, words: &[String]) -> std::result::Result<Map<String, Value>, Failure> {
     let mut given: Vec<(String, Value)> = Vec::new();
     let mut words = words.iter();
     let mut plain = false;
@@ -799,7 +808,6 @@ fn parse(command: &Command, words: &[String]) -> std::result::Result<Map<String,
             }
         }
     }
-    check(command, &values)?;
     Ok(values)
 }
 
@@ -4885,6 +4893,94 @@ mod tests {
             2,
             "for reports",
         );
+    }
+
+    #[test]
+    fn a_class_shares_a_voucher_over_cost_centres() {
+        let desk = Desk::new("classes");
+        desk.traders();
+        desk.ok(&["centre", "create", "North"]);
+        desk.ok(&["centre", "create", "South"]);
+        desk.refused(
+            &["centre", "class", "Offices", "--share", "North=60"],
+            1,
+            "100 percent",
+        );
+        desk.ok(&[
+            "centre", "class", "Offices", "--share", "North=60", "--share", "South=40",
+        ]);
+        desk.ok(&[
+            "voucher",
+            "post",
+            "--type",
+            "payment",
+            "--date",
+            "2026-04-05",
+            "--debit",
+            "Rent=100.01",
+            "--credit",
+            "Bank=100.01",
+            "--centre-class",
+            "offices",
+        ]);
+        let report = desk
+            .ok(&[
+                "centre",
+                "report",
+                "--from",
+                "2026-04-01",
+                "--to",
+                "2026-04-30",
+            ])
+            .to_string();
+        assert!(
+            report.contains("60.00") && report.contains("40.01"),
+            "{report}"
+        );
+        desk.ok(&["centre", "delete-class", "Offices"]);
+        // Usual options under a name. What is typed wins.
+        desk.ok(&["ledger", "create", "Freight", "--under", "Indirect Incomes"]);
+        desk.ok(&[
+            "voucher-class",
+            "save",
+            "Local",
+            "--for",
+            "invoice",
+            "--options",
+            "--ledger Sales --charge Freight=20",
+        ]);
+        desk.refused(
+            &[
+                "voucher-class",
+                "save",
+                "Bad",
+                "--for",
+                "invoice",
+                "--options",
+                "--number 5",
+            ],
+            1,
+            "cannot keep",
+        );
+        let sale = |more: &[&str]| {
+            let line = [
+                "invoice",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                "Asha",
+                "--date",
+                "2026-04-06",
+                "--line",
+                "Bolt; qty=1; rate=50",
+                "--class",
+                "local",
+            ];
+            desk.ok(&[&line[..], more].concat())["total"].clone()
+        };
+        assert_eq!(sale(&[]), "70.00");
+        assert_eq!(sale(&["--charge", "Freight=5"]), "55.00");
     }
 
     #[test]

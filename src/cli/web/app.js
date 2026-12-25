@@ -620,19 +620,47 @@ function sheet(table) {
     return { class: ("leads " + row.style).trim(), tabIndex: 0, onclick: to, onkeydown: (event) => event.key === "Enter" && to() };
   };
   const body = el("tbody");
-  const fill = (from) => {
-    body.append(...table.rows.slice(from, from + 500).map((row) => el("tr", { class: row.style, ...lead(row) },
+  let rows = table.rows;
+  let turn = 0;
+  const fill = (from, mine) => {
+    if (mine !== turn) return;
+    body.append(...rows.slice(from, from + 500).map((row) => el("tr", { class: row.style, ...lead(row) },
       row.cells.map((cell, at) => {
         const td = el("td", { class: table.columns[at].number ? "number" : "" }, cell);
         if (at === 0 && row.indent) td.style.paddingLeft = 12 + row.indent * 18 + "px";
         return td;
       }))));
     // Long reports are drawn in pieces, so that the page answers at once.
-    if (from + 500 < table.rows.length) setTimeout(() => fill(from + 500));
+    if (from + 500 < rows.length) setTimeout(() => fill(from + 500, mine));
   };
-  fill(0);
+  fill(0, turn);
+  const value = (row, at) => {
+    const text = String(row.cells[at] ?? "");
+    return table.columns[at].number && text ? Number(text.replace(/[^\d.-]/g, "")) : text.toLowerCase();
+  };
+  // Up, down, and back to the order of the report.
+  const sort = (at, head) => {
+    const next = { none: "ascending", ascending: "descending", descending: "none" }[head.getAttribute("aria-sort") || "none"];
+    for (const other of head.parentNode.children) other.setAttribute("aria-sort", "none");
+    head.setAttribute("aria-sort", next);
+    rows = table.rows;
+    if (next !== "none") {
+      const sign = next === "ascending" ? 1 : -1;
+      const plain = rows.filter((row) => row.style !== "total" && row.style !== "group");
+      const some = plain.length ? plain : rows.filter((row) => row.style !== "total");
+      rows = some.map((row) => ({ ...row, indent: 0 })).sort((a, b) => {
+        const [x, y] = [value(a, at), value(b, at)];
+        if (x === "" || y === "") return (x === "") - (y === "");
+        return x < y ? -sign : x > y ? sign : 0;
+      }).concat(table.rows.filter((row) => row.style === "total"));
+    }
+    turn += 1;
+    body.replaceChildren();
+    fill(0, turn);
+  };
   return el("div", { class: "sheet", tabIndex: 0 }, el("table", {}, el("thead", {}, el("tr", {},
-    table.columns.map((column) => el("th", { scope: "col", class: column.number ? "number" : "" }, column.name)))), body));
+    table.columns.map((column, at) => el("th", { scope: "col", class: column.number ? "number" : "" },
+      el("button", { type: "button", class: "sort", title: "Sort by this column", onclick: (event) => sort(at, event.currentTarget.parentNode) }, column.name))))), body));
 }
 
 // Printed pages are shown without letting them run anything.

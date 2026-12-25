@@ -96,6 +96,7 @@ form.fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(215
 .sheet { overflow: auto; max-height: calc(100vh - 150px); border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
 .sheet table { border-collapse: separate; border-spacing: 0; width: 100%; }
 .sheet th { position: sticky; top: 0; background: var(--alt); text-align: left; font-size: 13px; font-weight: 600; padding: 8px 12px; border-bottom: 1px solid var(--strong); white-space: nowrap; }
+.sheet th .sort { all: unset; cursor: pointer; } .sheet th .sort:focus-visible { outline: 2px solid var(--accent); } .sheet th[aria-sort=ascending] .sort::after { content: " \2191"; } .sheet th[aria-sort=descending] .sort::after { content: " \2193"; }
 .sheet td { padding: 6px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .sheet .number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sheet tr.total td { font-weight: 600; border-top: 1px solid var(--strong); background: var(--alt); }

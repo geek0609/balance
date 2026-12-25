@@ -102,8 +102,8 @@ pub(super) const INVOICE_ARGS: [Arg; 20] = [
         "Allow the customer's credit limit to be exceeded",
     ),
 ];
-const INVOICE_CREATE: [Arg; 23] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 23];
+const INVOICE_CREATE: [Arg; 24] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 24];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
     while index < 21 {
@@ -112,6 +112,11 @@ const INVOICE_CREATE: [Arg; 23] = {
     }
     args[21] = super::currency::CURRENCY;
     args[22] = super::currency::EXCHANGE_RATE;
+    args[23] = arg(
+        "class",
+        Name,
+        "Voucher class that fills in what is left out",
+    );
     args
 };
 
@@ -152,6 +157,8 @@ pub(super) const COMMANDS: &[Command] = &[
             TYPE, DATE, DEBIT, CREDIT, NARRATION, NUMBER,
             arg("cheque", Text, "Cheque number, to print it later"),
             arg("payee", Text, "Name on the cheque. Defaults to the other ledger"),
+            arg("class", Name, "Voucher class that fills in what is left out"),
+            arg("centre-class", Name, "Share its income and expense out by this cost centre class"),
         ],
         run: voucher_post,
     },
@@ -395,6 +402,7 @@ pub(super) fn party_lines(
 
 fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
+    super::classes::fill(c, company, "voucher post")?;
     let (kind, own) = entry_type(c, company, c.text("type"))?;
     let date = c.date_or_today("date")?;
     let postings = postings(c, company)?;
@@ -403,6 +411,10 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
             "Give at least one --debit and one --credit".into(),
         ));
     }
+    let class = c
+        .optional("centre-class")
+        .map(|name| super::office::cost_class(c, company, name))
+        .transpose()?;
     let number = typed_number(c, company, kind, own.as_ref(), &date)?;
     let narration = c.text("narration").to_owned();
     let party_lines = party_lines(c, company, &postings)?;
@@ -424,6 +436,9 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
         }
         None => crate::voucher_types::base_name(kind),
     };
+    if let Some(class) = class {
+        c.store.apply_cost_class(company, id, class)?;
+    }
     let mut message = format!("{label} {number} posted");
     if let Some(cheque) = c.optional("cheque") {
         let cheque = Cheque {
@@ -838,6 +853,7 @@ pub(super) fn plain_line(item: i64, godown: i64, quantity: i64, rate: i64) -> In
 
 fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
+    super::classes::fill(c, company, "invoice create")?;
     let kind = invoice_kind(c.text("kind"));
     let party = c.ledger(company, "party")?;
     let mut draft = invoice_draft(c, company, kind, party)?;

@@ -109,7 +109,7 @@ fn view(c: &Context<'_>, company: i64) -> Result<i64> {
 }
 
 /// Words as in a shell, with either kind of quotes.
-fn words(line: &str) -> Result<Vec<String>> {
+pub(super) fn words(line: &str) -> Result<Vec<String>> {
     let mut all = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;

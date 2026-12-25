@@ -339,6 +339,75 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "centre class",
+        about: "Save a class that shares amounts over cost centres, such as Offices --share North=60 --share South=40",
+        writes: true,
+        args: &[
+            arg("name", Text, "Name. A class that has it gets the new shares").must().bare(),
+            arg("share", Text, "Cost centre=percent. Together 100").must().many(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let mut shares = Vec::new();
+            for entry in c.list("share") {
+                let (name, percent) = pair(entry)?;
+                shares.push((centre(c, company, &name)?, crate::gst::parse_percent(&percent)?));
+            }
+            let name = c.text("name").to_owned();
+            let id = c.store.save_cost_class(company, &name, &shares)?;
+            done(id, format!("Class {name} saved"))
+        },
+    },
+    Command {
+        name: "centre classes",
+        about: "Classes and their shares",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            let mut table = ReportTable::new(
+                "Cost centre classes",
+                &c.store.company_name(company)?,
+                "",
+                &[("Name", Column::Text), ("Cost centre", Column::Text), ("Share", Column::Percent)],
+            );
+            for class in c.store.cost_classes(company)? {
+                for (_, centre, percent) in class.shares {
+                    table.push(vec![class.name.clone().into(), centre.into(), percent.into()]);
+                }
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
+        name: "centre apply",
+        about: "Share out all income and expense lines of a voucher by a class",
+        writes: true,
+        args: &[
+            arg("voucher", Number, "Voucher id").must().bare(),
+            arg("class", Name, "Cost centre class").must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let class = cost_class(c, company, c.text("class"))?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            let lines = c.store.apply_cost_class(company, voucher, class)?;
+            done(voucher, format!("{lines} lines shared out"))
+        },
+    },
+    Command {
+        name: "centre delete-class",
+        about: "Delete a class. What it shared out stays",
+        writes: true,
+        args: &[arg("class", Name, "Cost centre class").must().bare()],
+        run: |c| {
+            let company = c.company()?;
+            let class = cost_class(c, company, c.text("class"))?;
+            c.store.delete_cost_class(company, class)?;
+            done(class, "Class deleted")
+        },
+    },
+    Command {
         name: "centre report",
         about: "Income and expense by cost centre",
         writes: false,
@@ -1639,4 +1708,14 @@ fn payroll_run(c: &mut Context<'_>) -> Result<Output> {
             "employer": format_amount(s.employer_contributions),
         })).collect::<Vec<_>>(),
     })))
+}
+
+pub(super) fn cost_class(c: &Context<'_>, company: i64, name: &str) -> Result<i64> {
+    let list: Vec<_> = c
+        .store
+        .cost_classes(company)?
+        .into_iter()
+        .map(|class| (class.id, class.name))
+        .collect();
+    pick("cost centre class", name, &list)
 }

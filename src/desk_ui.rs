@@ -6,7 +6,7 @@ use balance::{
         forms::{self, Answer, Form, Input, Source},
         menus::{follow, label, sentence, title, Menu, ACCESS, BANK, GST, REPORTS},
     },
-    tables::{Cell, ColumnKind, ReportTable},
+    tables::{Cell, ColumnKind, ReportTable, Shape},
 };
 use eframe::egui::{self, RichText};
 use serde_json::{json, Map, Value};
@@ -42,6 +42,11 @@ pub(crate) struct Desk {
     /// Reports to return to after following a row.
     trail: Vec<(Form, Map<String, Value>)>,
     names: HashMap<Source, Vec<(i64, String)>>,
+    /// What to keep and how to sort the rows of the report shown.
+    find: String,
+    sort: Option<String>,
+    /// The rows left, with the choice they were worked out for.
+    chosen: Option<(String, Option<String>, Result<ReportTable, String>)>,
 }
 
 impl Desk {
@@ -73,6 +78,9 @@ impl Desk {
             search: String::new(),
             trail: Vec::new(),
             names: HashMap::new(),
+            find: String::new(),
+            sort: None,
+            chosen: None,
         })
     }
 
@@ -410,6 +418,7 @@ impl App {
             rehearse,
         );
         desk.rehearsed = rehearse;
+        desk.chosen = None;
         let saved = desk.form.writes && !rehearse;
         match answer {
             Ok(answer) => {
@@ -708,6 +717,9 @@ impl App {
         let mut report = None;
         let mut change = None;
         let mut print = None;
+        let mut find = std::mem::take(&mut desk.find);
+        let mut sort = desk.sort.take();
+        let mut chosen = desk.chosen.take();
         match &desk.shown {
             None => {}
             Some(Err(error)) => {
@@ -719,12 +731,47 @@ impl App {
                 }
                 match shown {
                     Shown::Table(table) => {
+                        let plain = find.trim().is_empty() && sort.is_none();
+                        let known = chosen
+                            .as_ref()
+                            .is_some_and(|(f, s, _)| *f == find && *s == sort);
+                        if plain {
+                            chosen = None;
+                        } else if !known {
+                            let words = find.trim();
+                            let shape = Shape {
+                                conditions: (!words.is_empty())
+                                    .then(|| words.to_owned())
+                                    .into_iter()
+                                    .collect(),
+                                sort: sort.clone(),
+                                columns: None,
+                            };
+                            let mut left = table.clone();
+                            let left = left
+                                .shape(&shape)
+                                .map(|()| left)
+                                .map_err(|error| error.to_string());
+                            chosen = Some((find.clone(), sort.clone(), left));
+                        }
+                        let left = chosen.as_ref().map(|(_, _, left)| left);
+                        let table = left.and_then(|left| left.as_ref().ok()).unwrap_or(table);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&table.subtitle).color(p.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut find)
+                                    .hint_text("Find, or Amount > 5000")
+                                    .desired_width(190.0),
+                            );
                             report = table_ui::export_bar(ui, table);
                         });
+                        if let Some(Err(error)) = left {
+                            ui.weak(error);
+                        }
                         ui.add_space(4.0);
-                        if let Some(row) = table_ui::show(ui, desk.form.name, table, 520.0) {
+                        if let Some(row) =
+                            table_ui::show_sortable(ui, desk.form.name, table, 520.0, &mut sort)
+                        {
                             opened = table.rows[row].key;
                         }
                     }
@@ -823,6 +870,9 @@ impl App {
                 }
             }
         }
+        desk.find = find;
+        desk.sort = sort;
+        desk.chosen = chosen;
         match report {
             Some(Ok(message)) => self.message = message,
             Some(Err(error)) => self.failure(error),

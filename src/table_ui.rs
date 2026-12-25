@@ -54,6 +54,27 @@ pub(crate) fn show(
     table: &ReportTable,
     max_height: f32,
 ) -> Option<usize> {
+    draw(ui, id, table, max_height, None)
+}
+
+/// The same with column names that sort the rows. The clicked one is left in `sort`.
+pub(crate) fn show_sortable(
+    ui: &mut egui::Ui,
+    id: &str,
+    table: &ReportTable,
+    max_height: f32,
+    sort: &mut Option<String>,
+) -> Option<usize> {
+    draw(ui, id, table, max_height, Some(sort))
+}
+
+fn draw(
+    ui: &mut egui::Ui,
+    id: &str,
+    table: &ReportTable,
+    max_height: f32,
+    mut sort: Option<&mut Option<String>>,
+) -> Option<usize> {
     const ROW: f32 = 27.0;
     const PAD: f32 = 10.0;
     let p = theme::ui_palette(ui);
@@ -98,14 +119,14 @@ pub(crate) fn show(
         .id_salt((id, "h"))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let draw = |ui: &egui::Ui,
-                        rect: egui::Rect,
-                        i: usize,
-                        x: f32,
-                        text: &str,
-                        font: &FontId,
-                        color,
-                        indent: f32| {
+            let paint = |ui: &egui::Ui,
+                         rect: egui::Rect,
+                         i: usize,
+                         x: f32,
+                         text: &str,
+                         font: &FontId,
+                         color,
+                         indent: f32| {
                 let cell = egui::Rect::from_min_size(
                     egui::pos2(x, rect.top()),
                     Vec2::new(widths[i], rect.height()),
@@ -140,12 +161,41 @@ pub(crate) fn show(
             );
             let mut x = head.left();
             for (i, column) in table.columns.iter().enumerate() {
-                draw(
+                let mut name = column.name.clone();
+                if let Some(sort) = sort.as_deref_mut() {
+                    let area = egui::Rect::from_min_size(
+                        egui::pos2(x, head.top()),
+                        Vec2::new(widths[i], head.height()),
+                    );
+                    let response = ui
+                        .interact(area, ui.id().with((id, "sort", i)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Sort by this column");
+                    let down = format!("-{}", column.name);
+                    let up = sort.as_deref() == Some(column.name.as_str());
+                    let is_down = sort.as_deref() == Some(down.as_str());
+                    if up {
+                        name.push_str(" ↑");
+                    } else if is_down {
+                        name.push_str(" ↓");
+                    }
+                    // Up, down, and back to the order of the report.
+                    if response.clicked() {
+                        *sort = if up {
+                            Some(down)
+                        } else if is_down {
+                            None
+                        } else {
+                            Some(column.name.clone())
+                        };
+                    }
+                }
+                paint(
                     ui,
                     head,
                     i,
                     x,
-                    &column.name,
+                    &name,
                     &theme::semibold(12.5),
                     p.text_muted,
                     0.0,
@@ -201,7 +251,7 @@ pub(crate) fn show(
                             } else {
                                 p.text
                             };
-                            draw(ui, rect, i, x, &text, font, color, indent);
+                            paint(ui, rect, i, x, &text, font, color, indent);
                             x += widths[i];
                         }
                         let enter = response.has_focus()

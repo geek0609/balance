@@ -29,6 +29,7 @@ pub mod cli;
 pub mod company;
 pub mod compliance;
 pub mod contacts;
+pub mod cost_classes;
 pub mod costs;
 pub mod currencies;
 pub mod details;
@@ -107,11 +108,12 @@ pub mod terms;
 pub mod trade_reports;
 pub mod valuation;
 pub mod views;
+pub mod voucher_classes;
 pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 144;
+const SCHEMA_VERSION: i64 = 146;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -630,6 +632,8 @@ impl Store {
         .chain(job_work::TABLES)
         .chain(held::SCENARIO_TABLES)
         .chain(views::TABLES)
+        .chain(cost_classes::TABLES)
+        .chain(voucher_classes::TABLES)
         .chain(budgets::GROUP_TABLES)
         .chain(group_companies::TABLES)
         .chain(tds_returns::TABLES)
@@ -1289,6 +1293,8 @@ impl Store {
                 (142, |_| Ok(())),
                 (143, gst::migrate_ims),
                 (144, views::migrate),
+                (145, cost_classes::migrate),
+                (146, voucher_classes::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -9,6 +9,4 @@ replacing Tally for daily work.
 4. File directly with the e-invoice and e-way bill portals.
 5. Run the quarterly TDS and TCS files through Protean's validation utility, and add Form 144, the last quarter of Form 138 and corrections.
 6. Try bank statements, downloaded and scanned, from more real banks.
-7. Voucher classes and cost centre classes, which fill in a voucher's usual ledgers and shares.
-8. Saved report views, and filters and sorting for every report.
-9. Try the Invoice Management System file on the live portal, and write GSTR-4 as a file.
+7. Try the Invoice Management System file on the live portal, and write GSTR-4 as a file.
