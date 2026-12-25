@@ -67,6 +67,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("terms", Text, "Terms and conditions"),
             arg("upi", Text, "UPI address to be paid at, printed as a code with the amount"),
             arg("copies", Number, "Copies of each sales invoice, 1 to 3"),
+            arg("bank", Name, "Bank ledger that invoices ask to be paid into. Its account number and IFSC are printed"),
             arg("no-pictures", Flag, "Remove the logo and signature"),
         ],
         run: |c| {
@@ -90,6 +91,9 @@ pub(super) const COMMANDS: &[Command] = &[
             }
             if let Some(copies) = c.number("copies")? {
                 setup.copies = copies.try_into().unwrap_or(0);
+            }
+            if c.optional("bank").is_some() {
+                setup.bank = Some(c.ledger(company, "bank")?);
             }
             c.store.save_print_setup(company, &setup)?;
             done(company, "Print setup saved")
@@ -335,14 +339,30 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "batch",
         about: "Run many changes from JSON, after trying them all on a copy",
         writes: true,
-        args: &[arg(
-            "file",
-            File,
-            "Lines of {\"command\": \"voucher post\", \"args\": {...}}, or \"-\" for standard input",
-        )
-        .must()
-        .bare()],
+        args: &[
+            arg(
+                "file",
+                File,
+                "Lines of {\"command\": \"voucher post\", \"args\": {...}}, or \"-\" for standard input",
+            )
+            .bare(),
+            arg("entries", Fields, "The same entries as JSON objects, instead of a file").many(),
+        ],
         run: batch,
+    },
+    Command {
+        name: "serve",
+        about: "Open the books to browsers and agents on other computers",
+        writes: false,
+        args: super::serve::OPTIONS,
+        run: |_| Err(Error::Validation("This starts from the command line".into())),
+    },
+    Command {
+        name: "mcp",
+        about: "Talk to an AI agent over the Model Context Protocol on standard input and output",
+        writes: false,
+        args: &[],
+        run: |_| Err(Error::Validation("This starts from the command line".into())),
     },
 ];
 

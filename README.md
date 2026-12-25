@@ -43,6 +43,18 @@ balance-cli tally migrate
 - `balance-cli batch entries.jsonl` runs many changes. They are first tried together on a copy, and nothing is written when one of them is refused.
 - `balance-cli query "SELECT ..."` reads the database directly and refuses anything that would change it.
 
+## Browsers and AI agents
+
+`balance-cli serve` opens the books to a browser, with reports, entry forms and printing for every command. On its own it listens on this computer only and prints an address with a one-time key in it. `--listen 0.0.0.0:8790` opens it to the network, which needs at least one user with a password; connections are encrypted, with a certificate you name or one it makes. The desktop app does the same under **Users & audit log**. Everyone works under their own name and role, and changes are in the audit log.
+
+Agents have three ways in:
+
+- `balance-cli mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io) on standard input and output. Add it to an agent with a configuration such as `{"mcpServers": {"balance": {"command": "balance-cli", "args": ["mcp", "--company", "Demo Traders"]}}}`. It offers three tools: finding commands, reading the books and changing them, so that an agent can be allowed to read without being allowed to write.
+- `/mcp` on a running server speaks the same protocol over HTTP. `POST /api/login` with `user`, `password` and `"token": true` gives the bearer token to send.
+- `POST /api/run` takes `{"command": "report trial-balance", "args": {...}, "company": "Demo Traders", "dry_run": false}` and answers in JSON, CSV, HTML or Excel by `format`. `GET /api/commands` lists the commands.
+
+Files sent by a browser or program travel with the request; paths, backups, encryption and the move from Tally stay with the computer that has the books.
+
 Set `BALANCE_COMPANY` and `BALANCE_DATABASE` to avoid repeating `--company` and `--database`.
 
 ## Feature status at a glance
@@ -56,7 +68,7 @@ Set `BALANCE_COMPANY` and `BALANCE_DATABASE` to avoid repeating `--company` and 
 | GST | Rates, automatic tax, GSTR-1 with amendments, GSTR-3B, GSTR-9 and composition figures, GSTR-2B matching, e-invoice and e-way bill files, reverse-charge journals, credit set-off and payment, tax invoices | Direct filing with the portal |
 | Tax and payroll | Invoice tax tools, TDS and TCS with deposits, monthly payroll from salary structures, payslips, salary payments, provident fund and ESI returns and income tax on salaries, quarterly TDS and TCS return files | Form 138 for the last quarter, Form 144 and corrections |
 | Banking | Payment and receipt vouchers, clearance, CSV, Excel, PDF and scanned statements and automatic matching | Instruments and integrations |
-| Command line | Books, orders, invoices, stock, GST, banking, payroll, reports, batches and Tally migration with JSON output | Remaining desktop features |
+| Command line and network | Books, orders, invoices, stock, GST, banking, payroll, reports, batches and Tally migration with JSON output; a browser app and the Model Context Protocol for agents | Remaining desktop features |
 | Data exchange | Guided move from Tally with balance checks, XML import, database snapshots and restore to a new file | APIs and more source formats |
 | Administration | Users with roles, passwords, a sealed audit log of every change, automatic backups and encryption of the books with a passphrase (Windows) | Encryption on other systems |
 
@@ -73,7 +85,7 @@ These capabilities are implemented at a basic level; their coverage, usability a
 - **Foreign currencies:** set a company base currency, define foreign currency precision and record dated exchange rates with history. Preview a foreign journal, receipt, payment or transfer in both currencies. Each line converts to base hundredths and the voucher must balance in both currencies. Use a separate income or expense ledger for any rounding difference. The saved voucher retains the original foreign amounts and selected rate. An ordinary voucher reversal preserves those amounts at the original rate. The foreign voucher register shows both currencies. Invoices, receipts and payments can be in a foreign currency too, and `currency revalue` posts the exchange gain or loss.
 - **Accounting reports:** a searchable day book with date and voucher-type filters; ledger activity with opening, running and closing balances; a sales and purchase invoice register filtered by date, type, party or search; date-filtered trial balance with debit, credit and difference totals, account-group trial balance, profit and loss, and balance-sheet summaries. Group totals include descendant groups and use current ledger classifications. Export the filtered day book, ledger activity, invoice register, trial balances, outstanding invoices and party outstanding summaries to new CSV files. The invoice register shows original totals and includes settlements and reversals from all saved dates. Outstanding reports support an as-of date.
 - **Printable ledger statements:** export a selected ledger and date range as HTML with company and account details, opening and closing balances, and dated voucher references, debits, credits and running balances.
-- **Printed invoices:** add a logo, a signature, terms and conditions, up to three marked copies and a UPI code that carries the amount with `balance-cli company print-setup` or from GST returns, Setup. Receipts, payment vouchers and journals print too.
+- **Printed invoices:** choose the bank account to be paid into, add a logo, a signature, terms and conditions, up to three marked copies and a UPI code that carries the amount with `balance-cli company print-setup` or from GST returns, Setup. Receipts, payment vouchers and journals print too.
 - **Cost centres:** create company-specific centres and subcentres. Split a saved income or expense posting across centres, with any remainder left unallocated. Changes require a reason and retain the saved splits in history. Reverse ordinary vouchers or invoices to carry their allocations into the counter-entry. Review or export income, expenses and net amounts for a date range, with direct figures, totals including subcentres, unallocated amounts and the company total. Reports use current allocations. Period locks protect allocation changes. Clear a voucher’s allocations before editing its postings. Opening entries and balance sheet postings remain outside the allocation workflow.
 - **Fixed assets:** `asset create` keeps cost, first day of use, method and rate or life. `asset depreciate --to` writes off every asset with one journal, monthly or yearly with the same result, and `asset sell` posts the last depreciation and the profit or loss. `report depreciation` prints the schedule of cost, depreciation and value. `report tax-depreciation` works out income-tax depreciation by block, with half the rate for assets used under 180 days. Additional depreciation is not included.
 - **Cost categories:** `centre create --category Projects` starts a second way to split the same amounts. Each category shares out the whole amount on its own, and Tally's categories come over with the move.

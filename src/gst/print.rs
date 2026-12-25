@@ -416,11 +416,11 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
         h.push_str("<div class=\"row\" style=\"border-bottom:0\"><div>");
         if s.outward && !s.note {
             let bank = self.conn.prepare_cached(
-                "SELECT d.account_holder, COALESCE(NULLIF(d.bank_name, ''), l.name), d.account_number, d.ifsc, d.branch
+                &format!("{} SELECT d.account_holder, COALESCE(NULLIF(d.bank_name, ''), l.name), d.account_number, d.ifsc, d.branch
                  FROM ledger_details d JOIN ledgers l ON l.id = d.ledger_id
-                 WHERE d.company_id = ?1 AND d.account_number != '' AND l.category IN ('Asset', 'Liability')
-                 ORDER BY l.id LIMIT 1",
-            )?.query_map([company], |r| {
+                 WHERE d.company_id = ?1 AND d.account_number != '' AND l.group_id IN (SELECT id FROM bank)
+                 ORDER BY l.id != ?2, l.id LIMIT 1", crate::banking::BANKS),
+            )?.query_map([company, setup.bank.unwrap_or(0)], |r| {
                 Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])
             })?.next().transpose()?;
             if let Some([holder, bank, account, ifsc, branch]) = bank {

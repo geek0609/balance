@@ -20,6 +20,19 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The bank account that invoices ask to be paid into.
+pub(crate) fn migrate_bank(conn: &Connection) -> Result<()> {
+    let there: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('print_setups') WHERE name = 'bank_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        conn.execute_batch("ALTER TABLE print_setups ADD COLUMN bank_id INTEGER;")?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrintSetup {
     /// Pictures as data addresses, so that a printed page needs no other file.
@@ -29,6 +42,9 @@ pub struct PrintSetup {
     pub upi: String,
     /// Copies of a sales invoice.
     pub copies: u32,
+    /// Bank ledger to be paid into. The first one with an account number
+    /// when it is not chosen.
+    pub bank: Option<i64>,
 }
 
 impl Default for PrintSetup {
@@ -39,6 +55,7 @@ impl Default for PrintSetup {
             terms: String::new(),
             upi: String::new(),
             copies: 1,
+            bank: None,
         }
     }
 }
@@ -180,7 +197,7 @@ impl Store {
         Ok(self
             .conn
             .prepare_cached(
-                "SELECT logo, signature, terms, upi, copies FROM print_setups WHERE company_id = ?1",
+                "SELECT logo, signature, terms, upi, copies, bank_id FROM print_setups WHERE company_id = ?1",
             )?
             .query_row([company], |r| {
                 Ok(PrintSetup {
@@ -189,6 +206,7 @@ impl Store {
                     terms: r.get(2)?,
                     upi: r.get(3)?,
                     copies: r.get(4)?,
+                    bank: r.get(5)?,
                 })
             })
             .optional()?
@@ -205,12 +223,29 @@ impl Store {
         if !(1..=3).contains(&setup.copies) {
             return Err(Error::Validation("Print 1, 2 or 3 copies".into()));
         }
+        if let Some(bank) = setup.bank {
+            let ours: bool = self.conn.query_row(
+                &format!(
+                    "{} SELECT EXISTS(SELECT 1 FROM ledgers WHERE company_id = ?1 AND id = ?2
+                       AND group_id IN (SELECT id FROM bank))",
+                    crate::banking::BANKS
+                ),
+                [company, bank],
+                |r| r.get(0),
+            )?;
+            if !ours {
+                return Err(Error::Validation(
+                    "Choose a ledger under Bank Accounts to be paid into".into(),
+                ));
+            }
+        }
         self.conn.execute(
-            "INSERT INTO print_setups(company_id, logo, signature, terms, upi, copies)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO print_setups(company_id, logo, signature, terms, upi, copies, bank_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(company_id) DO UPDATE SET logo = excluded.logo, signature = excluded.signature,
-                 terms = excluded.terms, upi = excluded.upi, copies = excluded.copies",
-            params![company, setup.logo, setup.signature, setup.terms.trim(), upi, setup.copies],
+                 terms = excluded.terms, upi = excluded.upi, copies = excluded.copies,
+                 bank_id = excluded.bank_id",
+            params![company, setup.logo, setup.signature, setup.terms.trim(), upi, setup.copies, setup.bank],
         )?;
         Ok(())
     }

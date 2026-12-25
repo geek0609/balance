@@ -19,9 +19,13 @@ mod goods;
 mod gst;
 mod job;
 mod lookup;
+mod mcp;
+pub mod menus;
 mod office;
 mod pos;
+mod remote;
 mod reporting;
+pub mod serve;
 mod sheet;
 mod stock;
 mod tally;
@@ -142,6 +146,8 @@ pub(crate) struct Context<'a> {
     company: Option<String>,
     values: Map<String, Value>,
     progress: bool,
+    /// Asked for from another computer, whose paths mean nothing here.
+    remote: bool,
 }
 
 impl<'a> Context<'a> {
@@ -157,6 +163,7 @@ impl<'a> Context<'a> {
             company,
             values,
             progress: false,
+            remote: false,
         }
     }
 }
@@ -409,6 +416,7 @@ struct Globals {
     scenario: Option<String>,
     registration: Option<String>,
     help: bool,
+    remote: bool,
 }
 
 const FORMATS: &[&str] = &["table", "json", "csv", "html", "xlsx"];
@@ -437,9 +445,13 @@ pub fn run(args: &[String]) -> Outcome {
 
 impl Globals {
     fn company(&self) -> Option<String> {
-        self.company
-            .clone()
-            .or_else(|| std::env::var("BALANCE_COMPANY").ok())
+        let usual = || std::env::var("BALANCE_COMPANY").ok();
+        let company = self.company.clone();
+        if self.remote {
+            company
+        } else {
+            company.or_else(usual)
+        }
     }
     fn format(&self) -> &str {
         match (&self.format, &self.output) {
@@ -483,6 +495,23 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
         return Ok(command_help(command).into_bytes());
     }
     let values = parse(command, &rest[used..])?;
+    match command.name {
+        "serve" => return serve::run(globals, &values),
+        "mcp" => {
+            let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
+            mcp::talk(input, output, |request| mcp::local(globals, request))
+                .map_err(|e| Error::Validation(format!("The agent went away: {e}")))?;
+            return Ok(Vec::new());
+        }
+        _ => {}
+    }
+    let (mut store, database) = open_books(globals, command.name == "database create")?;
+    let output = perform(command, values, &mut store, &database, globals)?;
+    render(output, globals)
+}
+
+/// The books the options and the environment name, with the user signed in.
+fn open_books(globals: &Globals, create: bool) -> std::result::Result<(Store, PathBuf), Failure> {
     let database = match &globals.database {
         Some(path) => path.clone(),
         None => default_database()?,
@@ -490,7 +519,7 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
     if let Ok(passphrase) = std::env::var("BALANCE_PASSPHRASE") {
         crate::encryption::give_passphrase(&passphrase);
     }
-    let mut store = if globals.database.is_some() && command.name != "database create" {
+    let mut store = if globals.database.is_some() && !create {
         Store::open_existing(&database)?
     } else {
         Store::open(&database)?
@@ -508,33 +537,43 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
         };
         store.sign_in(&user, &password)?;
     }
+    Ok((store, database))
+}
+
+/// Run a command for real, as a rehearsal or with held vouchers.
+fn perform(
+    command: &Command,
+    values: Map<String, Value>,
+    store: &mut Store,
+    database: &Path,
+    globals: &Globals,
+) -> std::result::Result<Output, Failure> {
     let _turn = (command.writes && !globals.dry_run)
-        .then(|| crate::sharing::take_turn(&database))
+        .then(|| crate::sharing::take_turn(database))
         .transpose()?;
-    let output = if command.writes && globals.dry_run {
-        let mut output = rehearse(&store, |copy| {
-            run_command(command, values, copy, &database, globals)
+    if command.writes && globals.dry_run {
+        let mut output = rehearse(store, |copy| {
+            run_command(command, values, copy, database, globals)
         })?;
         if let Output::Value(Value::Object(object)) = &mut output {
             object.insert("dry_run".into(), json!(true));
         }
-        output
+        Ok(output)
     } else if globals.with_held || globals.scenario.is_some() {
         if command.writes {
             return Err(usage("--with-held and --scenario are for reports"));
         }
-        rehearse(&store, |copy| {
-            let context = Context::new(copy, &database, globals.company(), values.clone());
+        rehearse(store, |copy| {
+            let context = Context::new(copy, database, globals.company(), values.clone());
             let (company, day) = (context.company()?, last_day(&context)?);
             copy.unrestricted(|copy| {
                 copy.include_held(company, &day, globals.scenario.as_deref())
             })?;
-            run_command(command, values, copy, &database, globals)
-        })?
+            run_command(command, values, copy, database, globals)
+        })
     } else {
-        run_command(command, values, &mut store, &database, globals)?
-    };
-    render(output, globals)
+        run_command(command, values, store, database, globals)
+    }
 }
 
 fn run_command(
@@ -545,7 +584,8 @@ fn run_command(
     globals: &Globals,
 ) -> std::result::Result<Output, Failure> {
     let mut context = Context::new(store, database, globals.company(), values);
-    context.progress = std::io::stderr().is_terminal();
+    context.progress = !globals.remote && std::io::stderr().is_terminal();
+    context.remote = globals.remote;
     if let Some(name) = &globals.registration {
         let company = context.company()?;
         let id = context.store.find_gst_registration(company, name)?;
@@ -952,13 +992,31 @@ fn catalogue() -> Value {
 /// {"command": "voucher post", "args": {...}}. The whole list is tried on a
 /// copy first, and the books change only when every entry succeeds there.
 fn batch(context: &mut Context<'_>) -> Result<Output> {
-    let bytes = context.file("file")?;
+    let fail =
+        |e: serde_json::Error| Error::Validation(format!("The batch is not valid JSON: {e}"));
+    let given = context
+        .list("entries")
+        .iter()
+        .map(|entry| match entry {
+            Value::String(text) => serde_json::from_str(text).map_err(fail),
+            other => Ok(other.clone()),
+        })
+        .collect::<Result<Vec<Value>>>()?;
+    let bytes = match (context.optional("file"), given.is_empty()) {
+        (Some(_), true) => context.file("file")?,
+        (None, false) => Vec::new(),
+        _ => {
+            return Err(Error::Validation(
+                "Give the entries or a file with them".into(),
+            ))
+        }
+    };
     let text = String::from_utf8(bytes)
         .map_err(|_| Error::Validation("The batch must be UTF-8 text".into()))?;
     let text = text.trim_start_matches('\u{feff}').trim();
-    let fail =
-        |e: serde_json::Error| Error::Validation(format!("The batch is not valid JSON: {e}"));
-    let entries: Vec<Value> = if text.starts_with('[') {
+    let entries: Vec<Value> = if !given.is_empty() {
+        given
+    } else if text.starts_with('[') {
         serde_json::from_str(text).map_err(fail)?
     } else {
         serde_json::Deserializer::from_str(text)
@@ -989,6 +1047,14 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
         if !command.writes || command.name == "batch" {
             return Err(refuse(format!("\"{name}\" cannot be used in a batch")));
         }
+        if context.remote {
+            remote::allowed(command).map_err(|f| refuse(f.message))?;
+            if command.args.iter().any(|a| a.kind == Kind::File) {
+                return Err(refuse(format!(
+                    "\"{name}\" takes a file, so run it on its own"
+                )));
+            }
+        }
         let empty = Map::new();
         let values = parse_json(command, entry["args"].as_object().unwrap_or(&empty))
             .map_err(|failure| refuse(failure.message))?;
@@ -1000,6 +1066,7 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
     }
     let default = context.company.clone();
     let database = context.database;
+    let remote = context.remote;
     let play = |store: &mut Store| -> std::result::Result<Vec<Value>, Failure> {
         let mut results = Vec::with_capacity(steps.len());
         for (index, (command, values, company)) in steps.iter().enumerate() {
@@ -1009,6 +1076,7 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
                 company: company.clone().or_else(|| default.clone()),
                 values: values.clone(),
                 progress: false,
+                remote,
             };
             match (command.run)(&mut context) {
                 Ok(Output::Value(value)) => results.push(value),
@@ -4054,6 +4122,25 @@ mod tests {
                 &sent[2]["amount"]
             ],
             ["12345678", "NEFT", "1000.00"]
+        );
+        // Customers are told to pay into the company's bank, not a supplier's.
+        run(
+            "invoice create --kind sale --party Asha --number PAY1 --line \"Bolt; qty=1; rate=10\"",
+        );
+        let page = || {
+            let page = run("invoice print PAY1 --format html");
+            page.as_str().unwrap().to_owned()
+        };
+        assert!(!page().contains("Pay to"));
+        run("ledger update Bank --account-number 555000111 --ifsc hdfc0004321");
+        run("ledger create Second --under \"Bank Accounts\" --account-number 777000222");
+        assert!(page().contains("555000111") && !page().contains("12345678"));
+        run("company print-setup --bank Second");
+        assert!(page().contains("777000222") && !page().contains("555000111"));
+        desk.refused(
+            &["company", "print-setup", "--bank", "Metro"],
+            1,
+            "under Bank Accounts",
         );
     }
 

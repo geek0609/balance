@@ -35,6 +35,36 @@ pub enum Source {
     Scenario,
 }
 
+impl Source {
+    pub const ALL: [Self; 25] = [
+        Self::Company,
+        Self::Ledger,
+        Self::AccountGroup,
+        Self::StockItem,
+        Self::StockGroup,
+        Self::Unit,
+        Self::Godown,
+        Self::CostCentre,
+        Self::Employee,
+        Self::PayHead,
+        Self::PriceList,
+        Self::Budget,
+        Self::Recipe,
+        Self::Invoice,
+        Self::Order,
+        Self::Quotation,
+        Self::Note,
+        Self::VoucherType,
+        Self::Asset,
+        Self::TaxBlock,
+        Self::Batch,
+        Self::StockJournal,
+        Self::Dispatch,
+        Self::Job,
+        Self::Scenario,
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Text,
@@ -86,7 +116,10 @@ fn hidden(name: &str) -> bool {
         name,
         "database auto-backup" | "database encrypt" | "database decrypt"
     );
-    matches!(group, "database" | "query" | "batch" | "tally") && !shown
+    matches!(
+        group,
+        "database" | "query" | "batch" | "tally" | "serve" | "mcp"
+    ) && !shown
         || matches!(name, "company list" | "company create")
 }
 

@@ -37,6 +37,7 @@ mod invoice_refund_ui;
 mod manufacturing_ui;
 mod memo;
 mod migration_ui;
+mod network_ui;
 mod opening_bill_ui;
 mod order_ui;
 mod payroll_ui;

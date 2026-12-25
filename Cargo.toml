@@ -27,6 +27,8 @@ getrandom = "0.3"
 qrcodegen = "1.8"
 calamine = { version = "0.40.0", features = ["chrono"] }
 pdf-extract = "0.12.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 # Dependencies are built once, so optimise them: SQLite, password hashing and
 # XML make the test suite several times slower otherwise.

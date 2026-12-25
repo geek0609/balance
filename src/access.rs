@@ -565,6 +565,22 @@ impl Store {
         outcome
     }
 
+    /// Changes when the user's password does. Nobody may be signed in yet.
+    pub(crate) fn password_mark(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1 AND active = 1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|hash| {
+                let mark = Sha256::digest(hash.as_bytes());
+                mark.iter().map(|b| format!("{b:02x}")).collect()
+            }))
+    }
+
     pub fn sign_out(&mut self) -> Result<()> {
         self.session.set(None);
         if self.has_users()? {
@@ -631,6 +647,15 @@ impl Store {
 
     /// Change a user's role or stop them from signing in.
     pub fn update_user(&mut self, id: i64, role: Role, active: bool) -> Result<()> {
+        if self.signed_in().map(|user| user.role) != Some(Role::Owner) {
+            return Err(Error::Validation("Only an owner can change users".into()));
+        }
+        // SQLite reads the whole row for this, also the password hash, which
+        // is hidden from every role.
+        self.unrestricted(|store| store.change_user(id, role, active))
+    }
+
+    fn change_user(&mut self, id: i64, role: Role, active: bool) -> Result<()> {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
             "UPDATE users SET role = ?1, active = ?2 WHERE id = ?3",

@@ -523,7 +523,7 @@ pub fn escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn plain(value: i128, places: usize) -> String {
+pub(crate) fn plain(value: i128, places: usize) -> String {
     let digits = format!("{:0>width$}", value.unsigned_abs(), width = places + 1);
     let (whole, fraction) = digits.split_at(digits.len() - places);
     format!("{}{whole}.{fraction}", if value < 0 { "-" } else { "" })

@@ -428,6 +428,8 @@ pub(crate) struct Shell {
     message_seen: String,
     message_since: Option<Instant>,
     pub last_failure: String,
+    /// Lets browsers on other computers in, while it is there.
+    pub(crate) network: crate::network_ui::Network,
     /// The books as last seen, to notice what others save.
     seen: Option<(Instant, i64)>,
 }

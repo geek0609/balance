@@ -9,6 +9,7 @@ use crate::{
     Error, Result,
 };
 use chrono::{Datelike, NaiveDate};
+use serde_json::json;
 
 const DETAIL: Arg = arg(
     "detail",
@@ -18,6 +19,52 @@ const DETAIL: Arg = arg(
 const COMPARE: Arg = arg("compare", Flag, "Add the same period of the year before");
 
 pub(super) const COMMANDS: &[Command] = &[
+    Command {
+        name: "report summary",
+        about: "Key figures: profit so far, what is owed and overdue, and low stock",
+        writes: false,
+        args: &[AS_OF],
+        run: |c| {
+            let company = c.company()?;
+            let day = c.date_or_today("as-of")?;
+            let figures = c.store.key_figures(company, &day)?;
+            let money = |hundredths: i128| crate::tables::plain(hundredths, 2);
+            let mut owed = [(0_i128, 0_usize, 0_i128, 0_usize); 2];
+            for bill in c.store.outstanding_invoices(company, &day)? {
+                if bill.outstanding == 0 {
+                    continue;
+                }
+                let side = &mut owed[usize::from(bill.kind == crate::InvoiceKind::Purchase)];
+                side.0 += bill.outstanding;
+                side.1 += 1;
+                if bill.overdue_days.is_some_and(|days| days > 0) {
+                    side.2 += bill.outstanding;
+                    side.3 += 1;
+                }
+            }
+            let side = |(all, bills, late, late_bills): (i128, usize, i128, usize)| {
+                json!({
+                    "outstanding": money(all),
+                    "bills": bills,
+                    "overdue": money(late),
+                    "overdue_bills": late_bills,
+                })
+            };
+            Ok(Output::Value(json!({
+                "company": c.store.company_name(company)?,
+                "from": figures.from,
+                "to": day,
+                "income": money(figures.income),
+                "expenses": money(figures.expenses),
+                "profit": money(figures.profit),
+                "assets": money(figures.assets),
+                "liabilities": money(figures.liabilities),
+                "receivable": side(owed[0]),
+                "payable": side(owed[1]),
+                "low_stock_items": c.store.low_stock(company, Some(&day))?.len(),
+            })))
+        },
+    },
     Command {
         name: "report trial-balance",
         about: "Trial balance with opening, movement and closing",
