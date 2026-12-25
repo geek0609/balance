@@ -110,7 +110,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 142;
+const SCHEMA_VERSION: i64 = 143;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -608,6 +608,7 @@ impl Store {
         .iter()
         .chain(details::TABLES)
         .chain(gst::TABLES)
+        .chain(gst::IMS_TABLES)
         .chain(migration::TABLES)
         .chain(access::TABLES)
         .chain(salaries::TABLES)
@@ -1284,6 +1285,7 @@ impl Store {
                 (141, indexes::migrate),
                 // More records are written to the audit log.
                 (142, |_| Ok(())),
+                (143, gst::migrate_ims),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

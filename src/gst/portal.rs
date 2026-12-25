@@ -70,7 +70,7 @@ fn day(date: &str) -> String {
 
 /// Invoice numbers compared the way people write them: case, punctuation and
 /// leading zeros do not matter.
-fn plain_number(text: &str) -> String {
+pub(super) fn plain_number(text: &str) -> String {
     let mut out = String::new();
     let mut digits = String::new();
     for c in text.to_uppercase().chars().chain(['/']) {

@@ -1989,6 +1989,24 @@ mod tests {
             (&json!("100000.00"), &json!("500.00")),
             "{form}"
         );
+        run("ledger create Mill --under \"Sundry Creditors\" --state Karnataka --gstin 29AAPFU0939F1ZR --registration Regular");
+        run("invoice create --kind purchase --party Mill --number P1 --date 2026-07-05 --line \"Wheat;qty=100;rate=50\"");
+        let year = run("gst gstr4 --from 2026-04-01 --to 2027-03-31 --rate 1");
+        let value = |name: &str| {
+            let row = year["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["particulars"] == name);
+            row.unwrap_or_else(|| panic!("{name}: {year}"))["taxable_value"].clone()
+        };
+        assert_eq!(value("4A  From registered suppliers"), "5000.00");
+        assert_eq!(value("At 5%"), "5000.00");
+        assert_eq!(value("2026-04-01 to 2026-06-30"), "100000.00");
+        assert_eq!(
+            value("6  Sales in the year, at the composition rate"),
+            "100000.00"
+        );
         let paid = run("gst pay-composition --from 2026-04-01 --to 2026-06-30 --rate 1 --expense \"Turnover tax\" --bank \"Main Bank\" --challan 9 --date 2026-07-18");
         assert_eq!(paid["paid"], "1000.00");
         desk.refused(
@@ -3244,6 +3262,115 @@ mod tests {
         assert_eq!(
             (&matched["rows"][1]["result"], &matched["rows"][1]["number"]),
             (&json!("Matched"), &json!("s-42"))
+        );
+        // The Invoice Management System.
+        let doc = |number: &str, taxable: i64, tax: i64, blocked: &str| {
+            json!({"stin": "27AAPFU0939F1ZV", "inum": number, "idt": "02-06-2026", "inv_typ": "R", "srcform": "R1",
+                "rtnprd": "062026", "action": "N", "pos": "29", "val": taxable + tax, "txval": taxable, "iamt": tax,
+                "camt": 0, "samt": 0, "cess": 0, "ispendactblocked": blocked, "srcfilstatus": "Filed", "hash": "x"})
+        };
+        let credit = json!({"stin": "27AAPFU0939F1ZV", "nt_num": "CR-9", "nt_dt": "12-06-2026", "inv_typ": "R", "srcform": "R1",
+            "rtnprd": "062026", "action": "N", "pos": "29", "val": 118, "txval": 100, "iamt": 18, "camt": 0, "samt": 0, "cess": 0, "ispendactblocked": "N"});
+        let load = |last: Value| {
+            let theirs = json!({"data": {"rtin": "29AAGCB7383J1Z4", "b2b": [
+                doc("s-42", 10000, 1800, "N"), last], "b2bcn": [credit.clone()]}});
+            std::fs::write(&path, theirs.to_string()).unwrap();
+            desk.ok(&["gst", "ims-load", &path.display().to_string()])
+        };
+        assert_eq!(load(doc("S-43", 500, 90, "Y"))["documents"], 3);
+        let list = desk.ok(&["gst", "ims"]);
+        let id = |number: &str| desk.row(&["gst", "ims"], "number", number)["id"].to_string();
+        assert_eq!(list["rows"][0]["result"], "Matched", "{list}");
+        assert_eq!(list["rows"][1]["result"], "Not in the books");
+        assert_eq!(list["rows"][2]["kind"], "Credit note");
+        desk.refused(&["gst", "ims-file"], 1, "no answers");
+        assert_eq!(
+            desk.ok(&["gst", "ims-answer", "--matched", "--action", "accept"])["answered"],
+            1
+        );
+        let (bill, note) = (id("S-43"), id("CR-9"));
+        desk.refused(
+            &["gst", "ims-answer", &bill, "--action", "reject"],
+            1,
+            "Say why",
+        );
+        desk.refused(
+            &[
+                "gst",
+                "ims-answer",
+                &bill,
+                "--action",
+                "pending",
+                "--remark",
+                "Goods not here",
+            ],
+            1,
+            "kept pending",
+        );
+        desk.ok(&[
+            "gst",
+            "ims-answer",
+            &bill,
+            "--action",
+            "reject",
+            "--remark",
+            "Not ours",
+        ]);
+        desk.refused(
+            &[
+                "gst",
+                "ims-answer",
+                &note,
+                "--action",
+                "accept",
+                "--igst",
+                "20",
+            ],
+            1,
+            "more than the tax",
+        );
+        desk.ok(&[
+            "gst",
+            "ims-answer",
+            &note,
+            "--action",
+            "accept",
+            "--igst",
+            "10.50",
+        ]);
+        let file = desk.ok(&["gst", "ims-file"]);
+        assert_eq!(
+            (&file["rtin"], &file["reqtyp"]),
+            (&json!("29AAGCB7383J1Z4"), &json!("SAVE"))
+        );
+        let sent = &file["invdata"]["b2b"];
+        assert_eq!(
+            (&sent[0]["action"], &sent[0]["prev_status"]),
+            (&json!("A"), &json!("N"))
+        );
+        assert_eq!(
+            (&sent[1]["action"], &sent[1]["remarks"]),
+            (&json!("R"), &json!("Not ours"))
+        );
+        assert_eq!(sent[0]["hash"], Value::Null);
+        let sent = &file["invdata"]["b2bcn"][0];
+        assert_eq!(
+            (&sent["itcRedReq"], &sent["declIgst"]),
+            (&json!("Y"), &json!(10.5))
+        );
+        // A new list keeps the answers, but not for a bill that was changed.
+        assert_eq!(load(doc("S-43", 600, 108, "Y"))["answers_dropped"], 1);
+        let open = desk.ok(&["gst", "ims", "--show", "open"]);
+        assert_eq!(open["rows"].as_array().unwrap().len(), 1, "{open}");
+        assert_eq!(open["rows"][0]["number"], "S-43");
+        let missing = desk.ok(&["gst", "ims", "--missing", "--month", "2026-06"]);
+        assert!(
+            missing["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["number"] != "S-42"),
+            "{missing}"
         );
         std::fs::remove_file(path).unwrap();
     }

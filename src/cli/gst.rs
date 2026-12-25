@@ -2,8 +2,8 @@
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, FROM, TO};
 use crate::{
     gst::{
-        parse_percent, GstPayment, Rate, RateOwner, Registration, Return, Section, TaxTotals,
-        Transport,
+        action_name, parse_percent, GstPayment, ImsAnswer, Rate, RateOwner, Registration, Return,
+        Section, TaxTotals, Transport,
     },
     reports::Period,
     Error, Result, VoucherKind,
@@ -387,7 +387,7 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "gst cmp08",
-        about: "What a composition dealer pays on turnover, for CMP-08 by quarter and GSTR-4 by year",
+        about: "What a composition dealer pays on turnover, for CMP-08 by quarter",
         writes: false,
         args: &[FROM, TO, COMPOSITION_RATE, TAXABLE_ONLY],
         run: |c| {
@@ -395,6 +395,23 @@ pub(super) const COMMANDS: &[Command] = &[
             let period = return_period(c)?;
             let rate = parse_percent(c.text("rate"))?;
             Ok(Output::Table(c.store.composition_table(
+                company,
+                &period,
+                rate,
+                c.flag("taxable-only"),
+            )?))
+        },
+    },
+    Command {
+        name: "gst gstr4",
+        about: "Yearly return of a composition dealer: purchases by rate, the quarters and sales",
+        writes: false,
+        args: &[FROM, TO, COMPOSITION_RATE, TAXABLE_ONLY],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let rate = parse_percent(c.text("rate"))?;
+            Ok(Output::Table(c.store.gstr4_table(
                 company,
                 &period,
                 rate,
@@ -545,6 +562,127 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "gst ims-load",
+        about: "Take in the JSON file downloaded from the portal's Invoice Management System",
+        writes: true,
+        args: &[
+            arg("file", File, "JSON file from the IMS dashboard").must().bare(),
+            arg("add", Flag, "Add to what is loaded, for a list that came in several files"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let file = c.file("file")?;
+            let (count, dropped) = c.store.load_ims(company, &file, c.flag("add"))?;
+            Ok(Output::Value(json!({
+                "documents": count,
+                "answers_dropped": dropped,
+                "message": if dropped == 0 {
+                    format!("{count} documents loaded")
+                } else {
+                    format!("{count} documents loaded. {dropped} were changed by the supplier and need a new answer")
+                },
+            })))
+        },
+    },
+    Command {
+        name: "gst ims",
+        about: "Suppliers' documents from the portal against the books, with the answer to each",
+        writes: false,
+        args: &[
+            arg(
+                "show",
+                Choice(&["matched", "different", "not-in-books", "open"]),
+                "Only these. open has no answer yet",
+            ),
+            arg("missing", Flag, "Purchases in the books that are not on the portal"),
+            MONTH,
+            FROM,
+            TO,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            if c.flag("missing") {
+                let period = return_period(c)?;
+                return Ok(Output::Table(c.store.ims_missing_table(company, &period)?));
+            }
+            let only = c.optional("show").map(|only| match only {
+                "matched" => "Matched",
+                "different" => "Different",
+                "not-in-books" => "Not in the books",
+                _ => "Open",
+            });
+            Ok(Output::Table(c.store.ims_table(company, only)?))
+        },
+    },
+    Command {
+        name: "gst ims-answer",
+        about: "Accept, reject or keep pending documents by their id in gst ims",
+        writes: true,
+        args: &[
+            arg("document", Number, "Id in gst ims").bare().many(),
+            arg("matched", Flag, "All documents that match the books and have no answer"),
+            arg("action", Choice(&["accept", "reject", "pending", "none"]), "What to answer").must(),
+            arg("remark", Text, "Why. Needed to reject or keep pending"),
+            arg("give-back", Choice(&["yes", "no"]), "Whether an accepted credit note or lower amount gives credit back. Defaults to yes for credit notes"),
+            arg("igst", Amount, "IGST to give back, when not all of it"),
+            arg("cgst", Amount, "CGST to give back"),
+            arg("sgst", Amount, "SGST to give back"),
+            arg("cess", Amount, "Cess to give back"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ids: Vec<i64> = c.list("document").iter().filter_map(whole).collect();
+            if ids.is_empty() != c.flag("matched") {
+                return Err(Error::Validation(
+                    "Give either the ids of the documents or --matched".into(),
+                ));
+            }
+            let mut amounts = [0; 4];
+            let mut some = false;
+            for (at, name) in ["igst", "cgst", "sgst", "cess"].iter().enumerate() {
+                if let Some(amount) = c.amount(name)? {
+                    amounts[at] = amount;
+                    some = true;
+                }
+            }
+            let reduce = c.optional("give-back").map(|text| text == "yes");
+            if some && reduce == Some(false) {
+                return Err(Error::Validation(
+                    "Amounts to give back do not go with --give-back no".into(),
+                ));
+            }
+            let answer = ImsAnswer {
+                action: match c.text("action") {
+                    "accept" => "A",
+                    "reject" => "R",
+                    "pending" => "P",
+                    _ => "N",
+                }
+                .into(),
+                remark: c.text("remark").to_owned(),
+                reduce,
+                amounts: some.then_some(amounts),
+            };
+            let ids = (!ids.is_empty()).then_some(ids);
+            let count = c.store.answer_ims(company, ids.as_deref(), &answer)?;
+            Ok(Output::Value(json!({
+                "answered": count,
+                "message": format!("{count} documents: {}", action_name(&answer.action)),
+            })))
+        },
+    },
+    Command {
+        name: "gst ims-file",
+        about: "JSON file with the new answers, to upload to the IMS dashboard",
+        writes: false,
+        args: &[arg("part", Number, "Which file, when there are over 10000 answers")],
+        run: |c| {
+            let company = c.company()?;
+            let part = usize::try_from(c.number("part")?.unwrap_or(1)).unwrap_or(0);
+            Ok(Output::Value(c.store.ims_file(company, part)?))
+        },
+    },
+    Command {
         name: "gst einvoice",
         about: "E-invoice JSON for one or more invoices or notes",
         writes: false,
@@ -663,6 +801,10 @@ fn return_period(c: &Context<'_>) -> Result<Period> {
         .and_then(|day| day.checked_sub_days(Days::new(1)))
         .ok_or_else(bad)?;
     Period::new(&first.to_string(), &last.to_string())
+}
+
+fn whole(value: &serde_json::Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
 /// A sale, purchase or note by voucher number, or by id written as #12.

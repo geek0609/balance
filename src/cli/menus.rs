@@ -100,6 +100,15 @@ pub const GST: Menu = &[
         ],
     ),
     (
+        "Suppliers' documents (IMS)",
+        &[
+            ("gst ims", "Documents and answers"),
+            ("gst ims-load", "Load the portal's list"),
+            ("gst ims-answer", "Accept, reject or hold"),
+            ("gst ims-file", "File with the answers"),
+        ],
+    ),
+    (
         "Files for the portal",
         &[
             ("gst gstr1-file", "GSTR-1 file"),

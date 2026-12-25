@@ -360,6 +360,93 @@ impl Store {
         Ok(table)
     }
 
+    /// The yearly return of a composition dealer: purchases by rate, what the
+    /// quarterly statements come to, and sales.
+    pub fn gstr4_table(
+        &self,
+        company: i64,
+        year: &Period,
+        rate: i64,
+        taxable_only: bool,
+    ) -> Result<ReportTable> {
+        let (own, reverse) = self.composition_figures(company, year, rate, taxable_only)?;
+        let mut table = figure_table(
+            "Annual return of a composition dealer (GSTR-4)",
+            &self.gst_name(company)?,
+            &year.label(),
+        );
+        const KINDS: [&str; 4] = [
+            "4A  From registered suppliers",
+            "4B  From registered suppliers, reverse charge",
+            "4C  From unregistered suppliers, reverse charge",
+            "4D  Import of services",
+        ];
+        let mut inward: [BTreeMap<i64, Figures>; 4] = Default::default();
+        for s in self.gst_supplies(company, &year.from, &year.to)? {
+            if s.outward {
+                continue;
+            }
+            for line in &s.lines {
+                let at = match (s.abroad, s.gstin.is_empty(), s.reverse_charge) {
+                    (true, ..) if line.services => 3,
+                    // Goods from abroad are taxed at customs.
+                    (true, ..) => continue,
+                    (_, false, false) => 0,
+                    (_, false, true) => 1,
+                    (_, true, true) => 2,
+                    (_, true, false) => continue,
+                };
+                inward[at].entry(line.rate).or_default().add(line, s.sign);
+            }
+        }
+        for (name, rates) in KINDS.iter().zip(inward) {
+            table.push_styled(
+                cells(name, sum(rates.values().copied()), true),
+                RowStyle::Group,
+                0,
+                None,
+            );
+            for (rate, figures) in rates {
+                let label = format!("At {}%", super::format_percent(rate));
+                table.push_styled(cells(&label, figures, true), RowStyle::Normal, 1, None);
+            }
+        }
+        table.push_styled(
+            [
+                vec!["5  Quarterly statements (CMP-08)".into()],
+                vec![Cell::Empty; 5],
+            ]
+            .concat(),
+            RowStyle::Group,
+            0,
+            None,
+        );
+        for quarter in year.split(3, 4)? {
+            let (own, reverse) = self.composition_figures(company, &quarter, rate, taxable_only)?;
+            table.push_styled(
+                cells(&quarter.label(), sum([own, reverse]), true),
+                RowStyle::Normal,
+                1,
+                None,
+            );
+        }
+        table.push_styled(
+            cells("6  Sales in the year, at the composition rate", own, true),
+            RowStyle::Group,
+            0,
+            None,
+        );
+        table.push(cells("6  Inward, liable to reverse charge", reverse, true));
+        table.push_styled(
+            cells("Tax for the year", sum([own, reverse]), false),
+            RowStyle::Total,
+            0,
+            None,
+        );
+        table.notes.push("Due by 30 June after the year. Type the figures into the portal or its offline tool; compare them with the CMP-08 statements that were filed.".into());
+        Ok(table)
+    }
+
     /// Pay a composition dealer's tax for a period. All of it is a cost, as no credit is allowed.
     pub fn pay_composition(
         &mut self,
