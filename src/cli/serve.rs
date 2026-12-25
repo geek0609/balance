@@ -992,10 +992,13 @@ fn run_call(server: &Shared, session: &Session, bytes: &[u8]) -> Result<Reply, R
     let request = body(bytes)?;
     let format = request["format"].as_str().unwrap_or("json").to_owned();
     let command = request["command"].as_str().unwrap_or_default().to_owned();
-    if !matches!(format.as_str(), "view" | "json" | "csv" | "html" | "xlsx") {
+    if !matches!(
+        format.as_str(),
+        "view" | "json" | "csv" | "html" | "xlsx" | "pdf" | "eml"
+    ) {
         return Err(Reply::error(
             400,
-            "format must be view, json, csv, html or xlsx",
+            "format must be view, json, csv, html, xlsx, pdf or eml",
         ));
     }
     let output = perform(server, session, &request)?;
@@ -1014,6 +1017,17 @@ fn run_call(server: &Shared, session: &Session, bytes: &[u8]) -> Result<Reply, R
             table.to_xlsx()?,
             &table.title,
         ),
+        (Output::Table(table), "pdf") => file(
+            "application/pdf",
+            crate::printing::pdf(&table.to_html())?,
+            &table.title,
+        ),
+        (Output::Page(html), "pdf") => {
+            file("application/pdf", crate::printing::pdf(&html)?, &command)
+        }
+        (Output::Mail(mail), "eml") => file("message/rfc822", mail.to_eml()?, &mail.subject),
+        (Output::Mail(mail), "view") => Ok(Reply::json(&json!({ "mail": mail.to_json() }))),
+        (Output::Mail(mail), _) => Ok(Reply::json(&mail.to_json())),
         (Output::Table(table), "html") => Ok(Reply::json(&json!({ "html": table.to_html() }))),
         (Output::Table(table), "view") => Ok(Reply::json(&view(&command, &table))),
         (Output::Table(table), _) => Ok(Reply::json(&table.to_json())),

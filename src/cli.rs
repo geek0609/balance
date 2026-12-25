@@ -20,6 +20,7 @@ mod goods;
 mod gst;
 mod job;
 mod lookup;
+mod mail;
 mod masters;
 mod mcp;
 pub mod menus;
@@ -139,6 +140,8 @@ pub(crate) enum Output {
     Page(String),
     /// A text file for another program.
     Text(String),
+    /// An email to look over and send.
+    Mail(crate::mail::Mail),
 }
 
 /// What a command works with.
@@ -368,6 +371,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         documents::COMMANDS,
         stock::COMMANDS,
         masters::COMMANDS,
+        mail::COMMANDS,
         goods::COMMANDS,
         job::COMMANDS,
         office::COMMANDS,
@@ -422,7 +426,7 @@ struct Globals {
     remote: bool,
 }
 
-const FORMATS: &[&str] = &["table", "json", "csv", "html", "xlsx"];
+const FORMATS: &[&str] = &["table", "json", "csv", "html", "xlsx", "pdf", "eml"];
 
 pub fn run(args: &[String]) -> Outcome {
     let mut globals = Globals::default();
@@ -841,34 +845,43 @@ fn check(command: &Command, values: &Map<String, Value>) -> std::result::Result<
 
 fn render(output: Output, globals: &Globals) -> std::result::Result<Vec<u8>, Failure> {
     let format = globals.format();
-    let bytes = match (&output, format) {
-        (Output::Table(table), "json") => pretty(&table.to_json()),
-        (Output::Table(table), "csv") => table.to_csv()?,
-        (Output::Table(table), "html") => table.to_html().into_bytes(),
-        (Output::Table(table), "xlsx") => table.to_xlsx()?,
-        (Output::Table(table), _) => table.to_text().into_bytes(),
-        (Output::Page(html), "html") => html.clone().into_bytes(),
-        (Output::Page(_), _) => {
-            return Err(usage(
-                "This command makes a page to print. Add --format html or --output FILE.html",
-            ))
-        }
-        (Output::Text(text), "json") => pretty(&json!({ "text": text })),
-        (Output::Text(text), _) => text.clone().into_bytes(),
-        (Output::Value(value), "table") => describe(value).into_bytes(),
-        (Output::Value(value), "json") => pretty(value),
-        (Output::Value(_), _) => {
-            return Err(usage(format!(
-                "This command cannot produce {format}. Use json"
-            )))
-        }
-    };
+    let bytes =
+        match (&output, format) {
+            (Output::Table(table), "json") => pretty(&table.to_json()),
+            (Output::Table(table), "csv") => table.to_csv()?,
+            (Output::Table(table), "html") => table.to_html().into_bytes(),
+            (Output::Table(table), "xlsx") => table.to_xlsx()?,
+            (Output::Table(table), "pdf") => crate::printing::pdf(&table.to_html())?,
+            (Output::Table(table), _) => table.to_text().into_bytes(),
+            (Output::Page(html), "html") => html.clone().into_bytes(),
+            (Output::Page(html), "pdf") => crate::printing::pdf(html)?,
+            (Output::Mail(mail), "eml") => mail.to_eml()?,
+            (Output::Mail(mail), "table") => describe(&mail.to_json()).into_bytes(),
+            (Output::Mail(mail), "json") => pretty(&mail.to_json()),
+            (Output::Mail(_), _) => return Err(usage(
+                "This command drafts an email. Add --output FILE.eml and open the file to send it",
+            )),
+            (Output::Page(_), _) => {
+                return Err(usage(
+                    "This command makes a page to print. Add --output FILE.pdf or FILE.html",
+                ))
+            }
+            (Output::Text(text), "json") => pretty(&json!({ "text": text })),
+            (Output::Text(text), _) => text.clone().into_bytes(),
+            (Output::Value(value), "table") => describe(value).into_bytes(),
+            (Output::Value(value), "json") => pretty(value),
+            (Output::Value(_), _) => {
+                return Err(usage(format!(
+                    "This command cannot produce {format}. Use json"
+                )))
+            }
+        };
     if let Some(path) = &globals.output {
         crate::tables::write_new(path, &bytes)?;
         return Ok(format!("Saved {}\n", path.display()).into_bytes());
     }
-    if format == "xlsx" {
-        return Err(usage("Use --output to name the Excel file"));
+    if matches!(format, "xlsx" | "pdf") {
+        return Err(usage(format!("Use --output to name the {format} file")));
     }
     Ok(bytes)
 }
@@ -1127,6 +1140,7 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
                 Ok(Output::Value(value)) => results.push(value),
                 Ok(Output::Table(table)) => results.push(table.to_json()),
                 Ok(Output::Page(text) | Output::Text(text)) => results.push(json!(text)),
+                Ok(Output::Mail(mail)) => results.push(mail.to_json()),
                 Err(error) => {
                     return Err(Error::Validation(format!(
                         "{}: {}",
@@ -4422,6 +4436,71 @@ mod tests {
         run("ledger delete Rent");
         let log = run("audit list").to_string();
         assert!(log.contains("Rent"), "{log}");
+    }
+
+    #[test]
+    fn papers_for_payments_and_emails() {
+        let desk = Desk::new("papers");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger update Metro --email metro@example.com --account-number 123456789012 --ifsc HDFC0001234");
+        run("ledger create Discount --under \"Indirect Incomes\"");
+        run("ledger create Cash --under Cash-in-Hand --opening 5000");
+        run("invoice create --kind purchase --party Metro --date 2026-05-05 --number P1 --supplier-number M-77 --line \"Bolt; qty=10; rate=100\"");
+        let paid = run("party pay Metro --amount 1190 --bill P1=990 --discount Discount=10 --bank Bank --date 2026-05-20 --cheque 000123");
+        let id = paid["id"].to_string();
+        run(&format!("cheque set {id} --number UTR9 --mode neft"));
+        let page = run(&format!("voucher advice {id} --format html"));
+        let page = page.as_str().unwrap();
+        for text in [
+            "M-77",
+            "₹1,190.00",
+            "by NEFT UTR9",
+            "account ending 9012",
+            "Less Discount",
+            "-10.00",
+            "On account",
+            "210.00",
+        ] {
+            assert!(page.contains(text), "{text}: {page}");
+        }
+        desk.refused(&["voucher", "advice", "1"], 1, "payment voucher");
+        let mail = run(&format!("email advice {id}"));
+        assert_eq!(mail["to"], "metro@example.com");
+        assert!(mail["message"].as_str().unwrap().contains("1,190.00"));
+        run("invoice create --kind sale --party Asha --date 2026-05-06 --number S1 --line \"Bolt; qty=1; rate=500\"");
+        desk.refused(&["email", "invoice", "S1"], 1, "no email address");
+        desk.refused(
+            &["email", "invoice", "S1", "--email", "asha"],
+            1,
+            "not an email address",
+        );
+        let mail = run("email invoice S1 --email asha@example.com --subject Hello");
+        assert_eq!(mail["subject"], "Hello");
+        assert_eq!(mail["attachments"][0], "Invoice S1.pdf");
+        run("email statement Asha --email asha@example.com --from 2026-04-01 --to 2026-05-31");
+        run("email reminder Asha --email asha@example.com --as-of 2026-12-31");
+        // Cheques and cash wait for the bank.
+        let got = run("party receive Asha --amount 500 --bank Bank --date 2026-05-21 --cheque 555");
+        run(&format!(
+            "cheque set {} --number 555 --drawn-on \"SBI Fort\"",
+            got["id"]
+        ));
+        run("voucher post --type contra --date 2026-05-21 --debit Bank=700 --credit Cash=700");
+        let slip = run("bank deposit-slip Bank --from 2026-05-01 --to 2026-05-31");
+        let rows = slip["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{slip}");
+        assert_eq!(rows[0]["drawn_on"], "SBI Fort");
+        assert_eq!(rows[2]["amount"], "1200.00");
+        run(&format!(
+            "bank clear Bank --voucher {} --date 2026-05-23 --reason Slip",
+            got["id"]
+        ));
+        let slip = run("bank deposit-slip Bank --from 2026-05-01 --to 2026-05-31");
+        assert_eq!(slip["rows"].as_array().unwrap().len(), 2, "{slip}");
     }
 
     #[test]

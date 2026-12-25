@@ -722,7 +722,7 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "payroll slip",
-        about: "Payslip to print. Add --output FILE.html",
+        about: "Payslip to print. Add --output FILE.pdf or FILE.html",
         writes: false,
         args: &[arg("salary", Number, "Id from payroll list").must().bare()],
         run: |c| {
@@ -1004,6 +1004,23 @@ pub(super) const COMMANDS: &[Command] = &[
             let from = c.date("from")?.unwrap_or_else(|| to.clone());
             let period = crate::reports::Period::new(&from, &to)?;
             Ok(Output::Table(c.store.payment_file_table(company, bank, &period)?))
+        },
+    },
+    Command {
+        name: "bank deposit-slip",
+        about: "Cheques and cash to pay into a bank account, with their total",
+        writes: false,
+        args: &[
+            BANK,
+            arg("from", Date, "First day. Defaults to the last one"),
+            arg("to", Date, "Last day. Defaults to today"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let bank = c.ledger(company, "bank")?;
+            let to = c.date_or_today("to")?;
+            let from = c.date("from")?.unwrap_or_else(|| to.clone());
+            Ok(Output::Table(c.store.deposit_slip(company, bank, &from, &to)?))
         },
     },
     Command {

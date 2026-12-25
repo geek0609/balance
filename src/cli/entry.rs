@@ -22,7 +22,9 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 const MONEY: [Arg; 14] = [
-    arg("party", Name, "Customer or supplier ledger").must(),
+    arg("party", Name, "Customer or supplier ledger")
+        .must()
+        .bare(),
     arg("bank", Name, "Cash or bank ledger").must(),
     arg(
         "amount",
@@ -295,6 +297,7 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
             date: None,
             payee: c.optional("payee").map(str::to_owned),
             mode: "Cheque".into(),
+            drawn_on: String::new(),
         };
         if let Err(e) = c.store.save_cheque(company, id, &cheque) {
             message += &format!(", but the cheque was not recorded: {e}");

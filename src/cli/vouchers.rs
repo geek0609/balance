@@ -220,6 +220,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("mode", Choice(&["cheque", "neft", "rtgs", "imps", "upi", "card"]), "Defaults to cheque"),
             arg("date", Date, "Date on the cheque. Defaults to the voucher date"),
             arg("payee", Text, "Defaults to the other ledger"),
+            arg("drawn-on", Text, "Bank and branch of a cheque received, for the deposit slip"),
         ],
         run: |c| {
             let company = c.company()?;
@@ -233,6 +234,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 date: c.date("date")?,
                 payee: c.optional("payee").map(str::to_owned),
                 mode,
+                drawn_on: c.text("drawn-on").to_owned(),
             };
             c.store.save_cheque(company, voucher, &cheque)?;
             done(voucher, format!("{} {} saved", cheque.mode, cheque.number))
@@ -329,6 +331,17 @@ pub(super) const COMMANDS: &[Command] = &[
             let company = c.company()?;
             let voucher = c.number("voucher")?.unwrap_or(0);
             Ok(Output::Page(c.store.voucher_html(company, voucher)?))
+        },
+    },
+    Command {
+        name: "voucher advice",
+        about: "Payment advice for a supplier, with the bills a payment is for. A page to print",
+        writes: false,
+        args: &[VOUCHER],
+        run: |c| {
+            let company = c.company()?;
+            let voucher = c.number("voucher")?.unwrap_or(0);
+            Ok(Output::Page(c.store.payment_advice(company, voucher)?.html))
         },
     },
     Command {

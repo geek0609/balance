@@ -431,6 +431,7 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
             date: None,
             payee: c.optional("payee").map(str::to_owned),
             mode: "Cheque".into(),
+            drawn_on: String::new(),
         };
         // The voucher is already saved, so say so instead of failing.
         if let Err(e) = c.store.save_cheque(company, id, &cheque) {

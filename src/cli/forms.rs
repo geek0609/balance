@@ -106,6 +106,8 @@ pub enum Answer {
     Page(String),
     /// A text file for another program.
     Text(String),
+    /// An email to look over and send.
+    Mail(crate::mail::Mail),
 }
 
 /// Commands about files and databases have their own screens, or make no sense
@@ -375,6 +377,7 @@ pub fn submit(
         Output::Value(value) => Answer::Value(value),
         Output::Page(html) => Answer::Page(html),
         Output::Text(text) => Answer::Text(text),
+        Output::Mail(mail) => Answer::Mail(mail),
     })
 }
 

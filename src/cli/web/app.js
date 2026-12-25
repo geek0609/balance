@@ -513,7 +513,8 @@ const VOUCHER = [["Print", "voucher print"], ["Change", "voucher update"], ["Rev
 
 function show(form, answer, asked) {
   if (answer.table) return [toolbar(form, answer.table, asked), ...tableParts(answer.table)];
-  if (answer.html !== undefined) return page(answer.html);
+  if (answer.html !== undefined) return page(answer.html, () => fetchAs(form, asked, "pdf"));
+  if (answer.mail) return draft(form, answer.mail, asked);
   if (answer.text !== undefined) {
     return [el("div", { class: "tools" }, el("button", { onclick: () => save(new Blob([answer.text]), form.name.replaceAll(" ", "-") + (/^\s*[[{]/.test(answer.text) ? ".json" : ".txt")) }, "Save as a file")),
       el("div", { class: "panel" }, el("pre", {}, answer.text))];
@@ -558,18 +559,31 @@ function save(blob, name) {
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
 }
 
+// The same answer again in another format.
+const fetchAs = (form, asked, format) => call("/api/run", {
+  command: form.name, args: asked.args, files: asked.files, company: String(state.company.id),
+  gst_registration: state.gstin || undefined, format,
+});
+async function fetchFile(form, asked, format, name) {
+  try {
+    save(await (await fetchAs(form, asked, format)).blob(), name + "." + format);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function draft(form, mail, asked) {
+  const facts = el("dl", { class: "facts" });
+  for (const [name, value] of [["To", mail.to], ["Cc", mail.cc], ["Subject", mail.subject], ["Attached", mail.attachments.join(", ")]]) {
+    if (value) facts.append(el("dt", {}, name), el("dd", {}, value));
+  }
+  return [el("div", { class: "tools" }, el("button", { class: "primary", onclick: () => fetchFile(form, asked, "eml", mail.subject) }, "Download the draft")),
+    el("div", { class: "panel" }, facts, el("pre", {}, mail.message)),
+    el("p", { class: "notes" }, "Open the file in your mail program, look it over and send it there.")];
+}
+
 function toolbar(form, table, asked) {
-  const fetchAs = (format) => call("/api/run", {
-    command: form.name, args: asked.args, files: asked.files, company: String(state.company.id),
-    gst_registration: state.gstin || undefined, format,
-  });
-  const get = (format) => async () => {
-    try {
-      save(await (await fetchAs(format)).blob(), (table.title || "Report") + "." + format);
-    } catch (error) {
-      toast(error.message);
-    }
-  };
+  const get = (format) => () => fetchFile(form, asked, format, table.title || "Report");
   const filter = el("input", {
     type: "search", placeholder: "Find in this report", "aria-label": "Find in this report",
     oninput: () => {
@@ -580,11 +594,11 @@ function toolbar(form, table, asked) {
     },
   });
   return el("div", { class: "tools" }, filter, el("span", { class: "space" }),
-    el("button", { onclick: get("xlsx") }, "Excel"), el("button", { onclick: get("csv") }, "CSV"),
+    el("button", { onclick: get("xlsx") }, "Excel"), el("button", { onclick: get("csv") }, "CSV"), el("button", { onclick: get("pdf") }, "PDF"),
     el("button", {
       onclick: async () => {
         try {
-          print((await (await fetchAs("html")).json()).html);
+          print((await (await fetchAs(form, asked, "html")).json()).html);
         } catch (error) {
           toast(error.message);
         }
@@ -622,11 +636,12 @@ function sheet(table) {
 }
 
 // Printed pages are shown without letting them run anything.
-function page(html) {
+function page(html, pdf) {
   const frame = el("iframe", { class: "page", title: "Page to print", sandbox: "allow-same-origin allow-modals", srcdoc: html });
   return [el("div", { class: "tools" },
     el("button", { class: "primary", onclick: () => frame.contentWindow.print() }, "Print"),
-    el("button", { onclick: () => save(new Blob([html], { type: "text/html" }), "page.html") }, "Save")), frame];
+    el("button", { onclick: () => save(new Blob([html], { type: "text/html" }), "page.html") }, "Save"),
+    el("button", { onclick: async () => { try { save(await (await pdf()).blob(), "page.pdf"); } catch (error) { toast(error.message); } } }, "PDF")), frame];
 }
 function print(html) {
   const frame = el("iframe", { sandbox: "allow-same-origin allow-modals", srcdoc: html, style: "position:fixed;width:0;height:0;border:0" });

@@ -3,13 +3,14 @@ use crate::{dialogs, theme};
 use balance::tables::{ColumnKind, ReportTable, RowStyle};
 use eframe::egui::{self, Align2, FontId, Sense, Stroke, Vec2};
 
-/// Excel, CSV and print buttons. Returns a status message or an error.
+/// Excel, CSV, PDF and print buttons. Returns a status message or an error.
 pub(crate) fn export_bar(ui: &mut egui::Ui, table: &ReportTable) -> Option<Result<String, String>> {
     let mut result = None;
     ui.horizontal(|ui| {
         for (label, kind, extension) in [
             ("Excel", "Excel workbook", "xlsx"),
             ("CSV", "CSV file", "csv"),
+            ("PDF", "PDF file", "pdf"),
         ] {
             if ui.button(label).clicked() {
                 let name = format!("{}.{extension}", file_stem(&table.title));

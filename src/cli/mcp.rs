@@ -123,6 +123,7 @@ fn result(output: Output, limit: usize) -> Value {
         Output::Value(value) => value,
         Output::Text(text) => json!({ "text": text }),
         Output::Page(html) => json!({ "html": html }),
+        Output::Mail(mail) => mail.to_json(),
         Output::Table(mut table) => {
             let left_out = table.rows.len().saturating_sub(limit);
             if left_out > 0 {

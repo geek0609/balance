@@ -42,6 +42,19 @@ pub(crate) fn print_html(name: &str, html: &str) -> Result<(), String> {
     open_path(&path)
 }
 
+/// Open a draft in the program that .eml files belong to.
+pub(crate) fn open_mail(mail: &balance::mail::Mail) -> Result<(), String> {
+    let folder = std::env::temp_dir().join("balance-print");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let path = folder.join(format!("email-{stamp}.eml"));
+    std::fs::write(&path, mail.to_eml().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    open_path(&path)
+}
+
 pub(crate) fn open_path(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     let mut command = {

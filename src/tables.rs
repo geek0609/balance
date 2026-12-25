@@ -370,9 +370,10 @@ impl ReportTable {
             "xlsx" => self.to_xlsx()?,
             "csv" => self.to_csv()?,
             "html" | "htm" => self.to_html().into_bytes(),
+            "pdf" => crate::printing::pdf(&self.to_html())?,
             _ => {
                 return Err(Error::Validation(
-                    "Save reports as .xlsx, .csv or .html".into(),
+                    "Save reports as .xlsx, .csv, .pdf or .html".into(),
                 ))
             }
         };

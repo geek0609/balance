@@ -27,6 +27,7 @@ enum Shown {
     },
     Page(String),
     Text(String),
+    Mail(balance::mail::Mail),
 }
 
 type Drafts = BTreeMap<&'static str, Draft>;
@@ -145,6 +146,7 @@ fn shown(answer: Answer, command: &str, company: &str) -> Shown {
     match answer {
         Answer::Page(html) => Shown::Page(html),
         Answer::Text(text) => Shown::Text(text),
+        Answer::Mail(mail) => Shown::Mail(mail),
         Answer::Table(mut table) => {
             if follow(command).is_none() {
                 // Other tables lead to a voucher when they name one.
@@ -743,6 +745,43 @@ impl App {
                                     .map(|()| "Opened a printable copy in your browser".into()),
                             );
                         }
+                        if ui.button("Save as PDF").clicked() {
+                            report = save_pdf(desk.form.name, html);
+                        }
+                    }
+                    Shown::Mail(mail) => {
+                        ui.horizontal(|ui| {
+                            if theme::primary_button(ui, "Open in your mail program").clicked() {
+                                report = Some(dialogs::open_mail(mail).map(|()| {
+                                    "Opened the draft. Look it over and send it there".into()
+                                }));
+                            }
+                            for (name, page) in &mail.pages {
+                                if ui.button("See the attachment").clicked() {
+                                    report = Some(
+                                        dialogs::print_html(name, page)
+                                            .map(|()| "Opened it in your browser".into()),
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        egui::Grid::new((desk.form.name, "mail"))
+                            .spacing([18.0, 6.0])
+                            .show(ui, |ui| {
+                                for (name, value) in [
+                                    ("To", &mail.to),
+                                    ("Cc", &mail.cc),
+                                    ("Subject", &mail.subject),
+                                    ("Message", &mail.message),
+                                ] {
+                                    if !value.is_empty() {
+                                        ui.label(RichText::new(name).color(p.text_muted));
+                                        ui.add(egui::Label::new(value).selectable(true));
+                                        ui.end_row();
+                                    }
+                                }
+                            });
                     }
                     Shown::Facts {
                         facts,
@@ -833,6 +872,17 @@ impl App {
 
 fn save_json(command: &str, json: &Value) -> Option<Result<String, String>> {
     save_text(command, &format!("{json:#}\n"), "json")
+}
+
+fn save_pdf(command: &str, html: &str) -> Option<Result<String, String>> {
+    let name = format!("{}.pdf", sentence(command));
+    let path = dialogs::save_file("Save as PDF", &name, "PDF file", "pdf")?;
+    Some(
+        balance::printing::pdf(html)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|error| error.to_string()))
+            .map(|()| format!("Saved {}", path.display())),
+    )
 }
 
 fn save_text(command: &str, text: &str, kind: &str) -> Option<Result<String, String>> {

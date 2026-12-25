@@ -35,7 +35,7 @@ const QUOTE: Arg = arg("quotation", Name, "Quotation number or id")
 const NOTE: Arg = arg("note", Name, "Note number or id").must().bare();
 const EXPECTED: Arg = arg("expected", Date, "Expected delivery");
 const NOTES: Arg = arg("notes", Text, "Notes");
-const PAGE: &str = "Page to print. Add --output FILE.html";
+const PAGE: &str = "Page to print. Add --output FILE.pdf or FILE.html";
 
 pub(super) const COMMANDS: &[Command] = &[
     Command {
@@ -533,8 +533,37 @@ fn new_table(
     Ok(table)
 }
 
-/// The older documents are written to a file, so read the file back.
+/// An order with its party and number.
+pub(super) fn order_page(c: &Context<'_>, company: i64) -> Result<(i64, String, String)> {
+    let id = find_order(c, company)?;
+    let order = c
+        .store
+        .orders(company)?
+        .into_iter()
+        .find(|o| o.id == id)
+        .ok_or_else(|| Error::Validation("Order not found".into()))?;
+    let html = page_text(|path| c.store.export_order_html(company, id, path))?;
+    Ok((order.party_ledger_id, order.reference, html))
+}
+
+pub(super) fn quotation_page(c: &Context<'_>, company: i64) -> Result<(i64, String, String)> {
+    let id = find_quote(c, company)?;
+    let quote = c
+        .store
+        .quotations(company)?
+        .into_iter()
+        .find(|q| q.id == id)
+        .ok_or_else(|| Error::Validation("Quotation not found".into()))?;
+    let html = page_text(|path| c.store.export_quotation_html(company, id, path))?;
+    Ok((quote.party_ledger_id, quote.reference, html))
+}
+
 fn page(make: impl FnOnce(std::path::PathBuf) -> Result<()>) -> Result<Output> {
+    page_text(make).map(Output::Page)
+}
+
+/// The older documents are written to a file, so read the file back.
+fn page_text(make: impl FnOnce(std::path::PathBuf) -> Result<()>) -> Result<String> {
     let path = std::env::temp_dir().join(format!(
         "balance-page-{}-{:x}.html",
         std::process::id(),
@@ -546,8 +575,7 @@ fn page(make: impl FnOnce(std::path::PathBuf) -> Result<()>) -> Result<Output> {
     let text = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     made?;
-    text.map(Output::Page)
-        .map_err(|error| Error::Validation(format!("Cannot prepare the page: {error}")))
+    text.map_err(|error| Error::Validation(format!("Cannot prepare the page: {error}")))
 }
 
 pub(super) fn by_number(what: &str, wanted: &str, list: &[(i64, String)]) -> Result<i64> {

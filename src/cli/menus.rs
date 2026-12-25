@@ -41,6 +41,8 @@ pub const REPORTS: Menu = &[
             ("currency balances", "Foreign currency"),
             ("letter reminder", "Payment reminders"),
             ("letter confirmation", "Balance confirmations"),
+            ("email reminder", "Email a reminder"),
+            ("email statement", "Email a statement"),
         ],
     ),
     (
@@ -130,6 +132,7 @@ pub const GST: Menu = &[
             ("gst registrations", "GSTINs of the company"),
             ("gst set-registration", "Add a GSTIN"),
             ("invoice print", "Print a tax invoice"),
+            ("email invoice", "Email an invoice"),
             ("company print-setup", "Logo, terms and UPI on invoices"),
         ],
     ),
@@ -152,6 +155,8 @@ pub const BANK: Menu = &[
         "Payments",
         &[
             ("bank payments", "Payments to send"),
+            ("voucher advice", "Payment advice"),
+            ("bank deposit-slip", "Deposit slip"),
             ("ledger update", "Account of a supplier"),
         ],
     ),

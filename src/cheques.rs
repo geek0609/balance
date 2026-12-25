@@ -17,6 +17,8 @@ pub struct Cheque {
     pub payee: Option<String>,
     /// Cheque, NEFT and so on.
     pub mode: String,
+    /// Bank and branch of a cheque received.
+    pub drawn_on: String,
 }
 
 impl Store {
@@ -82,6 +84,7 @@ impl Store {
                 instrument_number: number.to_owned(),
                 instrument_date: Some(day),
                 payee,
+                bank_name: cheque.drawn_on.trim().to_owned(),
                 ..BankInstrument::default()
             },
         )?;
