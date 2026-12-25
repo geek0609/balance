@@ -1,5 +1,6 @@
 //! Reading the CSV statements banks offer for download and finding the
 //! vouchers they belong to.
+use crate::sharing::Cached as _;
 use crate::{
     banking::StatementRow, parse_date, Error, Posting, Result, Store, VoucherDraft, VoucherKind,
 };
@@ -271,7 +272,7 @@ impl Store {
         bytes: &[u8],
     ) -> Result<StatementImport> {
         let rows = read_statement(bytes)?;
-        let known: bool = self.conn.query_row(
+        let known: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2 AND category IN ('Asset', 'Liability'))",
             params![ledger, company],
             |r| r.get(0),
@@ -282,7 +283,7 @@ impl Store {
         let mut result = StatementImport::default();
         let tx = self.conn.transaction()?;
         for row in &rows {
-            let exists: bool = tx.query_row(
+            let exists: bool = tx.read_row(
                 "SELECT EXISTS(SELECT 1 FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2 AND external_id = ?3)",
                 params![company, ledger, row.external_id],
                 |r| r.get(0),
@@ -291,7 +292,7 @@ impl Store {
                 result.already_there += 1;
                 continue;
             }
-            tx.execute(
+            tx.change(
                 "INSERT INTO bank_statement_entries(company_id, ledger_id, external_id, date, description, amount) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![company, ledger, row.external_id, row.date, row.description, row.amount],
             )?;
@@ -421,7 +422,7 @@ impl Store {
     ) -> Result<i64> {
         let (date, description, amount): (String, String, i64) = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT date, description, amount FROM bank_statement_entries s
                  WHERE id = ?1 AND company_id = ?2 AND ledger_id = ?3
                    AND NOT EXISTS(SELECT 1 FROM bank_matches m WHERE m.statement_id = s.id)",
@@ -467,7 +468,7 @@ impl Store {
                 ],
             },
         )?;
-        let posting: i64 = self.conn.query_row(
+        let posting: i64 = self.conn.read_row(
             "SELECT id FROM postings WHERE voucher_id = ?1 AND ledger_id = ?2",
             params![voucher, ledger],
             |r| r.get(0),

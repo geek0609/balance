@@ -1,4 +1,5 @@
 //! Optional cost centre allocations for income and expense postings.
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Category, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,7 +42,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn migrate_categories(conn: &Connection) -> Result<()> {
-    let known: bool = conn.query_row(
+    let known: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cost_centres') WHERE name = 'category')",
         [],
         |row| row.get(0),
@@ -149,7 +150,7 @@ pub(crate) fn stored_category(conn: &Connection, company: i64, name: &str) -> Re
         return Ok(String::new());
     }
     Ok(conn
-        .query_row(
+        .read_row(
             "SELECT category FROM cost_centres WHERE company_id = ?1 AND lower(category) = ?2 LIMIT 1",
             params![company, name.to_lowercase()],
             |row| row.get(0),
@@ -172,7 +173,7 @@ fn read_posting(row: &rusqlite::Row<'_>) -> rusqlite::Result<CostPosting> {
 
 fn posting(conn: &Connection, company: i64, id: i64) -> Result<CostPosting> {
     let sql = format!("{COST_POSTINGS} AND p.id = ?2");
-    conn.query_row(&sql, params![company, id], read_posting)
+    conn.read_row(&sql, params![company, id], read_posting)
         .optional()?
         .ok_or_else(|| {
             Error::Validation("Income or expense posting not found in this company".into())
@@ -199,22 +200,22 @@ fn write_allocation(
     shares: &[CostShare],
     reason: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "DELETE FROM cost_allocations WHERE posting_id = ?1",
         [posting.id],
     )?;
-    conn.execute(
+    conn.change(
         "INSERT INTO cost_allocation_changes(company_id, voucher_id, posting_at_change, ledger_id, posting_amount, reason)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![company, posting.voucher_id, posting.id, posting.ledger_id, posting.amount, reason],
     )?;
     let change = conn.last_insert_rowid();
     for share in shares {
-        conn.execute(
+        conn.change(
             "INSERT INTO cost_allocations(posting_id, centre_id, amount) VALUES (?1, ?2, ?3)",
             params![posting.id, share.centre_id, share.amount],
         )?;
-        conn.execute(
+        conn.change(
             "INSERT INTO cost_allocation_change_lines(change_id, centre_id, amount) VALUES (?1, ?2, ?3)",
             params![change, share.centre_id, share.amount],
         )?;
@@ -243,7 +244,7 @@ pub(crate) fn copy_reversal_allocation(
 }
 
 pub(crate) fn ensure_unallocated(conn: &Connection, voucher: i64) -> Result<()> {
-    let has_costs: bool = conn.query_row(
+    let has_costs: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM postings p JOIN cost_allocations a ON a.posting_id = p.id
                         WHERE p.voucher_id = ?1)",
         [voucher],
@@ -284,7 +285,7 @@ impl Store {
             .transpose()?;
         if let Some(parent) = parent {
             let above: String = tx
-                .query_row(
+                .read_row(
                     "SELECT category FROM cost_centres WHERE id = ?1 AND company_id = ?2",
                     params![parent, company],
                     |row| row.get(0),
@@ -300,7 +301,7 @@ impl Store {
             }
             wanted = Some(above);
         }
-        let wrote = tx.execute(
+        let wrote = tx.change(
             "INSERT INTO cost_centres(company_id, name, name_key, parent_id, category) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(company_id, name_key) DO NOTHING",
             params![company, name, name.to_lowercase(), parent, wanted.unwrap_or_default()],
@@ -372,7 +373,7 @@ impl Store {
                 crate::periods::LOCKED_PERIOD_MESSAGE.into(),
             ));
         }
-        let reversed: bool = tx.query_row(
+        let reversed: bool = tx.read_row(
             "SELECT EXISTS(
                 SELECT 1 FROM voucher_reversals r WHERE r.company_id = ?1 AND ?2 IN (r.original_voucher_id, r.reversal_voucher_id)
                 UNION ALL
@@ -402,7 +403,7 @@ impl Store {
                 ));
             }
             let category: String = tx
-                .query_row(
+                .read_row(
                     "SELECT category FROM cost_centres WHERE id = ?1 AND company_id = ?2",
                     params![share.centre_id, company],
                     |row| row.get(0),

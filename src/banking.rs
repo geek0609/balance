@@ -1,4 +1,5 @@
 //! Manual clearance of cash and bank ledger postings.
+use crate::sharing::Cached as _;
 use crate::{parse_amount, parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
@@ -119,7 +120,7 @@ pub(crate) fn ensure_no_bank_clearance(
     company: i64,
     voucher: i64,
 ) -> Result<()> {
-    let cleared: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM bank_clearances c JOIN postings p ON p.id = c.posting_id WHERE c.company_id = ?1 AND p.voucher_id = ?2)", params![company, voucher], |r| r.get(0))?;
+    let cleared: bool = conn.read_row("SELECT EXISTS(SELECT 1 FROM bank_clearances c JOIN postings p ON p.id = c.posting_id WHERE c.company_id = ?1 AND p.voucher_id = ?2)", params![company, voucher], |r| r.get(0))?;
     if cleared {
         return Err(Error::Validation(
             "Remove the bank clearance before editing this voucher".into(),
@@ -135,7 +136,7 @@ pub(crate) const BANKS: &str = "WITH RECURSIVE bank(id) AS (
 /// Money can be received in and paid from assets and bank borrowing accounts.
 pub(crate) fn holds_money(conn: &Connection, company: i64, ledger: i64) -> Result<bool> {
     let found: Option<bool> = conn
-        .query_row(
+        .read_row(
             &format!(
                 "{BANKS} SELECT category = 'Asset' OR COALESCE(group_id IN (SELECT id FROM bank), 0)
                  FROM ledgers WHERE id = ?2 AND company_id = ?1"
@@ -183,7 +184,7 @@ fn record_clearance(
         .transpose()?
         .map(|d| d.format("%Y-%m-%d").to_string());
     asset_ledger(conn, company, ledger)?;
-    let (voucher, voucher_date, amount): (i64, String, i64) = conn.query_row("SELECT v.id, v.date, p.amount FROM postings p JOIN vouchers v ON v.id = p.voucher_id WHERE p.id = ?1 AND p.ledger_id = ?2 AND v.company_id = ?3", params![posting, ledger, company], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Posting not found in this ledger and company".into()), other => Error::Database(other) })?;
+    let (voucher, voucher_date, amount): (i64, String, i64) = conn.read_row("SELECT v.id, v.date, p.amount FROM postings p JOIN vouchers v ON v.id = p.voucher_id WHERE p.id = ?1 AND p.ledger_id = ?2 AND v.company_id = ?3", params![posting, ledger, company], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Posting not found in this ledger and company".into()), other => Error::Database(other) })?;
     if let Some(new_date) = &new_date {
         if parse_date(new_date)? < parse_date(&voucher_date)? {
             return Err(Error::Validation(
@@ -192,7 +193,7 @@ fn record_clearance(
         }
     }
     let existing: Option<(i64, String)> = conn
-        .query_row(
+        .read_row(
             "SELECT company_id, cleared_on FROM bank_clearances WHERE posting_id = ?1",
             [posting],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -210,11 +211,11 @@ fn record_clearance(
     if previous == new_date {
         return Err(Error::Validation("Clearance has not changed".into()));
     }
-    conn.execute("INSERT INTO bank_clearance_events(company_id, voucher_id, posting_id, ledger_id, amount, voucher_date, previous_date, new_date, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![company, voucher, posting, ledger, amount, voucher_date, previous, new_date, reason])?;
+    conn.change("INSERT INTO bank_clearance_events(company_id, voucher_id, posting_id, ledger_id, amount, voucher_date, previous_date, new_date, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![company, voucher, posting, ledger, amount, voucher_date, previous, new_date, reason])?;
     if let Some(value) = new_date {
-        conn.execute("INSERT INTO bank_clearances(posting_id, company_id, cleared_on) VALUES (?1, ?2, ?3) ON CONFLICT(posting_id) DO UPDATE SET cleared_on = excluded.cleared_on", params![posting, company, value])?;
+        conn.change("INSERT INTO bank_clearances(posting_id, company_id, cleared_on) VALUES (?1, ?2, ?3) ON CONFLICT(posting_id) DO UPDATE SET cleared_on = excluded.cleared_on", params![posting, company, value])?;
     } else {
-        conn.execute(
+        conn.change(
             "DELETE FROM bank_clearances WHERE posting_id = ?1 AND company_id = ?2",
             params![posting, company],
         )?;
@@ -225,7 +226,7 @@ fn record_clearance(
 impl Store {
     pub fn statement_opening(&self, company: i64, ledger: i64) -> Result<Option<StatementOpening>> {
         asset_ledger(&self.conn, company, ledger)?;
-        Ok(self.conn.query_row("SELECT start_date, amount FROM bank_statement_openings WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok(StatementOpening { start_date: r.get(0)?, amount: r.get(1)? })).optional()?)
+        Ok(self.conn.read_row("SELECT start_date, amount FROM bank_statement_openings WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok(StatementOpening { start_date: r.get(0)?, amount: r.get(1)? })).optional()?)
     }
     /// Save or remove the balance immediately before the start of the selected date.
     pub fn set_statement_opening(
@@ -243,17 +244,17 @@ impl Store {
             .transpose()?;
         let tx = self.conn.transaction()?;
         asset_ledger(&tx, company, ledger)?;
-        let previous: Option<(String, i64)> = tx.query_row("SELECT start_date, amount FROM bank_statement_openings WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let previous: Option<(String, i64)> = tx.read_row("SELECT start_date, amount FROM bank_statement_openings WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         if previous == next {
             return Err(Error::Validation(
                 "Statement opening has not changed".into(),
             ));
         }
-        tx.execute("INSERT INTO bank_statement_opening_events(company_id, ledger_id, previous_date, previous_amount, new_date, new_amount, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![company, ledger, previous.as_ref().map(|v| &v.0), previous.as_ref().map(|v| v.1), next.as_ref().map(|v| &v.0), next.as_ref().map(|v| v.1), reason])?;
+        tx.change("INSERT INTO bank_statement_opening_events(company_id, ledger_id, previous_date, previous_amount, new_date, new_amount, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![company, ledger, previous.as_ref().map(|v| &v.0), previous.as_ref().map(|v| v.1), next.as_ref().map(|v| &v.0), next.as_ref().map(|v| v.1), reason])?;
         if let Some((date, amount)) = next {
-            tx.execute("INSERT INTO bank_statement_openings(company_id, ledger_id, start_date, amount) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(company_id, ledger_id) DO UPDATE SET start_date = excluded.start_date, amount = excluded.amount", params![company, ledger, date, amount])?;
+            tx.change("INSERT INTO bank_statement_openings(company_id, ledger_id, start_date, amount) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(company_id, ledger_id) DO UPDATE SET start_date = excluded.start_date, amount = excluded.amount", params![company, ledger, date, amount])?;
         } else {
-            tx.execute(
+            tx.change(
                 "DELETE FROM bank_statement_openings WHERE company_id = ?1 AND ledger_id = ?2",
                 params![company, ledger],
             )?;
@@ -434,7 +435,7 @@ impl Store {
                     "A statement id already exists; preview the file again".into(),
                 ));
             }
-            tx.execute("INSERT INTO bank_statement_entries(company_id, ledger_id, external_id, date, description, amount) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![plan.company, plan.ledger, row.external_id, row.date, row.description, row.amount])?;
+            tx.change("INSERT INTO bank_statement_entries(company_id, ledger_id, external_id, date, description, amount) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![plan.company, plan.ledger, row.external_id, row.date, row.description, row.amount])?;
         }
         tx.commit()?;
         Ok(plan.rows.len())
@@ -478,25 +479,25 @@ impl Store {
         let reason = required(reason, "Reason")?;
         let tx = self.conn.transaction()?;
         asset_ledger(&tx, company, ledger)?;
-        let (date, amount): (String, i64) = tx.query_row("SELECT date, amount FROM bank_statement_entries WHERE id = ?1 AND company_id = ?2 AND ledger_id = ?3", params![statement, company, ledger], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Statement entry not found in this ledger".into()), other => Error::Database(other) })?;
-        let (voucher, posting_amount): (i64, i64) = tx.query_row("SELECT v.id, p.amount FROM postings p JOIN vouchers v ON v.id = p.voucher_id WHERE p.id = ?1 AND p.ledger_id = ?2 AND v.company_id = ?3", params![posting, ledger, company], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Posting not found in this ledger".into()), other => Error::Database(other) })?;
+        let (date, amount): (String, i64) = tx.read_row("SELECT date, amount FROM bank_statement_entries WHERE id = ?1 AND company_id = ?2 AND ledger_id = ?3", params![statement, company, ledger], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Statement entry not found in this ledger".into()), other => Error::Database(other) })?;
+        let (voucher, posting_amount): (i64, i64) = tx.read_row("SELECT v.id, p.amount FROM postings p JOIN vouchers v ON v.id = p.voucher_id WHERE p.id = ?1 AND p.ledger_id = ?2 AND v.company_id = ?3", params![posting, ledger, company], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Posting not found in this ledger".into()), other => Error::Database(other) })?;
         if posting_amount != amount {
             return Err(Error::Validation(
                 "Statement and posting amounts must match exactly".into(),
             ));
         }
-        let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM bank_matches WHERE statement_id = ?1 OR posting_id = ?2 UNION ALL SELECT 1 FROM bank_clearances WHERE posting_id = ?2)", params![statement, posting], |r| r.get(0))?;
+        let occupied: bool = tx.read_row("SELECT EXISTS(SELECT 1 FROM bank_matches WHERE statement_id = ?1 OR posting_id = ?2 UNION ALL SELECT 1 FROM bank_clearances WHERE posting_id = ?2)", params![statement, posting], |r| r.get(0))?;
         if occupied {
             return Err(Error::Validation(
                 "Statement entry or posting is already matched or cleared".into(),
             ));
         }
         record_clearance(&tx, company, ledger, posting, Some(&date), reason)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO bank_matches(posting_id, statement_id, company_id) VALUES (?1, ?2, ?3)",
             params![posting, statement, company],
         )?;
-        tx.execute("INSERT INTO bank_match_events(company_id, statement_id, voucher_id, posting_id, action, reason) VALUES (?1, ?2, ?3, ?4, 'match', ?5)", params![company, statement, voucher, posting, reason])?;
+        tx.change("INSERT INTO bank_match_events(company_id, statement_id, voucher_id, posting_id, action, reason) VALUES (?1, ?2, ?3, ?4, 'match', ?5)", params![company, statement, voucher, posting, reason])?;
         tx.commit()?;
         Ok(())
     }
@@ -510,18 +511,18 @@ impl Store {
         let reason = required(reason, "Reason")?;
         let tx = self.conn.transaction()?;
         asset_ledger(&tx, company, ledger)?;
-        let (posting, voucher, date, clearance): (i64, i64, String, String) = tx.query_row("SELECT m.posting_id, v.id, s.date, c.cleared_on FROM bank_matches m JOIN bank_statement_entries s ON s.id = m.statement_id AND s.company_id = m.company_id JOIN postings p ON p.id = m.posting_id AND p.ledger_id = s.ledger_id JOIN vouchers v ON v.id = p.voucher_id AND v.company_id = s.company_id JOIN bank_clearances c ON c.posting_id = p.id AND c.company_id = s.company_id WHERE m.company_id = ?1 AND s.ledger_id = ?2 AND s.id = ?3", params![company, ledger, statement], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Matching entry not found or inconsistent".into()), other => Error::Database(other) })?;
+        let (posting, voucher, date, clearance): (i64, i64, String, String) = tx.read_row("SELECT m.posting_id, v.id, s.date, c.cleared_on FROM bank_matches m JOIN bank_statement_entries s ON s.id = m.statement_id AND s.company_id = m.company_id JOIN postings p ON p.id = m.posting_id AND p.ledger_id = s.ledger_id JOIN vouchers v ON v.id = p.voucher_id AND v.company_id = s.company_id JOIN bank_clearances c ON c.posting_id = p.id AND c.company_id = s.company_id WHERE m.company_id = ?1 AND s.ledger_id = ?2 AND s.id = ?3", params![company, ledger, statement], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Matching entry not found or inconsistent".into()), other => Error::Database(other) })?;
         if date != clearance {
             return Err(Error::Validation(
                 "Matching clearance is inconsistent".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "DELETE FROM bank_matches WHERE company_id = ?1 AND statement_id = ?2",
             params![company, statement],
         )?;
         record_clearance(&tx, company, ledger, posting, None, reason)?;
-        tx.execute("INSERT INTO bank_match_events(company_id, statement_id, voucher_id, posting_id, action, reason) VALUES (?1, ?2, ?3, ?4, 'unmatch', ?5)", params![company, statement, voucher, posting, reason])?;
+        tx.change("INSERT INTO bank_match_events(company_id, statement_id, voucher_id, posting_id, action, reason) VALUES (?1, ?2, ?3, ?4, 'unmatch', ?5)", params![company, statement, voucher, posting, reason])?;
         tx.commit()?;
         Ok(())
     }
@@ -591,7 +592,7 @@ impl Store {
         reason: &str,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let matched: bool = tx.query_row(
+        let matched: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM bank_matches WHERE posting_id = ?1 AND company_id = ?2)",
             params![posting, company],
             |r| r.get(0),

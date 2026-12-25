@@ -1,6 +1,7 @@
 //! Refundable credit and cash movements against posted invoice notes.
 
 use crate::inventory::InvoiceKind;
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, parse_date, required, Error, Posting, Result, Store, VoucherDraft,
     VoucherKind,
@@ -123,7 +124,7 @@ pub(crate) fn available_credit(
     date: NaiveDate,
 ) -> Result<(InvoiceKind, i64, i128)> {
     let (credit, note_date, kind, party): (i64, String, String, i64) = conn
-        .query_row(
+        .read_row(
             "SELECT c.amount, v.date, i.kind, i.party_ledger_id FROM invoice_refund_credits c
          JOIN invoice_credit_notes n ON n.id = c.note_id AND n.company_id = ?1
          JOIN invoices i ON i.id = n.invoice_id AND i.company_id = n.company_id
@@ -287,7 +288,7 @@ impl Store {
                 party_lines: &[],
             },
         )?;
-        if tx.execute(
+        if tx.change(
             "INSERT INTO invoice_credit_refunds(company_id, note_id, voucher_id, bank_ledger_id, reference_key, amount)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(note_id, reference_key) DO NOTHING",
             params![company, note, voucher, bank, reference.to_lowercase(), amount],
@@ -312,7 +313,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (original, posted): (i64, String) = tx.query_row(
+        let (original, posted): (i64, String) = tx.read_row(
             "SELECT v.id, v.date FROM invoice_credit_refunds r JOIN vouchers v ON v.id = r.voucher_id AND v.company_id = r.company_id
              WHERE r.company_id = ?1 AND r.id = ?2 AND r.reversal_voucher_id IS NULL",
             params![company, refund], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -324,13 +325,13 @@ impl Store {
         }
         let date = date.to_string();
         let postings = crate::reversals::counter_postings(&tx, company, original, &date)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, date, narration, kind, reference) VALUES (?1, ?2, ?3, 'Journal', ?4)",
             params![company, date, format!("Refund {refund} reversal: {reason}"), reference],
         )?;
         let voucher = tx.last_insert_rowid();
         crate::reversals::write_counter_postings(&tx, company, original, voucher, &postings)?;
-        tx.execute("UPDATE invoice_credit_refunds SET reversal_voucher_id = ?1, reversal_reason = ?2 WHERE company_id = ?3 AND id = ?4",
+        tx.change("UPDATE invoice_credit_refunds SET reversal_voucher_id = ?1, reversal_reason = ?2 WHERE company_id = ?3 AND id = ?4",
             params![voucher, reason, company, refund])?;
         tx.commit()?;
         Ok(voucher)

@@ -1,5 +1,6 @@
 //! Payments to suppliers: what is due to micro and small enterprises within
 //! the time the law allows, and lists for paying through the bank's site.
+use crate::sharing::Cached as _;
 use crate::{
     invoice_reads::InvoiceFilter,
     parse_date,
@@ -116,7 +117,7 @@ impl Store {
         enterprise: Option<&Enterprise>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let known: bool = tx.query_row(
+        let known: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2)",
             [ledger, company],
             |r| r.get(0),
@@ -131,14 +132,14 @@ impl Store {
                     "A Udyam number looks like UDYAM-MH-01-0001234".into(),
                 ));
             }
-            tx.execute(
+            tx.change(
                 "INSERT INTO msme_suppliers(ledger_id, company_id, size, activity, udyam, agreed_days)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(ledger_id) DO UPDATE SET
                  size = excluded.size, activity = excluded.activity, udyam = excluded.udyam, agreed_days = excluded.agreed_days",
                 params![ledger, company, e.size, e.activity, udyam, e.agreed_days],
             )?;
         } else {
-            tx.execute("DELETE FROM msme_suppliers WHERE ledger_id = ?1", [ledger])?;
+            tx.change("DELETE FROM msme_suppliers WHERE ledger_id = ?1", [ledger])?;
         }
         tx.commit()?;
         Ok(())
@@ -147,7 +148,7 @@ impl Store {
     pub fn enterprise(&self, company: i64, ledger: i64) -> Result<Option<Enterprise>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT size, activity, udyam, agreed_days FROM msme_suppliers WHERE company_id = ?1 AND ledger_id = ?2",
                 [company, ledger],
                 |r| {

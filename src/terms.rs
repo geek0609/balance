@@ -1,4 +1,5 @@
 //! Optional party defaults; credit limits are informational only.
+use crate::sharing::Cached as _;
 use crate::{Error, Result, Store};
 use rusqlite::{params, OptionalExtension};
 
@@ -16,13 +17,13 @@ pub struct TermsRevision {
 
 impl Store {
     pub fn ledger_terms(&self, company: i64, ledger: i64) -> Result<LedgerTerms> {
-        let eligible: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2 AND category IN ('Asset', 'Liability'))", params![ledger, company], |r| r.get(0))?;
+        let eligible: bool = self.conn.read_row("SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2 AND category IN ('Asset', 'Liability'))", params![ledger, company], |r| r.get(0))?;
         if !eligible {
             return Err(Error::Validation(
                 "Choose an asset or liability ledger in the selected company".into(),
             ));
         }
-        Ok(self.conn.query_row("SELECT credit_days, credit_limit FROM ledger_terms WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok(LedgerTerms { credit_days: r.get(0)?, credit_limit: r.get(1)? })).optional()?.unwrap_or_default())
+        Ok(self.conn.read_row("SELECT credit_days, credit_limit FROM ledger_terms WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok(LedgerTerms { credit_days: r.get(0)?, credit_limit: r.get(1)? })).optional()?.unwrap_or_default())
     }
 
     pub fn save_ledger_terms(
@@ -38,8 +39,8 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute("INSERT INTO ledger_term_revisions(company_id, ledger_id, credit_days, credit_limit) SELECT company_id, ledger_id, credit_days, credit_limit FROM ledger_terms WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger])?;
-        tx.execute("INSERT INTO ledger_terms(company_id, ledger_id, credit_days, credit_limit) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ledger_id) DO UPDATE SET credit_days=excluded.credit_days, credit_limit=excluded.credit_limit", params![company, ledger, terms.credit_days, terms.credit_limit])?;
+        tx.change("INSERT INTO ledger_term_revisions(company_id, ledger_id, credit_days, credit_limit) SELECT company_id, ledger_id, credit_days, credit_limit FROM ledger_terms WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger])?;
+        tx.change("INSERT INTO ledger_terms(company_id, ledger_id, credit_days, credit_limit) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ledger_id) DO UPDATE SET credit_days=excluded.credit_days, credit_limit=excluded.credit_limit", params![company, ledger, terms.credit_days, terms.credit_limit])?;
         tx.commit()?;
         Ok(())
     }

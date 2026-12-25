@@ -1,4 +1,5 @@
 //! State codes, GSTINs and the rate that applies to an item or ledger.
+use crate::sharing::Cached as _;
 use crate::{Category, Error, Result, Store};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -511,7 +512,7 @@ impl Store {
             RateOwner::StockItem(_) => Some("stock_items"),
         };
         if let Some(table) = table {
-            let known: bool = self.conn.query_row(
+            let known: bool = self.conn.read_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1 AND company_id = ?2)"),
                 params![id, company],
                 |r| r.get(0),
@@ -524,7 +525,7 @@ impl Store {
         }
         rate.check()?;
         let from = crate::parse_date(&rate.from)?.to_string();
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO tax_rates(company_id, owner_kind, owner_id, effective_from, hsn, taxability, rate, cess_rate, reverse_charge)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(company_id, owner_kind, owner_id, effective_from) DO UPDATE SET hsn = excluded.hsn,
@@ -546,7 +547,7 @@ impl Store {
     }
 
     pub fn set_item_supply(&self, company: i64, item: i64, services: bool) -> Result<()> {
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO stock_item_details(item_id, company_id, supply_type)
              SELECT id, company_id, ?3 FROM stock_items WHERE id = ?1 AND company_id = ?2
              ON CONFLICT(item_id) DO UPDATE SET supply_type = excluded.supply_type",

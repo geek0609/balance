@@ -1,5 +1,6 @@
 //! Physical counts compare counted units with dated stock movements.
 use crate::inventory::{check_quantity_precision, check_stock_batch, stock_bucket_quantity};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -36,7 +37,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn migrate_locations_and_modes(conn: &Connection) -> Result<()> {
-    let has_mode: bool = conn.query_row(
+    let has_mode: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('stock_counts') WHERE name = 'adjusts_stock')",
         [], |row| row.get(0),
     )?;
@@ -46,7 +47,7 @@ pub(crate) fn migrate_locations_and_modes(conn: &Connection) -> Result<()> {
                  CHECK(adjusts_stock IN (0, 1));",
         )?;
     }
-    let has_location: bool = conn.query_row(
+    let has_location: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('stock_count_lines') WHERE name = 'location_id')",
         [], |row| row.get(0),
     )?;
@@ -236,7 +237,7 @@ pub(crate) fn prepare_stock_count(
         let location = match locations.entry(*location_id) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                conn.query_row(
+                conn.read_row(
                     "SELECT name FROM stock_locations WHERE id = ?1 AND company_id = ?2",
                     params![location_id, company],
                     |row| row.get::<_, String>(0),
@@ -257,7 +258,7 @@ pub(crate) fn prepare_stock_count(
         }
         check_quantity_precision(conn, company, line.item_id, line.counted_quantity)?;
         check_stock_batch(conn, company, line.item_id, line.batch_id)?;
-        let (item, unit, batch) = conn.query_row(
+        let (item, unit, batch) = conn.read_row(
             "SELECT s.name, s.unit, b.name FROM stock_items s
              LEFT JOIN stock_batches b ON b.id = ?2 WHERE s.id = ?1",
             params![line.item_id, line.batch_id],
@@ -319,7 +320,7 @@ pub(crate) fn write_stock_count(
     } else {
         plan.reference.to_lowercase()
     };
-    let inserted = conn.execute(
+    let inserted = conn.change(
         "INSERT INTO stock_counts(company_id, location_id, date, reference, reference_key, notes, adjusts_stock)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(company_id, reference_key) DO NOTHING",
@@ -363,7 +364,7 @@ pub(crate) fn write_stock_count(
         } else {
             None
         };
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_count_lines(stock_count_id, item_id, location_id, batch_id, book_quantity, counted_quantity, adjustment_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![count, row.item_id, row.location_id, row.batch_id, row.book_quantity, row.counted_quantity, adjustment],

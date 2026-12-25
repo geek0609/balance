@@ -2,6 +2,7 @@
 use crate::advances::{check_open_date, read_allocation_state, AllocationState};
 use crate::inventory::{BillSettlementTarget, InvoiceKind};
 use crate::invoice_credit_allocations::CreditAllocation;
+use crate::sharing::Cached as _;
 use crate::{params, parse_date, required, Connection, Error, Result, Store, VoucherKind};
 use chrono::NaiveDate;
 use rusqlite::{OptionalExtension, TransactionBehavior};
@@ -171,7 +172,7 @@ pub(crate) fn insert_application(
             "Credit application exceeds the outstanding bill balance".into(),
         ));
     }
-    conn.execute(
+    conn.change(
         "INSERT INTO bill_note_credit_applications(credit_id, invoice_id, split_id, date, amount) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![credit_id, target.invoice_id, target.split_id, date.to_string(), amount],
     )?;
@@ -184,7 +185,7 @@ pub(crate) fn check_reversal(
     voucher: i64,
     date: NaiveDate,
 ) -> Result<()> {
-    let conflict: bool = conn.query_row(
+    let conflict: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM bill_note_credit_applications a JOIN bill_note_credits c ON c.id = a.credit_id
          JOIN vouchers v ON v.id = c.voucher_id WHERE c.voucher_id = ?1 AND v.company_id = ?2
          AND (a.released_on IS NULL OR a.released_on > ?3)
@@ -271,7 +272,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_open_date(&tx, company, date)?;
-        let original = tx.query_row(
+        let original = tx.read_row(
             "SELECT a.date FROM bill_note_credit_applications a JOIN bill_note_credits c ON c.id = a.credit_id
              JOIN vouchers v ON v.id = c.voucher_id WHERE v.company_id = ?1 AND a.id = ?2 AND a.released_on IS NULL",
             params![company, application], |row| row.get::<_, String>(0),
@@ -281,7 +282,7 @@ impl Store {
                 "Credit release date cannot precede the application".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "UPDATE bill_note_credit_applications SET released_on = ?1, release_reason = ?2 WHERE id = ?3",
             params![date.to_string(), reason, application],
         )?;

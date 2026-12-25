@@ -3,6 +3,7 @@ use crate::inventory::{
     check_quantity_precision, check_stock_after_decrease, check_stock_batch, check_stock_location,
     stock_bucket_quantity,
 };
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -196,7 +197,7 @@ impl Store {
                 "The source location and batch have insufficient stock on the dispatch date".into(),
             ));
         }
-        let inserted = tx.execute(
+        let inserted = tx.change(
             "INSERT INTO stock_transfer_dispatches(company_id, item_id, batch_id, from_location_id,
                  to_location_id, date, quantity, reference, reference_key, reason)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -245,7 +246,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::advances::check_open_date(&tx, company, date)?;
         let (item, dispatched_on, pending): (i64, String, i64) = tx
-            .query_row(
+            .read_row(
                 "SELECT d.item_id, d.date, d.quantity - COALESCE((
                 SELECT SUM(a.quantity) FROM stock_transfer_arrivals a WHERE a.dispatch_id = d.id
              ), 0) FROM stock_transfer_dispatches d WHERE d.company_id = ?1 AND d.id = ?2",
@@ -265,7 +266,7 @@ impl Store {
             ));
         }
         check_quantity_precision(&tx, company, item, draft.quantity)?;
-        let inserted = tx.execute(
+        let inserted = tx.change(
             "INSERT INTO stock_transfer_arrivals(dispatch_id, company_id, date, quantity, returned,
                  reference, reference_key, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(company_id, reference_key) DO NOTHING",
@@ -471,7 +472,7 @@ mod tests {
              PRAGMA user_version = 67;",
             )
             .unwrap();
-        let mut store = Store::from_connection(store.conn).unwrap();
+        let mut store = Store::from_connection(store.conn.into()).unwrap();
         assert_eq!(
             store.stock_location_balances(company, to, None).unwrap()[0].quantity,
             1000

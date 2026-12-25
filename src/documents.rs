@@ -1,4 +1,5 @@
 //! Printable account statements, trade documents and payroll records.
+use crate::sharing::Cached as _;
 use crate::{
     format_amount,
     inventory::{format_quantity, line_amount, InvoiceDiscount, InvoiceKind},
@@ -249,7 +250,7 @@ impl Store {
     ) -> Result<()> {
         let destination = html_destination(destination.as_ref())?;
         let tx = crate::sharing::snapshot(&self.conn)?;
-        let (business, party, kind, invoice, invoice_date, voucher, date, reference, amount, reason, reversed_on, reversal_reference, reversal_reason, refundable) = tx.query_row(
+        let (business, party, kind, invoice, invoice_date, voucher, date, reference, amount, reason, reversed_on, reversal_reference, reversal_reason, refundable) = tx.read_row(
             "SELECT c.name, p.name, i.kind, iv.reference, iv.date, nv.id, nv.date, nv.reference,
                     n.amount, n.reason, rv.date, rv.reference, n.reversal_reason, COALESCE(cash.amount, 0)
              FROM invoice_credit_notes n

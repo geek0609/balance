@@ -1,6 +1,7 @@
 //! Dated returns of goods on a delivery or receipt that have yet to be billed.
 
 use crate::inventory::{check_quantity_precision, stock_bucket_quantity, InvoiceKind};
+use crate::sharing::Cached as _;
 use crate::stock_notes::{self, InvoiceQuantityShare, StockNoteLineDraft};
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
@@ -335,7 +336,7 @@ pub(crate) fn write_stock_return(
         .into_iter()
         .map(|line| (line.id, line))
         .collect::<std::collections::HashMap<_, _>>();
-    if conn.execute(
+    if conn.change(
         "INSERT INTO stock_returns(company_id, note_id, date, reference, reference_key, reason)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(note_id, reference_key) DO NOTHING",
         params![
@@ -382,13 +383,13 @@ pub(crate) fn write_stock_return(
             -stock_notes::stock_direction(source.kind),
             &movement_reason,
         )?;
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_return_lines(return_id, note_line_id, quantity, adjustment_id) VALUES (?1, ?2, ?3, ?4)",
             params![return_id, line.id, quantity, movement],
         )?;
         let line_id = conn.last_insert_rowid();
         for span in &requested.spans {
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_return_spans VALUES (?1, ?2, ?3)",
                 params![line_id, span.start, span.end - span.start],
             )?;
@@ -410,7 +411,7 @@ fn reverse_one_return(
     date: NaiveDate,
     reason: &str,
 ) -> Result<()> {
-    let (note, reference, returned_on): (i64, String, String) = conn.query_row(
+    let (note, reference, returned_on): (i64, String, String) = conn.read_row(
         "SELECT note_id, reference, date FROM stock_returns WHERE company_id = ?1 AND id = ?2 AND reversed_on IS NULL",
         params![company, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?.ok_or_else(|| Error::Validation("Select an active stock return".into()))?;
@@ -478,12 +479,12 @@ fn reverse_one_return(
             stock_notes::stock_direction(source.kind),
             &movement_reason,
         )?;
-        conn.execute(
+        conn.change(
             "UPDATE stock_return_lines SET reversal_adjustment_id = ?1 WHERE id = ?2",
             params![movement, line_id],
         )?;
     }
-    conn.execute(
+    conn.change(
         "UPDATE stock_returns SET reversed_on = ?1, reversal_reason = ?2 WHERE id = ?3",
         params![date.to_string(), reason, id],
     )?;

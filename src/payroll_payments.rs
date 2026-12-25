@@ -1,6 +1,7 @@
 //! Dated salary payments against individual payroll accruals.
 use crate::inventory::ledger_category;
 use crate::reversals::{counter_postings, write_counter_postings};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Category, Error, Result, Store, VoucherKind};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -107,7 +108,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (accrued_on, payable, net, reversed): (String, i64, i64, bool) = tx
-            .query_row(
+            .read_row(
                 "SELECT v.date, a.payable_ledger_id, a.net, a.reversal_voucher_id IS NOT NULL FROM payroll_accruals a
              JOIN vouchers v ON v.id = a.voucher_id AND v.company_id = a.company_id
              WHERE a.company_id = ?1 AND a.id = ?2",
@@ -148,7 +149,7 @@ impl Store {
             ));
         }
         let date = date.format("%Y-%m-%d").to_string();
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, VoucherKind::Payment.as_str(), reference, date, draft.narration.trim()],
         )?;
@@ -157,12 +158,12 @@ impl Store {
             (payable, draft.amount),
             (draft.bank_ledger_id, -draft.amount),
         ] {
-            tx.execute(
+            tx.change(
                 "INSERT INTO postings(voucher_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
                 params![voucher, ledger, amount],
             )?;
         }
-        let inserted = tx.execute(
+        let inserted = tx.change(
             "INSERT INTO payroll_payments(company_id, accrual_id, voucher_id, bank_ledger_id, amount, reference_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(accrual_id, reference_key) DO NOTHING",
             params![company, accrual, voucher, draft.bank_ledger_id, draft.amount, reference.to_lowercase()],
@@ -191,7 +192,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (voucher, paid_on, reversal): (i64, String, Option<i64>) = tx.query_row(
+        let (voucher, paid_on, reversal): (i64, String, Option<i64>) = tx.read_row(
             "SELECT v.id, v.date, p.reversal_voucher_id FROM payroll_payments p JOIN vouchers v ON v.id = p.voucher_id
              WHERE p.company_id = ?1 AND p.id = ?2",
             params![company, payment], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -208,13 +209,13 @@ impl Store {
         }
         let date = date.format("%Y-%m-%d").to_string();
         let postings = counter_postings(&tx, company, voucher, &date)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, VoucherKind::Receipt.as_str(), reference, date, format!("Salary payment reversal {payment}: {reason}")],
         )?;
         let reversed = tx.last_insert_rowid();
         write_counter_postings(&tx, company, voucher, reversed, &postings)?;
-        tx.execute(
+        tx.change(
             "UPDATE payroll_payments SET reversal_voucher_id = ?1, reversal_reason = ?2
                     WHERE company_id = ?3 AND id = ?4",
             params![reversed, reason, company, payment],

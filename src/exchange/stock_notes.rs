@@ -572,7 +572,7 @@ impl NewTracking {
         for (id, line) in ids.into_iter().zip(&note.lines) {
             if let Some(account) = &line.trade_default {
                 let ledger = account.resolve(conn, company, party, note.kind)?;
-                conn.execute(
+                conn.change(
                     "INSERT INTO stock_note_trade_defaults(note_line_id, ledger_id)
                      VALUES (?1, ?2) ON CONFLICT(note_line_id) DO UPDATE SET ledger_id = excluded.ledger_id",
                     params![id, ledger],
@@ -580,7 +580,7 @@ impl NewTracking {
             }
             if let Some(reference) = &line.allocation.tracking {
                 let key = normalized(reference);
-                conn.execute(
+                conn.change(
                     "INSERT INTO imported_stock_note_tracking VALUES (?1, ?2, ?3)",
                     params![id, reference, key],
                 )?;
@@ -619,7 +619,7 @@ impl NewTracking {
         for (id, allocation) in ids.into_iter().zip(all_allocations) {
             if let Some(reference) = &allocation.tracking {
                 let key = normalized(reference);
-                conn.execute(
+                conn.change(
                     "INSERT INTO imported_invoice_tracking VALUES (?1, ?2, ?3, ?4)",
                     params![id, reference, key, allocation.quantity],
                 )?;
@@ -1037,7 +1037,7 @@ mod tests {
         );
         let stored: i64 = store
             .conn
-            .query_row(
+            .read_row(
                 "SELECT reported_stock_quantity FROM imported_invoice_tracking",
                 [],
                 |row| row.get(0),

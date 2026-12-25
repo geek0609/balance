@@ -3,6 +3,7 @@ use crate::inventory::{
     check_quantity_precision, insert_direct_invoice, ledger_category, line_amount,
     InvoiceAllocation, InvoiceDraft, InvoiceKind, StockInvoicePosting, StockItem,
 };
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Category, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, types::Type, Connection, OptionalExtension, TransactionBehavior};
@@ -393,7 +394,7 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrderSummary> {
 }
 
 fn order_summary(conn: &Connection, company: i64, order: i64) -> Result<OrderSummary> {
-    conn.query_row(
+    conn.read_row(
         &format!("{ORDER_SUMMARIES} AND o.id = ?2"),
         params![company, order],
         read_summary,
@@ -501,7 +502,7 @@ pub(crate) fn insert_order(conn: &Connection, company: i64, draft: &OrderDraft) 
     let reference = required(&draft.reference, "Order reference")?;
     let reference_key = reference.to_lowercase();
     let (date, expected) = validate_order_draft(conn, company, draft)?;
-    let inserted = conn.execute(
+    let inserted = conn.change(
             "INSERT INTO orders(company_id, kind, party_ledger_id, reference, reference_key, date, expected_on, notes)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(company_id, kind, party_ledger_id, reference_key) DO NOTHING",
@@ -515,7 +516,7 @@ pub(crate) fn insert_order(conn: &Connection, company: i64, draft: &OrderDraft) 
     }
     let order = conn.last_insert_rowid();
     for line in &draft.lines {
-        conn.execute(
+        conn.change(
                 "INSERT INTO order_lines(order_id, item_id, quantity, unit_price) VALUES (?1, ?2, ?3, ?4)",
                 params![order, line.item_id, line.quantity, line.unit_price],
             )?;
@@ -546,7 +547,7 @@ pub(crate) fn migrate_invoice_allocations(conn: &Connection) -> Result<()> {
 }
 
 fn remove_unused_line(conn: &Connection, order: i64, item: i64) -> Result<bool> {
-    let removed = conn.execute(
+    let removed = conn.change(
         "DELETE FROM order_lines AS ol WHERE ol.order_id = ?1 AND ol.item_id = ?2
            AND NOT EXISTS(SELECT 1 FROM order_line_closures c WHERE c.order_line_id = ol.id)
            AND NOT EXISTS(SELECT 1 FROM stock_reservations r WHERE r.order_line_id = ol.id)
@@ -682,7 +683,7 @@ pub(crate) fn validate_order_invoice_due(
     item: i64,
     due: &str,
 ) -> Result<()> {
-    let scheduled: bool = conn.query_row(
+    let scheduled: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM order_schedule_progress
          WHERE order_id = ?1 AND item_id = ?2 AND expected_on = ?3)",
         params![order, item, due],
@@ -745,7 +746,7 @@ pub(crate) fn attach_invoice_orders(
                 .map(|&(_, item, quantity, due)| (item, quantity, due)),
         )?;
         for ((allocation, _, _, due), slices) in rows.into_iter().zip(planned) {
-            conn.execute(
+            conn.change(
                 "INSERT INTO invoice_order_allocations(allocation_id, order_id, expected_on)
                  VALUES (?1, ?2, ?3)",
                 params![allocation, order, due],
@@ -1003,7 +1004,7 @@ impl Store {
         {
             return Err(Error::Validation("Change at least one order field".into()));
         }
-        let duplicate: bool = tx.query_row(
+        let duplicate: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM orders
              WHERE company_id = ?1 AND kind = ?2 AND party_ledger_id = ?3 AND reference_key = ?4 AND id != ?5)",
             params![company, current.kind.as_str(), current.party_ledger_id, reference_key, id],
@@ -1014,7 +1015,7 @@ impl Store {
                 "An order with this type, party and reference already exists".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO order_revisions(order_id, reference, expected_on, notes, reason)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -1026,7 +1027,7 @@ impl Store {
             ],
         )?;
         let revision = tx.last_insert_rowid();
-        tx.execute(
+        tx.change(
             "INSERT INTO order_revision_lines(revision_id, item_id, item, unit, quantity, unit_price)
              SELECT ?1, ol.item_id, s.name, s.unit, ol.quantity, ol.unit_price
              FROM order_lines ol JOIN stock_items s ON s.id = ol.item_id
@@ -1048,13 +1049,13 @@ impl Store {
                 )));
             }
         }
-        tx.execute(
+        tx.change(
             "UPDATE orders SET reference = ?1, reference_key = ?2, expected_on = ?3, notes = ?4
              WHERE id = ?5",
             params![reference, reference_key, expected_on, notes, id],
         )?;
         for line in &draft.lines {
-            tx.execute(
+            tx.change(
                 "INSERT INTO order_lines(order_id, item_id, quantity, unit_price) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(order_id, item_id) DO UPDATE
                     SET quantity = excluded.quantity, unit_price = excluded.unit_price",
@@ -1182,7 +1183,7 @@ impl Store {
         }
         let reservations = crate::stock_reservations::order_reservations(&tx, company, id)?;
         let source_voucher_number = tx
-            .query_row(
+            .read_row(
                 "SELECT voucher_number FROM imported_order_numbers WHERE order_id = ?1",
                 [id],
                 |row| row.get(0),
@@ -1226,7 +1227,7 @@ impl Store {
         check_order_quantities(&tx, &summary, date, [(item, quantity)])?;
         check_quantity_precision(&tx, company, item, quantity)?;
         let assignments = crate::order_lots::plan(&tx, order, [(item, quantity, None)])?;
-        tx.execute(
+        tx.change(
             "INSERT INTO order_line_closures(order_line_id, quantity, closed_on, reason)
              SELECT id, ?3, ?4, ?5 FROM order_lines WHERE order_id = ?1 AND item_id = ?2",
             params![order, item, quantity, date.to_string(), reason],
@@ -1260,7 +1261,7 @@ impl Store {
             return Err(Error::Validation("The entire order is closed".into()));
         }
         let (closed_on, reopened_on): (String, Option<String>) = tx
-            .query_row(
+            .read_row(
                 "SELECT c.closed_on, c.reopened_on FROM order_line_closures c
                  JOIN order_lines ol ON ol.id = c.order_line_id JOIN orders o ON o.id = ol.order_id
                  WHERE o.company_id = ?1 AND o.id = ?2 AND c.id = ?3",
@@ -1279,7 +1280,7 @@ impl Store {
                 "Reopening cannot precede the closure date".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "UPDATE order_line_closures SET reopened_on = ?1, reopen_reason = ?2 WHERE id = ?3",
             params![date.to_string(), reason, closure],
         )?;
@@ -1297,7 +1298,7 @@ impl Store {
                 "Only an order with pending quantities can be closed".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "UPDATE orders SET closed_at = CURRENT_TIMESTAMP, close_reason = ?1 WHERE id = ?2 AND company_id = ?3",
             params![reason, id, company],
         )?;
@@ -1531,7 +1532,7 @@ mod tests {
              PRAGMA user_version = 66;",
             )
             .unwrap();
-        let mut store = Store::from_connection(store.conn).unwrap();
+        let mut store = Store::from_connection(store.conn.into()).unwrap();
         assert!(store.order_revisions(company, order).unwrap().is_empty());
         let mut amendment = OrderAmendmentDraft {
             base_revision: None,
@@ -1722,7 +1723,7 @@ mod tests {
                  PRAGMA user_version = 64;",
             )
             .unwrap();
-        let mut store = Store::from_connection(store.conn).unwrap();
+        let mut store = Store::from_connection(store.conn.into()).unwrap();
         let detail = store.order_detail(company, order).unwrap();
         assert!(detail.line_closures.is_empty());
         assert_eq!(detail.lines[0].unfulfilled(), 4000);

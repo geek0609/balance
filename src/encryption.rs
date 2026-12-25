@@ -1,5 +1,6 @@
 //! Books that only open with a passphrase. SQLCipher encrypts every page of the
 //! file, and copies of it, such as backups, keep the passphrase.
+use crate::sharing::Cached as _;
 use crate::{access::Role, check_database_integrity, Error, Result, Store};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use std::{fs::File, io::Read, path::Path, sync::Mutex};
@@ -31,7 +32,7 @@ fn unlock(conn: &Connection, passphrase: &str) -> Result<bool> {
     // Builds without encryption ignore the passphrase, which must not go unnoticed.
     supported(conn)?;
     conn.pragma_update(None, "key", passphrase)?;
-    match conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+    match conn.read_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
         r.get::<_, i64>(0)
     }) {
         Ok(_) => Ok(true),
@@ -86,7 +87,7 @@ impl Store {
             return fail("These books are not encrypted");
         }
         // The file can only be replaced while nobody has it open.
-        self.conn = Connection::open_in_memory()?;
+        self.conn = Connection::open_in_memory()?.into();
         let replaced = replace(&path, passphrase);
         if let (Ok(()), Some(passphrase)) = (&replaced, passphrase) {
             give_passphrase(passphrase);
@@ -132,7 +133,7 @@ fn write_copy(path: &Path, partial: &Path, passphrase: Option<&str>) -> Result<(
         "ATTACH ?1 AS copy KEY ?2",
         params![name, passphrase.unwrap_or_default()],
     )?;
-    conn.query_row("SELECT sqlcipher_export('copy')", [], |_| Ok(()))?;
+    conn.read_row("SELECT sqlcipher_export('copy')", [], |_| Ok(()))?;
     conn.pragma_update(Some("copy"), "user_version", version)?;
     let rows = count_rows(&conn, "main")?;
     conn.execute_batch("DETACH copy")?;
@@ -161,7 +162,7 @@ fn count_rows(conn: &Connection, schema: &str) -> Result<Vec<(String, i64)>> {
         .into_iter()
         .map(|name| {
             let quoted = name.replace('"', "\"\"");
-            let count = conn.query_row(
+            let count = conn.read_row(
                 &format!("SELECT COUNT(*) FROM {schema}.\"{quoted}\""),
                 [],
                 |r| r.get(0),

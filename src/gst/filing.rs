@@ -1,6 +1,7 @@
 //! Returns that were filed. What a filed return said is kept, so that bills changed or added
 //! afterwards go into the next return as amendments.
 use super::{returns::Gstr1, supplies::Supply, Figures, Gstr3b, TaxTotals};
+use crate::sharing::Cached as _;
 use crate::{
     parse_date,
     reports::Period,
@@ -297,7 +298,7 @@ impl Store {
     ) -> Result<Option<Value>> {
         let text: Option<String> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT contents FROM gst_filings
                  WHERE company_id = ?1 AND kind = ?2 AND from_date = ?3 AND to_date = ?4
                    AND registration_id = ?5",
@@ -467,7 +468,7 @@ impl Store {
         };
         let registration = self.current_registration();
         let tx = self.conn.transaction()?;
-        tx.execute(
+        tx.change(
             "INSERT INTO gst_filings(company_id, kind, from_date, to_date, filed_on, arn, contents, registration_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -483,7 +484,7 @@ impl Store {
         )?;
         let id = tx.last_insert_rowid();
         for (key, row) in rows {
-            tx.execute(
+            tx.change(
                 "INSERT INTO gst_filed_rows(filing_id, key, section, party, value) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![id, key, row.section, row.party, row.value.to_string()],
             )?;
@@ -498,8 +499,8 @@ impl Store {
             Error::Validation(format!("No {} is recorded as filed", kind.label()))
         })?;
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM gst_filed_rows WHERE filing_id = ?1", [last.id])?;
-        tx.execute("DELETE FROM gst_filings WHERE id = ?1", [last.id])?;
+        tx.change("DELETE FROM gst_filed_rows WHERE filing_id = ?1", [last.id])?;
+        tx.change("DELETE FROM gst_filings WHERE id = ?1", [last.id])?;
         tx.commit()?;
         Ok(last.from[..7].to_owned())
     }

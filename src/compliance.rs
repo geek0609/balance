@@ -1,5 +1,6 @@
 //! What is owed to the government and when: GST, TDS, provident fund and
 //! insurance, with the interest that late payment costs.
+use crate::sharing::Cached as _;
 use crate::{
     parse_date,
     payroll_returns::HeadUse,
@@ -102,7 +103,7 @@ impl Store {
                 let due = next_month(month, 20);
                 let paid = match self.gst_payment(company, &whole)? {
                     Some((voucher, _)) => {
-                        let date: String = self.conn.query_row(
+                        let date: String = self.conn.read_row(
                             "SELECT date FROM vouchers WHERE id = ?1",
                             [voucher],
                             |r| r.get(0),

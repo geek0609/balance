@@ -1,5 +1,6 @@
 //! Files exchanged with the GST, e-invoice and e-way bill portals.
 use super::{rates::*, supplies::Supply};
+use crate::sharing::Cached as _;
 use crate::{
     details::write_voucher_details,
     reports::Period,
@@ -106,7 +107,7 @@ impl Store {
     }
 
     fn buyer(&self, company: i64, s: &Supply) -> Result<Address> {
-        let ledger: i64 = self.conn.query_row(
+        let ledger: i64 = self.conn.read_row(
             "SELECT COALESCE((SELECT party_ledger_id FROM invoices WHERE voucher_id = ?1),
                     (SELECT ledger_id FROM postings WHERE voucher_id = ?1 ORDER BY is_party DESC, ABS(amount) DESC LIMIT 1))",
             [s.voucher],

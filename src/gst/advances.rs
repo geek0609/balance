@@ -1,5 +1,6 @@
 //! GST on money received before a service is billed: tables 11A and 11B.
 use super::{rates::*, state_name, Figures, Head, TaxTotals};
+use crate::sharing::Cached as _;
 use crate::{
     advances::read_party_advances,
     inventory::InvoiceKind,
@@ -116,7 +117,7 @@ impl Store {
                     .or(home)
             }
         };
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO gst_advances(voucher_id, company_id, rate, place, interstate) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(voucher_id) DO UPDATE SET rate = excluded.rate, place = excluded.place, interstate = excluded.interstate",
             params![voucher, company, rate, place.unwrap_or_default(), place != home],
@@ -198,7 +199,7 @@ impl Store {
                 total.sgst += f.tax.sgst;
             }
         }
-        let posted: [i64; 3] = self.conn.query_row(
+        let posted: [i64; 3] = self.conn.read_row(
             "SELECT COALESCE(SUM(p.igst), 0), COALESCE(SUM(p.cgst), 0), COALESCE(SUM(p.sgst), 0)
              FROM gst_advance_postings p JOIN vouchers v ON v.id = p.voucher_id
              WHERE p.company_id = ?1 AND v.date <= ?2
@@ -262,7 +263,7 @@ impl Store {
                 party_lines: &[],
             },
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO gst_advance_postings(voucher_id, company_id, igst, cgst, sgst) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![voucher, company, tax.igst, tax.cgst, tax.sgst],
         )?;

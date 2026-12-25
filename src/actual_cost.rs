@@ -1,5 +1,6 @@
 //! Company-wide inventory costs for receipts and issues.
 use crate::inventory::{InvoiceKind, StockItem};
+use crate::sharing::Cached as _;
 use crate::stock_sales::{stock_sales, SaleCostOrigin, StockSale};
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
@@ -1151,7 +1152,7 @@ pub(crate) fn insert_receipt_cost(
     amount: i64,
     reason: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_receipt_costs(adjustment_id, amount, reason) VALUES (?1, ?2, ?3)",
         params![receipt, amount, reason],
     )?;
@@ -1212,7 +1213,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let date: String = tx.query_row(
+        let date: String = tx.read_row(
             "SELECT a.date FROM stock_adjustments a WHERE a.company_id = ?1 AND a.id = ?2 AND a.quantity > 0
              AND NOT EXISTS(SELECT 1 FROM stock_journal_allocations j WHERE j.adjustment_id = a.id)
              AND NOT EXISTS(SELECT 1 FROM invoice_reversal_stock r WHERE r.adjustment_id = a.id)
@@ -1227,7 +1228,7 @@ impl Store {
                 crate::periods::LOCKED_PERIOD_MESSAGE.into(),
             ));
         }
-        let previous: Option<i64> = tx.query_row(
+        let previous: Option<i64> = tx.read_row(
             "SELECT amount FROM stock_receipt_costs WHERE adjustment_id = ?1 ORDER BY id DESC LIMIT 1",
             [receipt], |row| row.get(0),
         ).optional()?;

@@ -101,6 +101,18 @@ impl Linked {
         if filter.is_narrow() {
             return Ok(Self(None));
         }
+        if let Some(party) = filter.party {
+            // Looking up the few invoices of one party beats reading every link.
+            let few = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) <= 300 FROM (SELECT 1 FROM invoices i WHERE i.party_ledger_id = ?1
+                     AND i.company_id = (SELECT company_id FROM ledgers WHERE id = ?1) LIMIT 301)",
+                )?
+                .query_row([party], |r| r.get(0))?;
+            if few {
+                return Ok(Self(None));
+            }
+        }
         let sets = LINKS
             .iter()
             .map(|sql| {

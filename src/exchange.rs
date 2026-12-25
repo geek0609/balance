@@ -17,6 +17,7 @@ use crate::inventory::{
 };
 use crate::opening_bills::OpeningBillDraft;
 use crate::settlement_discounts::SettlementDiscount;
+use crate::sharing::Cached as _;
 use crate::stock_units::{
     self, index_measure, resolve_compound, saved_measures, unit_key, CompoundUnit, UnitMeasure,
 };
@@ -48,7 +49,7 @@ pub const MAX_XML_IMPORT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_XML_NODES: u32 = 1_000_000;
 
 pub(crate) fn migrate_voucher_keys(conn: &Connection) -> Result<()> {
-    let present: bool = conn.query_row(
+    let present: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('imported_record_metadata') WHERE name = 'voucher_key')",
         [], |row| row.get(0),
     )?;
@@ -859,7 +860,7 @@ pub(crate) fn save_metadata(
     if meta.is_empty() {
         return Ok(());
     }
-    let existing = conn.query_row(
+    let existing = conn.read_row(
         "SELECT guid, remote_id, master_id, alteration_id, voucher_key FROM imported_record_metadata
          WHERE company_id = ?1 AND kind = ?2 AND local_id = ?3",
         params![company, kind, local_id],
@@ -904,7 +905,7 @@ pub(crate) fn save_metadata(
         }
     }
     drop(stmt);
-    conn.execute("INSERT INTO imported_record_metadata(company_id, kind, local_id, guid, remote_id, master_id, alteration_id, voucher_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![company, kind, local_id, meta.guid, meta.remote_id, meta.master_id, meta.alteration_id, meta.voucher_key])?;
+    conn.change("INSERT INTO imported_record_metadata(company_id, kind, local_id, guid, remote_id, master_id, alteration_id, voucher_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![company, kind, local_id, meta.guid, meta.remote_id, meta.master_id, meta.alteration_id, meta.voucher_key])?;
     Ok(())
 }
 fn check_language_names(node: Node<'_, '_>, name: &str, label: &str, issues: &mut Vec<String>) {
@@ -4005,7 +4006,7 @@ fn apply_stock_return(
         &allocations,
         &adjustments,
     )?;
-    let voucher: i64 = conn.query_row(
+    let voucher: i64 = conn.read_row(
         "SELECT voucher_id FROM invoice_credit_notes WHERE id = ?1",
         [note],
         |row| row.get(0),
@@ -4103,7 +4104,7 @@ fn resolve_imported_item(
             name
         )));
     }
-    let (unit, precision): (String, u8) = conn.query_row("SELECT u.symbol, u.decimal_places FROM stock_items i JOIN stock_units u ON u.id = i.unit_id AND u.company_id = i.company_id WHERE i.id = ?1 AND i.company_id = ?2", params![item_id, company], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (unit, precision): (String, u8) = conn.read_row("SELECT u.symbol, u.decimal_places FROM stock_items i JOIN stock_units u ON u.id = i.unit_id AND u.company_id = i.company_id WHERE i.id = ?1 AND i.company_id = ?2", params![item_id, company], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if normalized(&unit) != normalized(source_unit) || precision != source_precision {
         return Err(Error::Validation(format!(
             "Unit for {} changed since preview",
@@ -6508,7 +6509,7 @@ impl Store {
             record.write(conn, plan.company_id)?;
         }
         for (id, metadata) in &plan.existing_location_metadata {
-            let exists: bool = conn.query_row(
+            let exists: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE id = ?1 AND company_id = ?2)",
                 params![id, plan.company_id],
                 |r| r.get(0),
@@ -6538,7 +6539,7 @@ impl Store {
                 ),
                 None => None,
             };
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_locations(company_id, name, parent_id) VALUES (?1, ?2, ?3)",
                 params![plan.company_id, location.name, parent_id],
             )?;
@@ -6551,7 +6552,7 @@ impl Store {
             )?;
         }
         for (id, metadata) in &plan.existing_unit_metadata {
-            let exists: bool = conn.query_row(
+            let exists: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM stock_units WHERE company_id = ?1 AND id = ?2)",
                 params![plan.company_id, id],
                 |r| r.get(0),
@@ -6562,7 +6563,7 @@ impl Store {
             save_metadata(&conn, plan.company_id, "stockunit", *id, metadata)?;
         }
         for (id, metadata) in &plan.existing_stock_group_metadata {
-            let exists: bool = conn.query_row(
+            let exists: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM stock_groups WHERE company_id = ?1 AND id = ?2)",
                 params![plan.company_id, id],
                 |r| r.get(0),
@@ -6601,7 +6602,7 @@ impl Store {
                     compound.factor,
                 )?
             } else {
-                conn.execute("INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?3, ?4)", params![plan.company_id, unit.symbol, unit.formal_name, unit.decimal_places])?;
+                conn.change("INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?3, ?4)", params![plan.company_id, unit.symbol, unit.formal_name, unit.decimal_places])?;
                 conn.last_insert_rowid()
             };
             save_metadata(&conn, plan.company_id, "stockunit", id, &unit.metadata)?;
@@ -6617,7 +6618,7 @@ impl Store {
                 find_stock_group(&conn, plan.company_id, &group.parent)?.ok_or_else(|| {
                     Error::Validation(format!("Stock group {} is missing", group.parent))
                 })?;
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_groups(company_id, name, parent_id) VALUES (?1, ?2, ?3)",
                 params![plan.company_id, group.name, parent],
             )?;
@@ -6630,7 +6631,7 @@ impl Store {
             )?;
         }
         for (id, metadata) in &plan.existing_group_metadata {
-            let exists: bool = conn.query_row(
+            let exists: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM account_groups WHERE company_id = ?1 AND id = ?2)",
                 params![plan.company_id, id],
                 |r| r.get(0),
@@ -6657,7 +6658,7 @@ impl Store {
                     group.parent
                 )));
             }
-            conn.execute("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![plan.company_id, group.name, group.category.as_str(), parent])?;
+            conn.change("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![plan.company_id, group.name, group.category.as_str(), parent])?;
             save_metadata(
                 &conn,
                 plan.company_id,
@@ -6686,7 +6687,7 @@ impl Store {
                     account.group
                 )));
             }
-            conn.execute(
+            conn.change(
                 "INSERT INTO ledgers(company_id, name, category, group_id) VALUES (?1, ?2, ?3, ?4)",
                 params![plan.company_id, account.name, category.as_str(), group_id],
             )?;
@@ -6700,7 +6701,7 @@ impl Store {
             )?;
             insert_new_profile(&conn, plan.company_id, ledger_id, &account.profile)?;
             if let Some(days) = account.credit_days {
-                conn.execute(
+                conn.change(
                     "INSERT INTO ledger_terms(company_id, ledger_id, credit_days) VALUES (?1, ?2, ?3)",
                     params![plan.company_id, ledger_id, days],
                 )?;
@@ -7742,7 +7743,7 @@ mod tests {
         // Earlier builds could save a simple unit with the compound's generated name.
         store
             .conn
-            .execute(
+            .change(
                 "INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places)
              VALUES (?1, 'Box of 12 pcs', 'Historical symbol', 0)",
                 [company],
@@ -9765,7 +9766,7 @@ mod tests {
             .iter()
             .any(|issue| issue.contains("imported identifier voucher key already exists")));
         assert_eq!(store.vouchers(company).unwrap().len(), 1);
-        let stored: String = store.conn.query_row("SELECT voucher_key FROM imported_record_metadata WHERE company_id = ?1 AND kind = 'voucher'", [company], |row| row.get(0)).unwrap();
+        let stored: String = store.conn.read_row("SELECT voucher_key FROM imported_record_metadata WHERE company_id = ?1 AND kind = 'voucher'", [company], |row| row.get(0)).unwrap();
         assert_eq!(stored, key);
     }
 
@@ -10952,7 +10953,7 @@ mod tests {
             (8500, 500)
         );
         assert!(advance.includes_settlements);
-        let partial_reversal = store.conn.execute(
+        let partial_reversal = store.conn.change(
             "UPDATE advance_vouchers SET reversal_voucher_id = ?1, reversal_reason = 'Test partial reversal' WHERE voucher_id = ?2",
             params![settlement.voucher_id, advance.voucher_id],
         ).unwrap_err();

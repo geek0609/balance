@@ -1,5 +1,6 @@
 //! The monthly journal for GST the buyer pays under reverse charge.
 use super::{rates::TaxBook, Head};
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, parse_date,
     reports::Period,
@@ -224,7 +225,7 @@ impl Store {
         )?;
         for row in &due {
             let [cgst, sgst, igst, cess] = row.tax;
-            tx.execute(
+            tx.change(
                 "INSERT INTO reverse_charge_postings(company_id, supply_voucher_id, journal_voucher_id, cgst, sgst, igst, cess)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![company, row.voucher, id, cgst, sgst, igst, cess],

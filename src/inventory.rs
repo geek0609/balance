@@ -2,6 +2,7 @@
 //! Quantities use thousandths; prices and accounting amounts use hundredths.
 use crate::bill_splits::{BillSplit, BillSplitDraft};
 use crate::invoice_reads::{InvoiceFilter, Link, Linked};
+use crate::sharing::Cached as _;
 use crate::tax_profiles::{TaxCalculation, TaxCalculationDetail};
 use crate::taxes::{InvoiceTaxDetail, InvoiceTaxLine};
 use crate::{
@@ -24,7 +25,7 @@ const STOCK_LOCATION_BRANCH: &str = "WITH RECURSIVE branch(id) AS (
 )";
 
 pub(crate) fn check_stock_location(conn: &Connection, company: i64, location: i64) -> Result<()> {
-    let exists: bool = conn.query_row(
+    let exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE id = ?1 AND company_id = ?2)",
         params![location, company],
         |row| row.get(0),
@@ -246,13 +247,13 @@ pub struct InvoiceExternalReference {
 pub(crate) fn migrate_external_invoice_references(conn: &Connection) -> Result<()> {
     for table in ["invoices", "invoice_revisions"] {
         for column in ["external_reference", "external_reference_date"] {
-            let present: bool = conn.query_row(
+            let present: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
                 params![table, column],
                 |row| row.get(0),
             )?;
             if !present {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+                conn.change(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
             }
         }
     }
@@ -730,7 +731,7 @@ fn prepare_invoice(
     let mut subtotal = 0_i128;
     let mut trade_totals = BTreeMap::<i64, i128>::new();
     for line in &draft.lines {
-        let exists: bool = conn.query_row(
+        let exists: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_items WHERE id = ?1 AND company_id = ?2)",
             params![line.item_id, company_id],
             |r| r.get(0),
@@ -740,7 +741,7 @@ fn prepare_invoice(
                 "Every item must belong to the selected company".into(),
             ));
         }
-        let location_exists: bool = conn.query_row(
+        let location_exists: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE id = ?1 AND company_id = ?2)",
             params![line.location_id, company_id],
             |r| r.get(0),
@@ -759,7 +760,7 @@ fn prepare_invoice(
         for allocation in &line.extra_allocations {
             let billed = allocation.billed_quantity.unwrap_or(allocation.quantity);
             check_allocation_quantities(allocation.quantity, billed)?;
-            let exists: bool = conn.query_row(
+            let exists: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE id = ?1 AND company_id = ?2)",
                 params![allocation.location_id, company_id],
                 |r| r.get(0),
@@ -938,13 +939,13 @@ pub(crate) fn migrate_invoice_rate_basis(conn: &Connection) -> Result<()> {
             ("rate_basis_quantity", "INTEGER CHECK(rate_basis_quantity > 0)"),
             ("rate_basis_unit", "TEXT CHECK((rate_basis_quantity IS NULL AND rate_basis_unit IS NULL) OR (rate_basis_quantity IS NOT NULL AND rate_basis_unit IS NOT NULL AND length(trim(rate_basis_unit)) > 0))"),
         ] {
-            let exists: bool = conn.query_row(
+            let exists: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
                 params![table, column],
                 |row| row.get(0),
             )?;
             if !exists {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+                conn.change(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
             }
         }
     }
@@ -958,13 +959,13 @@ pub(crate) fn migrate_invoice_billed_quantities(conn: &Connection) -> Result<()>
         "invoice_line_allocations",
         "invoice_revision_line_allocations",
     ] {
-        let exists: bool = conn.query_row(
+        let exists: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'billed_quantity')",
             [table],
             |row| row.get(0),
         )?;
         if !exists {
-            conn.execute(
+            conn.change(
                 &format!("ALTER TABLE {table} ADD COLUMN billed_quantity INTEGER CHECK(billed_quantity >= 0)"),
                 [],
             )?;
@@ -1040,7 +1041,7 @@ pub(crate) fn check_invoice_references(
 
 pub(crate) fn write_postings(conn: &Connection, voucher: i64, postings: &[Posting]) -> Result<()> {
     for posting in postings {
-        conn.execute(
+        conn.change(
             "INSERT INTO postings(voucher_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
             params![voucher, posting.ledger_id, posting.amount],
         )?;
@@ -1106,7 +1107,7 @@ fn write_invoice_lines(
     }
     for ((line, amount), discount) in lines.iter().zip(amounts).zip(discounts) {
         let (discount_kind, discount_value) = discount_parts(&line.discount);
-        conn.execute(
+        conn.change(
             "INSERT INTO invoice_lines(invoice_id, item_id, quantity, unit_price, amount,
                 location_id, batch_id, trade_ledger_id, discount_kind, discount_value, discount_amount,
                 rate_basis_quantity, rate_basis_unit, billed_quantity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -1118,7 +1119,7 @@ fn write_invoice_lines(
         let line_id = conn.last_insert_rowid();
         let primary = primary_invoice_allocation(line)?;
         for allocation in std::iter::once(&primary).chain(&line.extra_allocations) {
-            conn.execute(
+            conn.change(
                 "INSERT INTO invoice_line_allocations(line_id, location_id, batch_id, quantity, billed_quantity)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![line_id, allocation.location_id, allocation.batch_id, allocation.quantity, allocation.billed_quantity],
@@ -1225,7 +1226,7 @@ fn attach_allocation_details(
         "SELECT discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, COALESCE(billed_quantity, quantity) FROM invoice_lines WHERE id = ?1"
     };
     let (kind, value, saved_amount, rate_basis, billed_quantity): (String, String, i64, _, i64) =
-        conn.query_row(sql, [id], |r| {
+        conn.read_row(sql, [id], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -1385,7 +1386,7 @@ fn check_settled_edit(
     invoice: i64,
     draft: &InvoiceDraft,
 ) -> Result<()> {
-    let (first, applied): (Option<String>, i64) = conn.query_row(
+    let (first, applied): (Option<String>, i64) = conn.read_row(
         "SELECT MIN(date), COALESCE(SUM(amount), 0) FROM (
              SELECT v.date, CASE WHEN r.settlement_voucher_id IS NULL THEN s.amount ELSE 0 END AS amount
              FROM invoice_settlements s JOIN vouchers v ON v.id = s.voucher_id
@@ -1400,7 +1401,7 @@ fn check_settled_edit(
         return Ok(());
     };
     let refuse = |reason: String| Err(Error::Validation(reason));
-    let (kind, party): (String, i64) = conn.query_row(
+    let (kind, party): (String, i64) = conn.read_row(
         "SELECT kind, party_ledger_id FROM invoices WHERE company_id = ?1 AND id = ?2",
         params![company, invoice],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1488,7 +1489,7 @@ fn copy_invoice_line_revisions(conn: &Connection, invoice: i64, revision: i64) -
                 "Invoice discount calculation is inconsistent".into(),
             ));
         }
-        conn.execute(
+        conn.change(
             "INSERT INTO invoice_revision_lines(revision_id, item_id, quantity, unit_price, amount, location_id,
                 batch_id, trade_ledger_id, discount_kind, discount_value, discount_amount, rate_basis_quantity, rate_basis_unit, billed_quantity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -1498,7 +1499,7 @@ fn copy_invoice_line_revisions(conn: &Connection, invoice: i64, revision: i64) -
         )?;
         let revision_line = conn.last_insert_rowid();
         for allocation in allocations {
-            conn.execute("INSERT INTO invoice_revision_line_allocations(revision_line_id, location_id, batch_id, quantity, billed_quantity) VALUES (?1, ?2, ?3, ?4, ?5)", params![revision_line, allocation.location_id, allocation.batch_id, allocation.quantity, allocation.billed_quantity])?;
+            conn.change("INSERT INTO invoice_revision_line_allocations(revision_line_id, location_id, batch_id, quantity, billed_quantity) VALUES (?1, ?2, ?3, ?4, ?5)", params![revision_line, allocation.location_id, allocation.batch_id, allocation.quantity, allocation.billed_quantity])?;
         }
     }
     Ok(())
@@ -1509,7 +1510,7 @@ fn write_invoice_adjustments(
     adjustments: &[InvoiceAdjustment],
 ) -> Result<()> {
     for adjustment in adjustments {
-        conn.execute("INSERT INTO invoice_adjustments(invoice_id, ledger_id, amount, description) VALUES (?1, ?2, ?3, ?4)", params![invoice, adjustment.ledger_id, adjustment.amount, adjustment.description.trim()])?;
+        conn.change("INSERT INTO invoice_adjustments(invoice_id, ledger_id, amount, description) VALUES (?1, ?2, ?3, ?4)", params![invoice, adjustment.ledger_id, adjustment.amount, adjustment.description.trim()])?;
     }
     Ok(())
 }
@@ -1573,10 +1574,10 @@ fn insert_invoice(
     } else {
         &prepared.postings
     };
-    conn.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, draft.kind.voucher_kind().as_str(), prepared.reference, prepared.date, draft.narration.trim()])?;
+    conn.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, draft.kind.voucher_kind().as_str(), prepared.reference, prepared.date, draft.narration.trim()])?;
     let voucher_id = conn.last_insert_rowid();
     write_invoice_postings(conn, voucher_id, draft, postings)?;
-    conn.execute(
+    conn.change(
         "INSERT INTO invoices(company_id, voucher_id, kind, party_ledger_id, trade_ledger_id,
              tax_ledger_id, tax_amount, due_date, credit_days, bill_reference, entry_mode,
              external_reference, external_reference_date)
@@ -1613,7 +1614,7 @@ fn insert_invoice(
 }
 
 pub(crate) fn is_stock_only_invoice(conn: &Connection, company: i64, invoice: i64) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM invoices i WHERE i.company_id = ?1 AND i.id = ?2 AND i.tax_amount = 0
          AND EXISTS(SELECT 1 FROM invoice_lines l WHERE l.invoice_id = i.id AND l.quantity > 0)
          AND NOT EXISTS(SELECT 1 FROM invoice_lines l WHERE l.invoice_id = i.id AND l.amount != 0)
@@ -1733,7 +1734,7 @@ pub(crate) fn ledger_category(
     ledger_id: i64,
 ) -> Result<Category> {
     let value: String = conn
-        .query_row(
+        .read_row(
             "SELECT category FROM ledgers WHERE id = ?1 AND company_id = ?2",
             params![ledger_id, company_id],
             |r| r.get(0),
@@ -1747,21 +1748,21 @@ pub(crate) fn ledger_category(
     Category::parse(&value)
 }
 pub(crate) fn seed_stock_groups(conn: &Connection, company_id: i64) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_groups(company_id, name, parent_id) VALUES (?1, 'Primary', NULL)",
         [company_id],
     )?;
     Ok(())
 }
 pub(crate) fn seed_stock_locations(conn: &Connection, company_id: i64) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_locations(company_id, name) VALUES (?1, 'Main')",
         [company_id],
     )?;
     Ok(())
 }
 pub(crate) fn main_stock_location(conn: &Connection, company_id: i64) -> Result<i64> {
-    conn.query_row(
+    conn.read_row(
         "SELECT id FROM stock_locations WHERE company_id = ?1 AND name = 'Main'",
         [company_id],
         |r| r.get(0),
@@ -1803,7 +1804,7 @@ pub(crate) fn check_stock_batch(
     batch: Option<i64>,
 ) -> Result<()> {
     if let Some(batch) = batch {
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM stock_batches WHERE id = ?1 AND company_id = ?2 AND item_id = ?3)", params![batch, company, item], |r| r.get(0))?;
+        let exists: bool = conn.read_row("SELECT EXISTS(SELECT 1 FROM stock_batches WHERE id = ?1 AND company_id = ?2 AND item_id = ?3)", params![batch, company, item], |r| r.get(0))?;
         if !exists {
             return Err(Error::Validation(
                 "Batch must belong to the selected stock item and company".into(),
@@ -1821,7 +1822,7 @@ pub(crate) fn create_stock_batch_on_connection(
     expires_on: Option<&str>,
 ) -> Result<i64> {
     let name = required(name, "Batch name")?;
-    let item_exists: bool = conn.query_row(
+    let item_exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_items WHERE id = ?1 AND company_id = ?2)",
         params![item, company],
         |r| r.get(0),
@@ -1845,7 +1846,7 @@ pub(crate) fn create_stock_batch_on_connection(
     }
     let manufactured = manufactured.map(|d| d.format("%Y-%m-%d").to_string());
     let expires = expires.map(|d| d.format("%Y-%m-%d").to_string());
-    conn.execute("INSERT INTO stock_batches(company_id, item_id, name, manufactured_on, expires_on) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, item, name, manufactured, expires])?;
+    conn.change("INSERT INTO stock_batches(company_id, item_id, name, manufactured_on, expires_on) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, item, name, manufactured, expires])?;
     Ok(conn.last_insert_rowid())
 }
 pub(crate) fn check_quantity_precision(
@@ -1854,7 +1855,7 @@ pub(crate) fn check_quantity_precision(
     item_id: i64,
     quantity: i64,
 ) -> Result<()> {
-    let places: i64 = conn.query_row("SELECT u.decimal_places FROM stock_items i JOIN stock_units u ON u.id = i.unit_id AND u.company_id = i.company_id WHERE i.id = ?1 AND i.company_id = ?2", params![item_id, company_id], |r| r.get(0)).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Stock item or its unit was not found in the selected company".into()), other => Error::Database(other) })?;
+    let places: i64 = conn.read_row("SELECT u.decimal_places FROM stock_items i JOIN stock_units u ON u.id = i.unit_id AND u.company_id = i.company_id WHERE i.id = ?1 AND i.company_id = ?2", params![item_id, company_id], |r| r.get(0)).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Stock item or its unit was not found in the selected company".into()), other => Error::Database(other) })?;
     if !(0..=3).contains(&places) {
         return Err(Error::Validation("Unsupported unit precision".into()));
     }
@@ -1888,7 +1889,7 @@ pub(crate) fn create_stock_item_on_connection(
 ) -> Result<i64> {
     let name = required(name, "Stock item name")?;
     let unit: String = conn
-        .query_row(
+        .read_row(
             "SELECT COALESCE(stock.symbol, u.symbol) FROM stock_units u
              LEFT JOIN stock_unit_compounds c ON c.unit_id = u.id
              LEFT JOIN stock_units stock ON stock.id = c.stock_unit_id AND stock.company_id = u.company_id
@@ -1902,7 +1903,7 @@ pub(crate) fn create_stock_item_on_connection(
             }
             other => Error::Database(other),
         })?;
-    let group_exists: bool = conn.query_row(
+    let group_exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_groups WHERE id = ?1 AND company_id = ?2)",
         params![group_id, company_id],
         |r| r.get(0),
@@ -1919,7 +1920,7 @@ pub(crate) fn create_stock_item_on_connection(
         }
     }
     drop(stmt);
-    conn.execute("INSERT INTO stock_items(company_id, name, unit, unit_id, group_id, description) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![company_id, name, unit, unit_id, group_id, description.trim()])?;
+    conn.change("INSERT INTO stock_items(company_id, name, unit, unit_id, group_id, description) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![company_id, name, unit, unit_id, group_id, description.trim()])?;
     Ok(conn.last_insert_rowid())
 }
 pub(crate) fn invoice_total(conn: &Connection, invoice: i64, tax: i64) -> Result<i128> {
@@ -1989,7 +1990,7 @@ pub(crate) fn insert_settlement_on_connection(
     let mut total = 0_i128;
     for (invoice_id, amount, splits) in &groups {
         let invoice_id = *invoice_id;
-        let (kind, party, invoice_date, tax): (String, i64, String, i64) = conn.query_row("SELECT i.kind, i.party_ledger_id, v.date, i.tax_amount FROM invoices i JOIN vouchers v ON v.id = i.voucher_id WHERE i.id = ?1 AND i.company_id = ?2", params![invoice_id, company_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Invoice not found in the selected company".into()), other => Error::Database(other) })?;
+        let (kind, party, invoice_date, tax): (String, i64, String, i64) = conn.read_row("SELECT i.kind, i.party_ledger_id, v.date, i.tax_amount FROM invoices i JOIN vouchers v ON v.id = i.voucher_id WHERE i.id = ?1 AND i.company_id = ?2", params![invoice_id, company_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Invoice not found in the selected company".into()), other => Error::Database(other) })?;
         let bills = crate::bill_splits::read(conn, invoice_id, None)?;
         if !bills.is_empty()
             && seen.contains(&BillSettlementTarget {
@@ -2118,7 +2119,7 @@ pub(crate) fn insert_settlement_on_connection(
     check_ledgers(conn, company_id, &postings)?;
     crate::opening::check_no_control_postings(conn, company_id, &postings)?;
     let voucher_id = if let Some(voucher) = advance_voucher {
-        let can_attach: bool = conn.query_row(
+        let can_attach: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM vouchers v
                 WHERE v.id = ?1 AND v.company_id = ?2 AND v.kind = ?3 AND v.date = ?4 AND v.reference = ?5
                 AND NOT EXISTS(SELECT 1 FROM invoice_settlements s WHERE s.voucher_id = v.id))",
@@ -2140,7 +2141,7 @@ pub(crate) fn insert_settlement_on_connection(
         }
         voucher
     } else {
-        conn.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, voucher_kind.as_str(), reference, date, narration.trim()])?;
+        conn.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, voucher_kind.as_str(), reference, date, narration.trim()])?;
         let voucher = conn.last_insert_rowid();
         write_postings(conn, voucher, &postings)?;
         crate::settlement_discounts::save(conn, voucher, discounts)?;
@@ -2150,10 +2151,10 @@ pub(crate) fn insert_settlement_on_connection(
     for (invoice_id, amount, splits) in groups {
         let amount = i64::try_from(amount)
             .map_err(|_| Error::Validation("Settlement amount is too large".into()))?;
-        conn.execute("INSERT INTO invoice_settlements(company_id, invoice_id, voucher_id, bank_ledger_id, amount) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, invoice_id, voucher_id, bank_ledger_id, amount])?;
+        conn.change("INSERT INTO invoice_settlements(company_id, invoice_id, voucher_id, bank_ledger_id, amount) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, invoice_id, voucher_id, bank_ledger_id, amount])?;
         let settlement_id = conn.last_insert_rowid();
         for (split_id, amount) in splits {
-            conn.execute(
+            conn.change(
                 "INSERT INTO bill_split_settlements(settlement_id, split_id, invoice_id, amount)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![settlement_id, split_id, invoice_id, amount],
@@ -2173,7 +2174,7 @@ fn settlement_advance_total(
     bank: i64,
 ) -> Result<Option<i64>> {
     let row: Option<(Option<i64>, String, i64, i64, bool)> = conn
-        .query_row(
+        .read_row(
             "SELECT (SELECT SUM(a.amount) FROM party_advances a WHERE a.voucher_id = h.voucher_id),
                 h.kind, h.party_ledger_id, h.bank_ledger_id,
                 h.reversal_voucher_id IS NOT NULL OR h.opening_original_date IS NOT NULL
@@ -2222,7 +2223,7 @@ pub(crate) fn reverse_settlement_on_connection(
     reason: &str,
 ) -> Result<i64> {
     let date = reversal_date.format("%Y-%m-%d").to_string();
-    let (original_date, original_kind): (String, String) = conn.query_row(
+    let (original_date, original_kind): (String, String) = conn.read_row(
             "SELECT v.date, v.kind FROM vouchers v WHERE v.id = ?1 AND v.company_id = ?2 AND EXISTS(SELECT 1 FROM invoice_settlements s WHERE s.company_id = v.company_id AND s.voucher_id = v.id)",
             params![settlement_voucher, company_id], |r| Ok((r.get(0)?, r.get(1)?)),
         ).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => Error::Validation("Settlement voucher not found in the selected company".into()), other => Error::Database(other) })?;
@@ -2231,7 +2232,7 @@ pub(crate) fn reverse_settlement_on_connection(
             "Reversal date must not precede the settlement".into(),
         ));
     }
-    let already_reversed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM settlement_reversals WHERE company_id = ?1 AND settlement_voucher_id = ?2)", params![company_id, settlement_voucher], |r| r.get(0))?;
+    let already_reversed: bool = conn.read_row("SELECT EXISTS(SELECT 1 FROM settlement_reversals WHERE company_id = ?1 AND settlement_voucher_id = ?2)", params![company_id, settlement_voucher], |r| r.get(0))?;
     if already_reversed {
         return Err(Error::Validation(
             "Settlement has already been reversed".into(),
@@ -2265,7 +2266,7 @@ pub(crate) fn reverse_settlement_on_connection(
         allocation_count += 1;
     }
     drop(allocations);
-    let stored_count: i64 = conn.query_row(
+    let stored_count: i64 = conn.read_row(
         "SELECT count(*) FROM invoice_settlements WHERE company_id = ?1 AND voucher_id = ?2",
         params![company_id, settlement_voucher],
         |r| r.get(0),
@@ -2311,7 +2312,7 @@ pub(crate) fn reverse_settlement_on_connection(
     )?;
     check_settlement_postings(conn, settlement_voucher, &expected_postings)?;
     let postings = crate::reversals::counter_postings(conn, company_id, settlement_voucher, &date)?;
-    conn.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, expected_kind.as_str(), reference, date, format!("Reversal of settlement voucher {settlement_voucher}: {reason}")])?;
+    conn.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, expected_kind.as_str(), reference, date, format!("Reversal of settlement voucher {settlement_voucher}: {reason}")])?;
     let reversal_voucher = conn.last_insert_rowid();
     crate::reversals::write_counter_postings(
         conn,
@@ -2320,9 +2321,9 @@ pub(crate) fn reverse_settlement_on_connection(
         reversal_voucher,
         &postings,
     )?;
-    conn.execute("INSERT INTO settlement_reversals(company_id, settlement_voucher_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)", params![company_id, settlement_voucher, reversal_voucher, reason])?;
+    conn.change("INSERT INTO settlement_reversals(company_id, settlement_voucher_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)", params![company_id, settlement_voucher, reversal_voucher, reason])?;
     if advance.is_some() {
-        conn.execute(
+        conn.change(
             "UPDATE advance_vouchers SET reversal_voucher_id = ?1, reversal_reason = ?2
              WHERE company_id = ?3 AND voucher_id = ?4",
             params![reversal_voucher, reason, company_id, settlement_voucher],
@@ -2467,7 +2468,7 @@ pub(crate) fn insert_stock_adjustment(
     quantity: i64,
     reason: &str,
 ) -> Result<i64> {
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_adjustments(company_id, item_id, date, quantity, reason, location_id, batch_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![company, item, date, quantity, reason, location, batch],
@@ -2477,7 +2478,7 @@ pub(crate) fn insert_stock_adjustment(
 
 impl Store {
     pub fn stock_batches(&self, company: i64, item: i64) -> Result<Vec<StockBatch>> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_items WHERE id = ?1 AND company_id = ?2)",
             params![item, company],
             |r| r.get(0),
@@ -2579,10 +2580,7 @@ impl Store {
         parent_id: Option<i64>,
     ) -> Result<i64> {
         let name = required(name, "Stock location name")?;
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
         let locations = self.stock_locations(company_id)?;
         if locations
             .iter()
@@ -2595,7 +2593,7 @@ impl Store {
                 "The parent location must belong to the selected company".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO stock_locations(company_id, name, parent_id) VALUES (?1, ?2, ?3)",
             params![company_id, name, parent_id],
         )?;
@@ -2641,11 +2639,8 @@ impl Store {
         }
         check_quantity_precision(&self.conn, company_id, item_id, quantity)?;
         check_stock_batch(&self.conn, company_id, item_id, batch_id)?;
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        tx.execute("INSERT INTO stock_transfers(company_id, item_id, from_location_id, to_location_id, date, quantity, reason, batch_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![company_id, item_id, from, to, date, quantity, reason, batch_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.change("INSERT INTO stock_transfers(company_id, item_id, from_location_id, to_location_id, date, quantity, reason, batch_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![company_id, item_id, from, to, date, quantity, reason, batch_id])?;
         let id = tx.last_insert_rowid();
         check_stock_after_decrease(&tx, company_id, item_id, from, batch_id)?;
         tx.commit()?;
@@ -2717,7 +2712,7 @@ impl Store {
         if find_unit(self, company_id, symbol)?.is_some() {
             return Err(Error::Validation("Unit already exists".into()));
         }
-        tx.execute("INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?3, ?4)", params![company_id, symbol, formal_name.trim(), decimal_places])?;
+        tx.change("INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?3, ?4)", params![company_id, symbol, formal_name.trim(), decimal_places])?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -2751,7 +2746,7 @@ impl Store {
         {
             return Err(Error::Validation("Stock group already exists".into()));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO stock_groups(company_id, name, parent_id) VALUES (?1, ?2, ?3)",
             params![company_id, name, parent_id],
         )?;
@@ -2790,10 +2785,10 @@ impl Store {
         let unit_id = if let Some(id) = find_unit(self, company_id, unit)? {
             id
         } else {
-            tx.execute("INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?2, 3)", params![company_id, unit])?;
+            tx.change("INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?2, 3)", params![company_id, unit])?;
             tx.last_insert_rowid()
         };
-        let group_id: i64 = tx.query_row("SELECT id FROM stock_groups WHERE company_id = ?1 AND name = 'Primary' AND parent_id IS NULL", [company_id], |r| r.get(0))?;
+        let group_id: i64 = tx.read_row("SELECT id FROM stock_groups WHERE company_id = ?1 AND name = 'Primary' AND parent_id IS NULL", [company_id], |r| r.get(0))?;
         let id = create_stock_item_on_connection(&tx, company_id, name, unit_id, group_id, "")?;
         tx.commit()?;
         Ok(id)
@@ -2828,7 +2823,7 @@ impl Store {
     ) -> Result<()> {
         let name = required(name, "Stock item name")?;
         let tx = self.conn.transaction()?;
-        let current: (String, i64, String) = tx.query_row(
+        let current: (String, i64, String) = tx.read_row(
             "SELECT name, group_id, description FROM stock_items WHERE id = ?1 AND company_id = ?2",
             params![item_id, company_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -2836,7 +2831,7 @@ impl Store {
             rusqlite::Error::QueryReturnedNoRows => Error::Validation("Stock item not found in the selected company".into()),
             other => Error::Database(other),
         })?;
-        let group_exists: bool = tx.query_row(
+        let group_exists: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_groups WHERE id = ?1 AND company_id = ?2)",
             params![group_id, company_id],
             |r| r.get(0),
@@ -2855,8 +2850,8 @@ impl Store {
         }
         drop(stmt);
         if current.0 != name || current.1 != group_id || current.2 != description.trim() {
-            tx.execute("INSERT INTO stock_item_revisions(company_id, item_id, name, group_id, description) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, item_id, current.0, current.1, current.2])?;
-            tx.execute("UPDATE stock_items SET name = ?1, group_id = ?2, description = ?3 WHERE id = ?4 AND company_id = ?5", params![name, group_id, description.trim(), item_id, company_id])?;
+            tx.change("INSERT INTO stock_item_revisions(company_id, item_id, name, group_id, description) VALUES (?1, ?2, ?3, ?4, ?5)", params![company_id, item_id, current.0, current.1, current.2])?;
+            tx.change("UPDATE stock_items SET name = ?1, group_id = ?2, description = ?3 WHERE id = ?4 AND company_id = ?5", params![name, group_id, description.trim(), item_id, company_id])?;
         }
         tx.commit()?;
         Ok(())
@@ -2866,7 +2861,7 @@ impl Store {
         company_id: i64,
         item_id: i64,
     ) -> Result<Vec<StockItemRevision>> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_items WHERE id = ?1 AND company_id = ?2)",
             params![item_id, company_id],
             |r| r.get(0),
@@ -2935,7 +2930,7 @@ impl Store {
         if quantity == 0 {
             return Err(Error::Validation("Adjustment must be non-zero".into()));
         }
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_items WHERE id = ?1 AND company_id = ?2)",
             params![item_id, company_id],
             |r| r.get(0),
@@ -2956,10 +2951,7 @@ impl Store {
                 "Stock location not found in the selected company".into(),
             ));
         }
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
         let id = record_stock_adjustment(
             &tx,
             company_id,
@@ -3305,7 +3297,7 @@ impl Store {
     pub fn invoice_draft(&self, company_id: i64, invoice_id: i64) -> Result<InvoiceDraft> {
         crate::opening_bills::ensure_trade_invoice(&self.conn, company_id, invoice_id)?;
         let (kind, date, reference, narration, party_ledger_id, trade_ledger_id,
-            tax_ledger_id, tax_amount, due_date, credit_days, bill_reference, entry_mode, external_reference) = self.conn.query_row(
+            tax_ledger_id, tax_amount, due_date, credit_days, bill_reference, entry_mode, external_reference) = self.conn.read_row(
             "SELECT i.kind, v.date, v.reference, v.narration, i.party_ledger_id, i.trade_ledger_id,
                     i.tax_ledger_id, i.tax_amount, i.due_date, i.credit_days, i.bill_reference, i.entry_mode,
                     i.external_reference, i.external_reference_date
@@ -3453,7 +3445,7 @@ impl Store {
         crate::tds::follow_invoice(&tx, company_id, invoice_id, before, draft.before_tax()?)?;
         crate::opening_bills::ensure_trade_invoice(&tx, company_id, invoice_id)?;
         let voucher_id: i64 = tx
-            .query_row(
+            .read_row(
                 "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
                 params![invoice_id, company_id],
                 |r| r.get(0),
@@ -3480,7 +3472,7 @@ impl Store {
                 "An invoice linked to a stock note cannot be edited. Reverse it and create a replacement.".into(),
             ));
         }
-        if tx.query_row(
+        if tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM imported_invoice_tracking t
              JOIN invoice_line_allocations a ON a.id = t.allocation_id
              JOIN invoice_lines l ON l.id = a.line_id WHERE l.invoice_id = ?1)",
@@ -3503,17 +3495,17 @@ impl Store {
             .into_iter()
             .map(|(item, location, batch, _)| (item, location, batch))
             .collect();
-        let saved = tx.execute("INSERT INTO voucher_revisions(voucher_id, company_id, date, narration, kind, reference) SELECT id, company_id, date, narration, kind, reference FROM vouchers WHERE id = ?1 AND company_id = ?2", params![voucher_id, company_id])?;
+        let saved = tx.change("INSERT INTO voucher_revisions(voucher_id, company_id, date, narration, kind, reference) SELECT id, company_id, date, narration, kind, reference FROM vouchers WHERE id = ?1 AND company_id = ?2", params![voucher_id, company_id])?;
         if saved != 1 {
             return Err(Error::Validation("Associated voucher not found".into()));
         }
         let voucher_revision = tx.last_insert_rowid();
-        tx.execute(
+        tx.change(
             "INSERT INTO revision_postings(revision_id, ledger_id, amount, is_party)
              SELECT ?1, ledger_id, amount, is_party FROM postings WHERE voucher_id = ?2 ORDER BY id",
             params![voucher_revision, voucher_id],
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_revisions(company_id, invoice_id, voucher_revision_id, kind, party_ledger_id,
                  trade_ledger_id, tax_ledger_id, tax_amount, due_date, credit_days, bill_reference, entry_mode,
                  external_reference, external_reference_date)
@@ -3524,24 +3516,24 @@ impl Store {
             params![voucher_revision, invoice_id, company_id],
         )?;
         let revision_id = tx.last_insert_rowid();
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_bill_split_revisions(revision_id, reference, amount, due_date, credit_days)
              SELECT ?1, reference, amount, due_date, credit_days FROM invoice_bill_splits
              WHERE invoice_id = ?2 ORDER BY id",
             params![revision_id, invoice_id],
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_revision_tax_calculations(revision_id, version_id, taxable_amount, whole_invoice)
              SELECT ?1, version_id, taxable_amount, whole_invoice FROM invoice_tax_calculations WHERE invoice_id = ?2",
             params![revision_id, invoice_id],
         )?;
-        tx.execute("INSERT INTO invoice_revision_additional_taxes(revision_id, ledger_id, amount, source_rates)
+        tx.change("INSERT INTO invoice_revision_additional_taxes(revision_id, ledger_id, amount, source_rates)
                     SELECT ?1, ledger_id, amount, source_rates FROM invoice_additional_taxes WHERE invoice_id = ?2 ORDER BY id",
                    params![revision_id, invoice_id])?;
         copy_invoice_line_revisions(&tx, invoice_id, revision_id)?;
-        tx.execute("INSERT INTO invoice_revision_adjustments(revision_id, ledger_id, amount, description) SELECT ?1, ledger_id, amount, description FROM invoice_adjustments WHERE invoice_id = ?2 ORDER BY id", params![revision_id, invoice_id])?;
-        tx.execute("UPDATE vouchers SET kind = ?1, reference = ?2, date = ?3, narration = ?4 WHERE id = ?5 AND company_id = ?6", params![draft.kind.voucher_kind().as_str(), prepared.reference, prepared.date, draft.narration.trim(), voucher_id, company_id])?;
-        tx.execute(
+        tx.change("INSERT INTO invoice_revision_adjustments(revision_id, ledger_id, amount, description) SELECT ?1, ledger_id, amount, description FROM invoice_adjustments WHERE invoice_id = ?2 ORDER BY id", params![revision_id, invoice_id])?;
+        tx.change("UPDATE vouchers SET kind = ?1, reference = ?2, date = ?3, narration = ?4 WHERE id = ?5 AND company_id = ?6", params![draft.kind.voucher_kind().as_str(), prepared.reference, prepared.date, draft.narration.trim(), voucher_id, company_id])?;
+        tx.change(
             "UPDATE invoices SET kind = ?1, party_ledger_id = ?2, trade_ledger_id = ?3,
                  tax_ledger_id = ?4, tax_amount = ?5, due_date = ?6, credit_days = ?7,
                  bill_reference = ?8, entry_mode = ?9, external_reference = ?10, external_reference_date = ?11
@@ -3562,20 +3554,20 @@ impl Store {
                 company_id
             ],
         )?;
-        tx.execute("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
+        tx.change("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
         // Saved tax lines describe the invoice before this change.
-        tx.execute("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
-        tx.execute(
+        tx.change("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
+        tx.change(
             "DELETE FROM invoice_bill_splits WHERE invoice_id = ?1",
             [invoice_id],
         )?;
         crate::bill_splits::write(&tx, invoice_id, &prepared.bill_splits)?;
-        tx.execute("DELETE FROM invoice_line_allocations WHERE line_id IN (SELECT id FROM invoice_lines WHERE invoice_id = ?1)", [invoice_id])?;
-        tx.execute(
+        tx.change("DELETE FROM invoice_line_allocations WHERE line_id IN (SELECT id FROM invoice_lines WHERE invoice_id = ?1)", [invoice_id])?;
+        tx.change(
             "DELETE FROM invoice_lines WHERE invoice_id = ?1",
             [invoice_id],
         )?;
-        tx.execute(
+        tx.change(
             "DELETE FROM invoice_adjustments WHERE invoice_id = ?1",
             [invoice_id],
         )?;
@@ -3588,12 +3580,12 @@ impl Store {
             &prepared.discounts,
         )?;
         write_invoice_adjustments(&tx, invoice_id, &draft.adjustments)?;
-        tx.execute(
+        tx.change(
             "DELETE FROM invoice_additional_taxes WHERE invoice_id = ?1",
             [invoice_id],
         )?;
         crate::taxes::write_additional(&tx, invoice_id, &draft.additional_taxes)?;
-        tx.execute(
+        tx.change(
             "DELETE FROM invoice_tax_calculations WHERE invoice_id = ?1",
             [invoice_id],
         )?;
@@ -3613,7 +3605,7 @@ impl Store {
         if crate::invoice_credits::is_linked_voucher(&self.conn, company_id, voucher_id)? {
             return Ok(true);
         }
-        Ok(self.conn.query_row(
+        Ok(self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM invoices WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM invoice_settlements WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM settlement_reversals WHERE company_id = ?1 AND reversal_voucher_id = ?2 UNION ALL SELECT 1 FROM invoice_reversals WHERE company_id = ?1 AND reversal_voucher_id = ?2 UNION ALL SELECT 1 FROM advance_vouchers WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_accruals WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_payments WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM opening_balances WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM opening_balance_clears WHERE company_id = ?1 AND (original_voucher_id = ?2 OR clearing_voucher_id = ?2))",
             params![company_id, voucher_id],
             |r| r.get(0),
@@ -3828,7 +3820,7 @@ impl Store {
                 total += i128::from(adjustment.amount);
             }
             let has_settlement_history = linked.has(Link::Settlement, id)
-                && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements WHERE invoice_id = ?1 AND company_id = ?2)", params![id, company_id], |r| r.get(0))?;
+                && self.conn.read_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements WHERE invoice_id = ?1 AND company_id = ?2)", params![id, company_id], |r| r.get(0))?;
             let mut settled = 0_i128;
             if has_settlement_history {
                 let mut settlement_stmt = self.conn.prepare_cached(
@@ -4103,7 +4095,7 @@ impl Store {
                 .first()
                 .ok_or_else(|| Error::Validation("Select at least one invoice".into()))?;
             let (kind, party): (String, i64) = tx
-                .query_row(
+                .read_row(
                     "SELECT kind, party_ledger_id FROM invoices WHERE company_id = ?1 AND id = ?2",
                     params![company_id, first.target.invoice_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),

@@ -1,4 +1,5 @@
 //! Dated counter-entries for ordinary accounting vouchers.
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, parse_date, required, validate_voucher, Error, Posting, Result, Store,
     VoucherKind,
@@ -15,7 +16,7 @@ pub struct VoucherReversal {
 
 impl Store {
     pub fn voucher_reversal(&self, company: i64, voucher: i64) -> Result<Option<VoucherReversal>> {
-        Ok(self.conn.query_row("SELECT r.original_voucher_id, r.reversal_voucher_id, v.date, r.reason FROM voucher_reversals r JOIN vouchers v ON v.id = r.reversal_voucher_id AND v.company_id = r.company_id WHERE r.company_id = ?1 AND (r.original_voucher_id = ?2 OR r.reversal_voucher_id = ?2)", params![company, voucher], |r| Ok(VoucherReversal { original_voucher_id: r.get(0)?, reversal_voucher_id: r.get(1)?, date: r.get(2)?, reason: r.get(3)? })).optional()?)
+        Ok(self.conn.read_row("SELECT r.original_voucher_id, r.reversal_voucher_id, v.date, r.reason FROM voucher_reversals r JOIN vouchers v ON v.id = r.reversal_voucher_id AND v.company_id = r.company_id WHERE r.company_id = ?1 AND (r.original_voucher_id = ?2 OR r.reversal_voucher_id = ?2)", params![company, voucher], |r| Ok(VoucherReversal { original_voucher_id: r.get(0)?, reversal_voucher_id: r.get(1)?, date: r.get(2)?, reason: r.get(3)? })).optional()?)
     }
 
     /// Post a separate counter-entry. The original and its counter-entry cannot be edited.
@@ -32,7 +33,7 @@ impl Store {
         let reason = required(reason, "Reversal reason")?;
         let tx = self.conn.transaction()?;
         let original_date: String = tx
-            .query_row(
+            .read_row(
                 "SELECT date FROM vouchers WHERE company_id = ?1 AND id = ?2",
                 params![company, original],
                 |r| r.get(0),
@@ -48,7 +49,7 @@ impl Store {
                 "Reversal date must not precede the original voucher".into(),
             ));
         }
-        let linked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invoices WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM invoice_settlements WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM settlement_reversals WHERE company_id = ?1 AND reversal_voucher_id = ?2 UNION ALL SELECT 1 FROM invoice_reversals WHERE company_id = ?1 AND reversal_voucher_id = ?2 UNION ALL SELECT 1 FROM advance_vouchers WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_accruals WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_payments WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM opening_balances WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM voucher_reversals WHERE company_id = ?1 AND (original_voucher_id = ?2 OR reversal_voucher_id = ?2) UNION ALL SELECT 1 FROM opening_balance_clears WHERE company_id = ?1 AND (original_voucher_id = ?2 OR clearing_voucher_id = ?2))", params![company, original], |r| r.get(0))?;
+        let linked: bool = tx.read_row("SELECT EXISTS(SELECT 1 FROM invoices WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM invoice_settlements WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM settlement_reversals WHERE company_id = ?1 AND reversal_voucher_id = ?2 UNION ALL SELECT 1 FROM invoice_reversals WHERE company_id = ?1 AND reversal_voucher_id = ?2 UNION ALL SELECT 1 FROM advance_vouchers WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_accruals WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_payments WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM opening_balances WHERE company_id = ?1 AND voucher_id = ?2 UNION ALL SELECT 1 FROM voucher_reversals WHERE company_id = ?1 AND (original_voucher_id = ?2 OR reversal_voucher_id = ?2) UNION ALL SELECT 1 FROM opening_balance_clears WHERE company_id = ?1 AND (original_voucher_id = ?2 OR clearing_voucher_id = ?2))", params![company, original], |r| r.get(0))?;
         if linked || crate::invoice_credits::is_linked_voucher(&tx, company, original)? {
             return Err(Error::Validation(
                 "Linked or already reversed vouchers cannot be reversed here".into(),
@@ -57,12 +58,12 @@ impl Store {
         crate::bill_note_credits::check_reversal(&tx, company, original, date)?;
         let date_text = date.to_string();
         let reversed = counter_postings(&tx, company, original, &date_text)?;
-        tx.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, VoucherKind::Journal.as_str(), reference, date_text, format!("Reversal of voucher {original}: {reason}")])?;
+        tx.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, VoucherKind::Journal.as_str(), reference, date_text, format!("Reversal of voucher {original}: {reason}")])?;
         let reversal = tx.last_insert_rowid();
         write_counter_postings(&tx, company, original, reversal, &reversed)?;
         let orders =
             crate::invoice_returns::reverse_movements(&tx, company, original, date, reason)?;
-        tx.execute("INSERT INTO voucher_reversals(company_id, original_voucher_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)", params![company, original, reversal, reason])?;
+        tx.change("INSERT INTO voucher_reversals(company_id, original_voucher_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)", params![company, original, reversal, reason])?;
         for order in orders {
             crate::stock_reservations::check_order_coverage(&tx, order)?;
         }
@@ -137,7 +138,7 @@ pub(crate) fn write_counter_postings(
         ));
     }
     for ((source_id, is_party), posting) in originals.into_iter().zip(counters) {
-        conn.execute(
+        conn.change(
             "INSERT INTO postings(voucher_id, ledger_id, amount, is_party) VALUES (?1, ?2, ?3, ?4)",
             params![reversal, posting.ledger_id, posting.amount, is_party],
         )?;

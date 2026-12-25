@@ -1,4 +1,5 @@
 //! Money received from and paid to parties, set against their open bills.
+use crate::sharing::Cached as _;
 use crate::{
     advances::AdvanceDraft,
     details::{add_bill_reference, BillReference},
@@ -131,7 +132,7 @@ impl Store {
                     narration: money.narration.clone(),
                 },
             )?;
-            return Ok(self.conn.query_row(
+            return Ok(self.conn.read_row(
                 "SELECT voucher_id FROM party_advances WHERE id = ?1",
                 [advance],
                 |r| r.get(0),

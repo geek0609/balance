@@ -3,6 +3,7 @@
 //!
 //! Every movement is a stock journal, so stock in a worker's godown shows in
 //! all stock reports, and reversing the journal takes the movement back.
+use crate::sharing::Cached as _;
 use crate::{
     parse_date, required,
     stock_journals::{
@@ -189,7 +190,7 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
-        let owned: bool = tx.query_row(
+        let owned: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?2 AND company_id = ?1)
                 AND EXISTS(SELECT 1 FROM stock_locations WHERE id = ?3 AND company_id = ?1)",
             params![company, draft.party_id, draft.godown_id],
@@ -201,7 +202,7 @@ impl Store {
             .map(|(item, _)| *item)
             .chain([draft.item_id])
         {
-            let known: bool = tx.query_row(
+            let known: bool = tx.read_row(
                 "SELECT EXISTS(SELECT 1 FROM stock_items WHERE id = ?2 AND company_id = ?1)",
                 [company, item],
                 |r| r.get(0),
@@ -212,7 +213,7 @@ impl Store {
                 ));
             }
         }
-        let added = tx.execute(
+        let added = tx.change(
             "INSERT INTO job_orders(company_id, inward, number, number_key, party_id, item_id, quantity, godown_id, date, due, process)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
             params![
@@ -227,7 +228,7 @@ impl Store {
         }
         let id = tx.last_insert_rowid();
         for (item, quantity) in &draft.components {
-            tx.execute(
+            tx.change(
                 "INSERT INTO job_components(order_id, item_id, quantity) VALUES (?1, ?2, ?3)",
                 [id, *item, *quantity],
             )?;
@@ -546,7 +547,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let journal = write_draft(&tx, company, &draft)?;
         for (step, item, quantity) in moves {
-            tx.execute(
+            tx.change(
                 "INSERT INTO job_moves(order_id, journal_id, step, item_id, quantity) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![order.id, journal, step.as_str(), item, quantity],
             )?;
@@ -570,7 +571,7 @@ impl Store {
         }
         let changed = self
             .conn
-            .query_row(
+            .read_row(
                 "UPDATE job_orders SET closed = ?3 WHERE company_id = ?1 AND id = ?2 RETURNING id",
                 params![company, id, closed],
                 |r| r.get::<_, i64>(0),

@@ -2,6 +2,7 @@
 use crate::inventory::{
     check_quantity_precision, check_stock_batch, check_stock_location, stock_bucket_changes,
 };
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -63,7 +64,7 @@ pub(crate) fn record_expiry(
 ) -> Result<()> {
     if let Some(expires_on) = expires_on {
         let date = valid_expiry(expires_on, local_date(conn)?)?;
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_reservation_expiries(reservation_id, expires_on) VALUES (?1, ?2)",
             params![reservation, date.to_string()],
         )?;
@@ -72,7 +73,7 @@ pub(crate) fn record_expiry(
 }
 
 fn local_date(conn: &Connection) -> Result<NaiveDate> {
-    let today: String = conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?;
+    let today: String = conn.read_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?;
     parse_date(&today)
 }
 
@@ -255,7 +256,7 @@ pub(crate) fn check_stock_coverage(
 /// Check after a change to pending quantities. It must leave room for every remaining hold.
 pub(crate) fn check_order_coverage(conn: &Connection, order: i64) -> Result<()> {
     crate::order_lots::check_capacity(conn, order)?;
-    let over_reserved: bool = conn.query_row(
+    let over_reserved: bool = conn.read_row(
         "SELECT EXISTS(
             SELECT 1 FROM order_line_availability p
             JOIN active_stock_reservation_balances r ON r.order_line_id = p.id AND r.remaining > 0
@@ -282,7 +283,7 @@ fn record_release(
     fulfilled: bool,
     reason: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_reservation_releases(reservation_id, quantity, fulfilled, reason)
          VALUES (?1, ?2, ?3, ?4)",
         params![reservation, quantity, fulfilled, reason],
@@ -336,7 +337,7 @@ pub(crate) fn insert_reservation(
     check_quantity_precision(conn, company, draft.item_id, draft.quantity)?;
     check_stock_location(conn, company, draft.location_id)?;
     check_stock_batch(conn, company, draft.item_id, draft.batch_id)?;
-    let inserted = conn.execute(
+    let inserted = conn.change(
             "INSERT INTO stock_reservations(order_line_id, location_id, batch_id, quantity, reason)
              SELECT p.id, ?4, ?5, ?6, ?7 FROM order_line_availability p
              JOIN orders o ON o.id = p.order_id
@@ -401,7 +402,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (item, remaining): (i64, i64) = tx
-            .query_row(
+            .read_row(
                 "SELECT item_id, remaining FROM active_stock_reservation_balances
                  WHERE company_id = ?1 AND order_id = ?2 AND id = ?3",
                 params![company, order, reservation],
@@ -489,7 +490,7 @@ mod tests {
             .is_err());
         let today: String = store
             .conn
-            .query_row("SELECT date('now','localtime')", [], |r| r.get(0))
+            .read_row("SELECT date('now','localtime')", [], |r| r.get(0))
             .unwrap();
         let id = store
             .reserve_order_stock_until(company, order, &draft, Some(&today))
@@ -509,7 +510,7 @@ mod tests {
         store
             .release_order_stock(company, order, id, 1000, "Partial release")
             .unwrap();
-        store.conn.execute(
+        store.conn.change(
             "UPDATE stock_reservation_expiries SET expires_on = date('now','localtime','-1 day') WHERE reservation_id = ?1",
             [id],
         ).unwrap();

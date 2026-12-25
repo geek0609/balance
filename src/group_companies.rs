@@ -1,5 +1,6 @@
 //! Ledgers that stand for another company of the same group, and what they
 //! cancel out in the combined statements.
+use crate::sharing::Cached as _;
 use crate::{Error, Result, Store};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -54,7 +55,7 @@ impl Store {
             Some(true) => {}
         }
         let Some(other) = other else {
-            self.conn.execute(
+            self.conn.change(
                 "DELETE FROM company_ledgers WHERE company_id = ?1 AND ledger_id = ?2",
                 [company, ledger],
             )?;
@@ -64,7 +65,7 @@ impl Store {
             return Err(Error::Validation("Choose another company".into()));
         }
         self.company_name(other)?;
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO company_ledgers(ledger_id, company_id, other_company_id) VALUES (?1, ?2, ?3)
              ON CONFLICT(ledger_id) DO UPDATE SET other_company_id = excluded.other_company_id",
             [ledger, company, other],
@@ -145,7 +146,7 @@ impl Store {
 
     /// What the ledgers for another company come to on a date.
     pub(crate) fn balance_with(&self, company: i64, other: i64, date: &str) -> Result<i128> {
-        let sum: i64 = self.conn.query_row(
+        let sum: i64 = self.conn.read_row(
             "SELECT COALESCE(SUM(p.amount), 0) FROM company_ledgers k
              JOIN postings p ON p.ledger_id = k.ledger_id JOIN vouchers v ON v.id = p.voucher_id
              WHERE k.company_id = ?1 AND k.other_company_id = ?2 AND v.date <= ?3",

@@ -2,6 +2,7 @@
 //!
 //! What belongs to the voucher goes with it. Anything else that refers to it
 //! stops the deletion, so a new kind of link is safe until it is listed here.
+use crate::sharing::Cached as _;
 use crate::{Error, Result, Store, VoucherKind};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -201,7 +202,7 @@ impl Store {
     pub fn delete_voucher(&mut self, company: i64, voucher: i64, keep_number: bool) -> Result<()> {
         let tx = self.conn.transaction()?;
         let head: Option<(String, String, String, String)> = tx
-            .query_row(
+            .read_row(
                 "SELECT date, kind, reference, narration FROM vouchers WHERE company_id = ?1 AND id = ?2",
                 params![company, voucher],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -211,7 +212,7 @@ impl Store {
             return Err(Error::Validation("There is no such voucher".into()));
         };
         let irn: String = tx
-            .query_row(
+            .read_row(
                 "SELECT irn FROM voucher_details WHERE voucher_id = ?1",
                 [voucher],
                 |r| r.get(0),
@@ -224,7 +225,7 @@ impl Store {
             ));
         }
         let own: Option<String> = tx
-            .query_row(
+            .read_row(
                 "SELECT t.name FROM voucher_details d JOIN voucher_types t ON t.id = d.voucher_type_id
                  WHERE d.voucher_id = ?1",
                 [voucher],
@@ -233,7 +234,7 @@ impl Store {
             .optional()?;
         let registration = crate::gst::registration_of(&tx, voucher)?;
         let party: Option<String> = tx
-            .query_row(
+            .read_row(
                 "SELECT l.name FROM postings p JOIN ledgers l ON l.id = p.ledger_id
                  WHERE p.voucher_id = ?1 AND p.is_party = 1 LIMIT 1",
                 [voucher],
@@ -247,13 +248,13 @@ impl Store {
             )?
             .query_map([voucher], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
-        let moves_stock: bool = tx.query_row(
+        let moves_stock: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM invoices WHERE voucher_id = ?1)",
             [voucher],
             |r| r.get(0),
         )?;
         // A bill below the TDS limits was only counted.
-        tx.execute(
+        tx.change(
             "DELETE FROM tds_entries WHERE voucher_id IS NULL
                 AND invoice_id IN (SELECT id FROM invoices WHERE voucher_id = ?1)",
             [voucher],
@@ -265,7 +266,7 @@ impl Store {
         let mut movements = Vec::new();
         for (table, row) in &found {
             let reversed: bool = match table.as_str() {
-                "invoice_credit_notes" | "payroll_accruals" | "payroll_payments" => tx.query_row(
+                "invoice_credit_notes" | "payroll_accruals" | "payroll_payments" => tx.read_row(
                     &format!(
                         "SELECT reversal_voucher_id IS NOT NULL FROM {table} WHERE rowid = ?1"
                     ),
@@ -273,7 +274,7 @@ impl Store {
                     |r| r.get(0),
                 )?,
                 "invoice_return_lines" => {
-                    movements.push(tx.query_row(
+                    movements.push(tx.read_row(
                         "SELECT adjustment_id FROM invoice_return_lines WHERE id = ?1",
                         [row],
                         |r| r.get(0),
@@ -292,7 +293,7 @@ impl Store {
         // The links are checked together at the end, so the order is free.
         tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
         for (table, row) in found.iter().rev() {
-            tx.execute(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"), [row])?;
+            tx.change(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"), [row])?;
         }
         if moves_stock || !movements.is_empty() {
             crate::stock_policy::check_import(&tx, company)?;
@@ -305,7 +306,7 @@ impl Store {
                 Some(name) => name,
                 None => crate::voucher_types::base_name(VoucherKind::parse(&kind)?).to_owned(),
             };
-            tx.execute(
+            tx.change(
                 "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id, registration_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
                 params![

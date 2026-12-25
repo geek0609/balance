@@ -2,6 +2,7 @@
 //! registration unless it is marked with another one. Notes and reversals
 //! follow the voucher they change.
 use super::{state_code, state_name, valid_gstin, TaxTotals};
+use crate::sharing::Cached as _;
 use crate::{
     company::CompanyProfile,
     required,
@@ -79,7 +80,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         ))?;
     }
     for table in ["gst_filings", "cancelled_vouchers"] {
-        let there: bool = conn.query_row(
+        let there: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'registration_id')",
             [table],
             |r| r.get(0),
@@ -113,12 +114,12 @@ pub(crate) fn mark_voucher(
     voucher: i64,
     registration: i64,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "DELETE FROM voucher_registrations WHERE voucher_id = ?1",
         [voucher],
     )?;
     if registration != MAIN {
-        conn.execute(
+        conn.change(
             "INSERT INTO voucher_registrations(voucher_id, company_id, registration_id) VALUES (?1, ?2, ?3)",
             params![voucher, company, registration],
         )?;
@@ -136,7 +137,7 @@ pub(crate) fn registration_of(conn: &Connection, voucher: i64) -> Result<i64> {
 
 pub(crate) fn save_registration(conn: &Connection, company: i64, r: &Registration) -> Result<i64> {
     let state = state_code(&r.state).or_else(|| state_code(&r.gstin));
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "INSERT INTO gst_registrations(company_id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(company_id, name) DO UPDATE SET gstin = excluded.gstin, region = excluded.region,
@@ -220,7 +221,7 @@ impl Store {
     }
 
     pub fn remove_gst_registration(&mut self, company: i64, id: i64) -> Result<()> {
-        let used: bool = self.conn.query_row(
+        let used: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM voucher_registrations WHERE registration_id = ?1)
                  OR EXISTS(SELECT 1 FROM gst_filings WHERE registration_id = ?1)
                  OR EXISTS(SELECT 1 FROM cancelled_vouchers WHERE registration_id = ?1)",
@@ -232,7 +233,7 @@ impl Store {
                 "Vouchers or filed returns use this registration, so it stays".into(),
             ));
         }
-        self.conn.execute(
+        self.conn.change(
             "DELETE FROM gst_registrations WHERE id = ?1 AND company_id = ?2",
             params![id, company],
         )?;
@@ -295,7 +296,7 @@ impl Store {
         };
         let company = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT company_id FROM gst_registrations WHERE id = ?1",
                 [id],
                 |r| r.get(0),
@@ -400,7 +401,7 @@ impl Store {
             ],
         );
         let marked = self.voucher_registrations(company)?;
-        let all: i64 = self.conn.query_row(
+        let all: i64 = self.conn.read_row(
             "SELECT COUNT(*) FROM vouchers WHERE company_id = ?1",
             [company],
             |r| r.get(0),

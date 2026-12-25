@@ -1,5 +1,6 @@
 //! Bills of materials and quantity-only production runs.
 use crate::inventory::{check_quantity_precision, check_stock_batch, stock_bucket_quantity};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
@@ -148,7 +149,7 @@ fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<MaterialRevision> 
 }
 
 fn revision(conn: &Connection, company: i64, id: i64) -> Result<MaterialRevision> {
-    conn.query_row(
+    conn.read_row(
         &format!("{REVISION_SQL} AND r.id = ?2"),
         params![company, id],
         read_revision,
@@ -206,7 +207,7 @@ fn requirements(
 }
 
 fn check_bucket(conn: &Connection, company: i64, item: i64, bucket: StockBucket) -> Result<()> {
-    let location_exists: bool = conn.query_row(
+    let location_exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE company_id = ?1 AND id = ?2)",
         params![company, bucket.location_id],
         |row| row.get(0),
@@ -239,7 +240,7 @@ fn insert_movement(
         quantity,
         reason,
     )?;
-    conn.execute(
+    conn.change(
         "INSERT INTO production_movements(run_id, adjustment_id) VALUES (?1, ?2)",
         params![run, adjustment],
     )?;
@@ -275,22 +276,22 @@ impl Store {
             check_quantity_precision(&tx, company, component.item_id, component.quantity)?;
         }
         let key = name.to_lowercase();
-        tx.execute(
+        tx.change(
             "INSERT INTO bills_of_materials(company_id, item_id, name, name_key) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(company_id, item_id, name_key) DO NOTHING",
             params![company, draft.output_item_id, name, key],
         )?;
-        let bill: i64 = tx.query_row(
+        let bill: i64 = tx.read_row(
             "SELECT id FROM bills_of_materials WHERE company_id = ?1 AND item_id = ?2 AND name_key = ?3",
             params![company, draft.output_item_id, key], |row| row.get(0),
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO material_revisions(bill_id, output_quantity, reason) VALUES (?1, ?2, ?3)",
             params![bill, draft.output_quantity, reason],
         )?;
         let version = tx.last_insert_rowid();
         for component in &draft.components {
-            tx.execute(
+            tx.change(
                 "INSERT INTO material_components(revision_id, item_id, quantity) VALUES (?1, ?2, ?3)",
                 params![version, component.item_id, component.quantity],
             )?;
@@ -357,7 +358,7 @@ impl Store {
             }
         }
         let date = date.format("%Y-%m-%d").to_string();
-        let inserted = tx.execute(
+        let inserted = tx.change(
             "INSERT INTO production_runs(company_id, revision_id, date, reference, reference_key, narration)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(company_id, reference_key) DO NOTHING",
             params![company, revision.id, date, reference, reference.to_lowercase(), draft.narration.trim()],

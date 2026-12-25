@@ -1,6 +1,7 @@
 //! The command line interface. Every command is an entry in one table, which
 //! also provides the help text, argument checks and the machine-readable list
 //! that agents use to discover what is available.
+use crate::sharing::Cached as _;
 use crate::{parse_date, reports::Period, tables::ReportTable, Error, Result, Store};
 use serde_json::{json, Map, Value};
 use std::{
@@ -262,7 +263,7 @@ pub(crate) fn date(text: &str) -> Result<String> {
 pub fn local_offset() -> i64 {
     rusqlite::Connection::open_in_memory()
         .and_then(|conn| {
-            conn.query_row(
+            conn.read_row(
                 "SELECT strftime('%s', 'now', 'localtime') - strftime('%s', 'now')",
                 [],
                 |r| r.get(0),
@@ -274,7 +275,7 @@ pub fn local_offset() -> i64 {
 pub(crate) fn today() -> String {
     // SQLite knows the local time zone; the chrono build used here does not.
     rusqlite::Connection::open_in_memory()
-        .and_then(|conn| conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0)))
+        .and_then(|conn| conn.read_row("SELECT date('now', 'localtime')", [], |r| r.get(0)))
         .unwrap_or_default()
 }
 
@@ -552,8 +553,8 @@ fn perform(
         .then(|| crate::sharing::take_turn(database))
         .transpose()?;
     if command.writes && globals.dry_run {
-        let mut output = rehearse(store, |copy| {
-            run_command(command, values, copy, database, globals)
+        let mut output = try_out(command, store, |store| {
+            run_command(command, values, store, database, globals)
         })?;
         if let Output::Value(Value::Object(object)) = &mut output {
             object.insert("dry_run".into(), json!(true));
@@ -572,7 +573,44 @@ fn perform(
             run_command(command, values, copy, database, globals)
         })
     } else {
-        run_command(command, values, store, database, globals)
+        in_one_go(command, store, |store| {
+            run_command(command, values, store, database, globals)
+        })
+    }
+}
+
+/// Commands that work on files as a whole or save step by step.
+fn stands_alone(command: &Command) -> bool {
+    matches!(command.name.split(' ').next(), Some("database" | "tally"))
+        || command.name == "user password"
+}
+
+/// Run a command in one transaction, so that it is quick, sees one state of
+/// the books and never stops half way.
+fn in_one_go<T>(
+    command: &Command,
+    store: &mut Store,
+    work: impl FnOnce(&mut Store) -> std::result::Result<T, Failure>,
+) -> std::result::Result<T, Failure> {
+    if stands_alone(command) {
+        work(store)
+    } else if command.writes {
+        store.as_one(true, work)
+    } else {
+        store.at_once(work)
+    }
+}
+
+/// Run a command that changes something and undo it.
+fn try_out<T>(
+    command: &Command,
+    store: &mut Store,
+    work: impl FnOnce(&mut Store) -> std::result::Result<T, Failure>,
+) -> std::result::Result<T, Failure> {
+    if stands_alone(command) {
+        rehearse(store, work)
+    } else {
+        store.as_one(false, work)
     }
 }
 
@@ -989,8 +1027,8 @@ fn catalogue() -> Value {
 }
 
 /// Run many commands from JSON: either an array or one object per line, each
-/// {"command": "voucher post", "args": {...}}. The whole list is tried on a
-/// copy first, and the books change only when every entry succeeds there.
+/// {"command": "voucher post", "args": {...}}. The books change only when every
+/// entry succeeds.
 fn batch(context: &mut Context<'_>) -> Result<Output> {
     let fail =
         |e: serde_json::Error| Error::Validation(format!("The batch is not valid JSON: {e}"));
@@ -1031,7 +1069,7 @@ fn batch(context: &mut Context<'_>) -> Result<Output> {
     })))
 }
 
-/// Run entries on a copy first, and then all of them for real.
+/// Run all entries, or none when one of them is refused.
 pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<Vec<Value>> {
     let label = |index: usize| match entries[index]["row"].as_u64() {
         Some(row) => format!("Row {row}"),
@@ -1070,6 +1108,11 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
     let play = |store: &mut Store| -> std::result::Result<Vec<Value>, Failure> {
         let mut results = Vec::with_capacity(steps.len());
         for (index, (command, values, company)) in steps.iter().enumerate() {
+            // Searches are planned by how large the tables were when they were
+            // last measured.
+            if matches!(index, 200 | 1_000 | 5_000 | 20_000) {
+                store.tune();
+            }
             let mut context = Context {
                 store: &mut *store,
                 database,
@@ -1094,10 +1137,10 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
         }
         Ok(results)
     };
-    let refused = |failure: Failure| Error::Validation(failure.message);
-    rehearse(context.store, play)
-        .map_err(|f| Error::Validation(format!("{}. Nothing was changed", f.message)))?;
-    play(context.store).map_err(refused)
+    context
+        .store
+        .as_one(true, play)
+        .map_err(|f| Error::Validation(format!("{}. Nothing was changed", f.message)))
 }
 
 /// Standard answer after creating or changing something.

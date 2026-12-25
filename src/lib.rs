@@ -1,6 +1,7 @@
 //! Accounting primitives and an isolated SQLite store. Amounts are stored in
 //! integer hundredths and parsed with decimal arithmetic, never floating point.
 
+use crate::sharing::Cached as _;
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OpenFlags};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
@@ -104,7 +105,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 139;
+const SCHEMA_VERSION: i64 = 140;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -337,7 +338,7 @@ pub fn format_amount(value: i64) -> String {
 }
 
 pub struct Store {
-    conn: Connection,
+    conn: sharing::Books,
     session: access::Session,
     /// The GST registration work is done under, when one is chosen.
     registration: std::cell::Cell<Option<i64>>,
@@ -626,7 +627,7 @@ impl Store {
         .chain(supplier_dues::TABLES)
         .chain(gst::REGISTRATION_TABLES)
         {
-            let exists: bool = store.conn.query_row(
+            let exists: bool = store.conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
                 [table],
                 |r| r.get(0),
@@ -707,7 +708,7 @@ impl Store {
             };
             for company in companies {
                 seed_groups(&tx, company)?;
-                tx.execute("UPDATE ledgers SET group_id = (SELECT id FROM account_groups WHERE company_id = ?1 AND name = ledgers.category) WHERE company_id = ?1", [company])?;
+                tx.change("UPDATE ledgers SET group_id = (SELECT id FROM account_groups WHERE company_id = ?1 AND name = ledgers.category) WHERE company_id = ?1", [company])?;
             }
             tx.execute_batch("PRAGMA user_version = 3;")?;
         }
@@ -800,7 +801,7 @@ impl Store {
                 PRAGMA user_version = 15;")?;
         }
         if version < 16 {
-            let ambiguous: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements s LEFT JOIN invoices i ON i.id = s.invoice_id LEFT JOIN vouchers v ON v.id = s.voucher_id WHERE i.id IS NULL OR v.id IS NULL OR i.company_id != s.company_id OR v.company_id != s.company_id OR (SELECT count(*) FROM postings p WHERE p.voucher_id = s.voucher_id AND p.ledger_id != i.party_ledger_id) != 1 OR NOT EXISTS(SELECT 1 FROM postings p JOIN ledgers l ON l.id = p.ledger_id AND l.company_id = s.company_id WHERE p.voucher_id = s.voucher_id AND p.ledger_id != i.party_ledger_id))", [], |r| r.get(0))?;
+            let ambiguous: bool = tx.read_row("SELECT EXISTS(SELECT 1 FROM invoice_settlements s LEFT JOIN invoices i ON i.id = s.invoice_id LEFT JOIN vouchers v ON v.id = s.voucher_id WHERE i.id IS NULL OR v.id IS NULL OR i.company_id != s.company_id OR v.company_id != s.company_id OR (SELECT count(*) FROM postings p WHERE p.voucher_id = s.voucher_id AND p.ledger_id != i.party_ledger_id) != 1 OR NOT EXISTS(SELECT 1 FROM postings p JOIN ledgers l ON l.id = p.ledger_id AND l.company_id = s.company_id WHERE p.voucher_id = s.voucher_id AND p.ledger_id != i.party_ledger_id))", [], |r| r.get(0))?;
             if ambiguous {
                 return Err(Error::Validation(
                     "Existing settlement bank ledger is ambiguous; database was not upgraded"
@@ -1274,6 +1275,7 @@ impl Store {
                 (137, supplier_dues::migrate),
                 (138, gst::migrate_registrations),
                 (139, print_setup::migrate_bank),
+                (140, indexes::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1287,7 +1289,7 @@ impl Store {
             tx.commit()?;
         }
         Ok(Self {
-            conn,
+            conn: conn.into(),
             session,
             registration: Default::default(),
         })
@@ -1295,7 +1297,7 @@ impl Store {
     pub fn create_company(&self, name: &str) -> Result<i64> {
         let name = required(name, "Company name")?;
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO companies(name) VALUES (?1)", [name])?;
+        tx.change("INSERT INTO companies(name) VALUES (?1)", [name])?;
         let id = tx.last_insert_rowid();
         seed_groups(&tx, id)?;
         inventory::seed_stock_groups(&tx, id)?;
@@ -1318,7 +1320,7 @@ impl Store {
         Ok(rows)
     }
     pub fn create_ledger(&self, company_id: i64, name: &str, category: Category) -> Result<i64> {
-        let group_id: i64 = self.conn.query_row("SELECT id FROM account_groups WHERE company_id = ?1 AND name = ?2 AND parent_id IS NULL", params![company_id, category.as_str()], |r| r.get(0))?;
+        let group_id: i64 = self.conn.read_row("SELECT id FROM account_groups WHERE company_id = ?1 AND name = ?2 AND parent_id IS NULL", params![company_id, category.as_str()], |r| r.get(0))?;
         self.create_ledger_in_group(company_id, name, group_id)
     }
     pub fn create_ledger_in_group(
@@ -1335,7 +1337,7 @@ impl Store {
         }
         let category: String = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT category FROM account_groups WHERE id = ?1 AND company_id = ?2",
                 params![group_id, company_id],
                 |r| r.get(0),
@@ -1346,7 +1348,7 @@ impl Store {
                 }
                 other => Error::Database(other),
             })?;
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO ledgers(company_id, name, category, group_id) VALUES (?1, ?2, ?3, ?4)",
             params![company_id, name, category, group_id],
         )?;
@@ -1400,7 +1402,7 @@ impl Store {
         let name = required(name, "Group name")?;
         let category = if let Some(parent) = parent_id {
             self.conn
-                .query_row(
+                .read_row(
                     "SELECT category FROM account_groups WHERE id = ?1 AND company_id = ?2",
                     params![parent, company_id],
                     |r| r.get::<_, String>(0),
@@ -1414,7 +1416,7 @@ impl Store {
         } else {
             root_category.as_str().to_owned()
         };
-        self.conn.execute("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![company_id, name, category, parent_id])?;
+        self.conn.change("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![company_id, name, category, parent_id])?;
         Ok(self.conn.last_insert_rowid())
     }
     pub fn post_voucher(
@@ -1474,7 +1476,7 @@ impl Store {
     ) -> Result<()> {
         let kind: String = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT kind FROM vouchers WHERE id = ?1 AND company_id = ?2",
                 params![voucher_id, company_id],
                 |r| r.get(0),
@@ -1505,7 +1507,7 @@ impl Store {
     ) -> Result<()> {
         let reference: String = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT reference FROM vouchers WHERE id = ?1 AND company_id = ?2",
                 params![voucher_id, company_id],
                 |r| r.get(0),
@@ -1563,7 +1565,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         check_ledgers(&tx, company_id, draft.postings)?;
         opening::check_no_control_postings(&tx, company_id, draft.postings)?;
-        let invoice_backed: bool = tx.query_row(
+        let invoice_backed: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM invoices WHERE voucher_id = ?1 AND company_id = ?2 UNION ALL SELECT 1 FROM invoice_settlements WHERE voucher_id = ?1 AND company_id = ?2 UNION ALL SELECT 1 FROM settlement_reversals WHERE reversal_voucher_id = ?1 AND company_id = ?2 UNION ALL SELECT 1 FROM invoice_reversals WHERE reversal_voucher_id = ?1 AND company_id = ?2 UNION ALL SELECT 1 FROM advance_vouchers WHERE company_id = ?2 AND ?1 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_accruals WHERE company_id = ?2 AND ?1 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM payroll_payments WHERE company_id = ?2 AND ?1 IN (voucher_id, reversal_voucher_id) UNION ALL SELECT 1 FROM foreign_vouchers WHERE voucher_id = ?1 AND company_id = ?2 UNION ALL SELECT 1 FROM opening_balances WHERE voucher_id = ?1 AND company_id = ?2 UNION ALL SELECT 1 FROM voucher_reversals WHERE company_id = ?2 AND (original_voucher_id = ?1 OR reversal_voucher_id = ?1) UNION ALL SELECT 1 FROM opening_balance_clears WHERE company_id = ?2 AND (original_voucher_id = ?1 OR clearing_voucher_id = ?1))",
             params![voucher_id, company_id],
             |r| r.get(0),
@@ -1581,7 +1583,7 @@ impl Store {
         costs::ensure_unallocated(&tx, voucher_id)?;
         banking::ensure_no_bank_clearance(&tx, company_id, voucher_id)?;
         if !edit_party_lines
-            && tx.query_row(
+            && tx.read_row(
                 "SELECT EXISTS(SELECT 1 FROM postings WHERE voucher_id = ?1 AND is_party = 1)",
                 [voucher_id],
                 |row| row.get::<_, bool>(0),
@@ -1591,15 +1593,15 @@ impl Store {
                 "Use a voucher draft with the party lines to edit this voucher".into(),
             ));
         }
-        let saved = tx.execute("INSERT INTO voucher_revisions(voucher_id, company_id, date, narration, kind, reference) SELECT id, company_id, date, narration, kind, reference FROM vouchers WHERE id = ?1 AND company_id = ?2", params![voucher_id, company_id])?;
+        let saved = tx.change("INSERT INTO voucher_revisions(voucher_id, company_id, date, narration, kind, reference) SELECT id, company_id, date, narration, kind, reference FROM vouchers WHERE id = ?1 AND company_id = ?2", params![voucher_id, company_id])?;
         if saved != 1 {
             return Err(Error::Validation(
                 "Voucher not found in the selected company".into(),
             ));
         }
         let revision_id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO revision_postings(revision_id, ledger_id, amount, is_party) SELECT ?1, ledger_id, amount, is_party FROM postings WHERE voucher_id = ?2 ORDER BY id", params![revision_id, voucher_id])?;
-        let changed = tx.execute(
+        tx.change("INSERT INTO revision_postings(revision_id, ledger_id, amount, is_party) SELECT ?1, ledger_id, amount, is_party FROM postings WHERE voucher_id = ?2 ORDER BY id", params![revision_id, voucher_id])?;
+        let changed = tx.change(
             "UPDATE vouchers SET date = ?1, narration = ?2, kind = ?5, reference = ?6 WHERE id = ?3 AND company_id = ?4",
             params![
                 date.format("%Y-%m-%d").to_string(),
@@ -1615,8 +1617,8 @@ impl Store {
                 "Voucher not found in the selected company".into(),
             ));
         }
-        tx.execute("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
-        tx.execute("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
+        tx.change("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
+        tx.change("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
         write_voucher_postings(&tx, voucher_id, draft.postings, draft.party_lines)?;
         tx.commit()?;
         Ok(())
@@ -1631,7 +1633,7 @@ impl Store {
         limit: u32,
     ) -> Result<(usize, Vec<DayBookEntry>)> {
         let through = parse_date(through)?.to_string();
-        let count: i64 = self.conn.query_row(
+        let count: i64 = self.conn.read_row(
             "SELECT COUNT(*) FROM vouchers WHERE company_id = ?1 AND date <= ?2",
             params![company, through],
             |r| r.get(0),
@@ -1721,7 +1723,7 @@ impl Store {
         use rusqlite::OptionalExtension;
         let row: Option<(String, String, String, String)> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT date, narration, kind, reference FROM vouchers
                  WHERE company_id = ?1 AND id = ?2",
                 params![company, id],
@@ -2051,7 +2053,7 @@ fn seed_groups(conn: &Connection, company_id: i64) -> Result<()> {
     let mut ids = HashMap::new();
     for (name, category, parent) in groups {
         let parent_id = parent.map(|p| ids[p]);
-        conn.execute("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![company_id, name, category.as_str(), parent_id])?;
+        conn.change("INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)", params![company_id, name, category.as_str(), parent_id])?;
         ids.insert(name, conn.last_insert_rowid());
     }
     Ok(())
@@ -2111,7 +2113,7 @@ fn insert_voucher_draft(
     let date = validate_voucher(draft.date, draft.postings)?;
     check_ledgers(conn, company_id, draft.postings)?;
     opening::check_no_control_postings(conn, company_id, draft.postings)?;
-    conn.execute(
+    conn.change(
         "INSERT INTO vouchers(company_id, date, narration, kind, reference) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![company_id, date.format("%Y-%m-%d").to_string(), draft.narration.trim(), draft.kind.as_str(), draft.reference.trim()],
     )?;
@@ -2167,7 +2169,7 @@ fn read_voucher_postings(rows: &mut rusqlite::Rows<'_>) -> Result<(Vec<Posting>,
 }
 fn check_ledgers(conn: &Connection, company_id: i64, postings: &[Posting]) -> Result<()> {
     for p in postings {
-        let found: bool = conn.query_row(
+        let found: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2)",
             params![p.ledger_id, company_id],
             |r| r.get(0),

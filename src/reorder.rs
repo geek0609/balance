@@ -1,4 +1,5 @@
 //! Current low-stock settings and company-wide quantity warnings.
+use crate::sharing::Cached as _;
 use crate::{
     inventory::{check_quantity_precision, StockItem},
     orders::OrderAvailability,
@@ -151,7 +152,7 @@ pub struct ReplenishmentSuggestion {
 
 impl Store {
     pub fn reorder_rule(&self, company: i64, item: i64) -> Result<Option<ReorderRule>> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_items WHERE company_id = ?1 AND id = ?2)",
             params![company, item],
             |r| r.get(0),
@@ -161,7 +162,7 @@ impl Store {
                 "Stock item not found in the selected company".into(),
             ));
         }
-        Ok(self.conn.query_row("SELECT enabled, reorder_level, reorder_quantity FROM stock_reorder_rules WHERE company_id = ?1 AND item_id = ?2", params![company, item], |r| Ok(ReorderRule {enabled:r.get(0)?, level:r.get(1)?, quantity:r.get(2)?})).optional()?)
+        Ok(self.conn.read_row("SELECT enabled, reorder_level, reorder_quantity FROM stock_reorder_rules WHERE company_id = ?1 AND item_id = ?2", params![company, item], |r| Ok(ReorderRule {enabled:r.get(0)?, level:r.get(1)?, quantity:r.get(2)?})).optional()?)
     }
 
     pub fn save_reorder_rule(&mut self, company: i64, item: i64, rule: &ReorderRule) -> Result<()> {
@@ -176,8 +177,8 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute("INSERT INTO stock_reorder_revisions(company_id, item_id, enabled, reorder_level, reorder_quantity) SELECT company_id, item_id, enabled, reorder_level, reorder_quantity FROM stock_reorder_rules WHERE company_id = ?1 AND item_id = ?2", params![company, item])?;
-        tx.execute("INSERT INTO stock_reorder_rules(company_id, item_id, enabled, reorder_level, reorder_quantity) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(item_id) DO UPDATE SET enabled=excluded.enabled, reorder_level=excluded.reorder_level, reorder_quantity=excluded.reorder_quantity", params![company, item, rule.enabled, rule.level, rule.quantity])?;
+        tx.change("INSERT INTO stock_reorder_revisions(company_id, item_id, enabled, reorder_level, reorder_quantity) SELECT company_id, item_id, enabled, reorder_level, reorder_quantity FROM stock_reorder_rules WHERE company_id = ?1 AND item_id = ?2", params![company, item])?;
+        tx.change("INSERT INTO stock_reorder_rules(company_id, item_id, enabled, reorder_level, reorder_quantity) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(item_id) DO UPDATE SET enabled=excluded.enabled, reorder_level=excluded.reorder_level, reorder_quantity=excluded.reorder_quantity", params![company, item, rule.enabled, rule.level, rule.quantity])?;
         tx.commit()?;
         Ok(())
     }

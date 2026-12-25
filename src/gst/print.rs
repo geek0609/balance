@@ -1,5 +1,6 @@
 //! Printable tax invoice, bill of supply, credit note and debit note.
 use super::{format_percent, state_name};
+use crate::sharing::Cached as _;
 use crate::{
     tables::{escape, grouped, rupees_in_words},
     Error, Result, Store,
@@ -122,7 +123,7 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
         let name = self.company_name(company)?;
         let setup = self.print_setup(company)?;
         let details = self.voucher_details(company, voucher)?;
-        let (party, narration): (i64, String) = self.conn.query_row(
+        let (party, narration): (i64, String) = self.conn.read_row(
             "SELECT COALESCE((SELECT party_ledger_id FROM invoices WHERE voucher_id = v.id),
                     (SELECT ledger_id FROM postings WHERE voucher_id = v.id ORDER BY is_party DESC, ABS(amount) DESC LIMIT 1)),
                     narration

@@ -1,5 +1,6 @@
 //! Opening balances are represented by balanced vouchers against a visible
 //! opening-difference ledger. Changes retain the earlier voucher revision.
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, parse_date, required, validate_voucher, Category, Error, Posting, Result, Store,
     VoucherKind,
@@ -27,7 +28,7 @@ pub struct OpeningClear {
 }
 
 pub(crate) fn control_id(conn: &Connection, company: i64) -> Result<Option<i64>> {
-    Ok(conn.query_row("SELECT c.opening_difference_ledger_id FROM company_controls c JOIN ledgers l ON l.id = c.opening_difference_ledger_id AND l.company_id = c.company_id WHERE c.company_id = ?1", [company], |r| r.get(0)).optional()?)
+    Ok(conn.read_row("SELECT c.opening_difference_ledger_id FROM company_controls c JOIN ledgers l ON l.id = c.opening_difference_ledger_id AND l.company_id = c.company_id WHERE c.company_id = ?1", [company], |r| r.get(0)).optional()?)
 }
 pub(crate) fn check_no_control_postings(
     conn: &Connection,
@@ -54,13 +55,13 @@ pub(crate) fn ensure_control(conn: &Connection, company: i64) -> Result<i64> {
         }
     }
     drop(stmt);
-    let group: i64 = conn.query_row("SELECT id FROM account_groups WHERE company_id = ?1 AND name = 'Equity' AND parent_id IS NULL", [company], |r| r.get(0))?;
-    conn.execute(
+    let group: i64 = conn.read_row("SELECT id FROM account_groups WHERE company_id = ?1 AND name = 'Equity' AND parent_id IS NULL", [company], |r| r.get(0))?;
+    conn.change(
         "INSERT INTO ledgers(company_id, name, category, group_id) VALUES (?1, ?2, 'Equity', ?3)",
         params![company, DIFFERENCE_NAME, group],
     )?;
     let id = conn.last_insert_rowid();
-    conn.execute(
+    conn.change(
         "INSERT INTO company_controls(company_id, opening_difference_ledger_id) VALUES (?1, ?2)",
         params![company, id],
     )?;
@@ -68,7 +69,7 @@ pub(crate) fn ensure_control(conn: &Connection, company: i64) -> Result<i64> {
 }
 pub(crate) fn migrate_on_account(conn: &Connection) -> Result<()> {
     for table in ["opening_balances", "opening_balance_clears"] {
-        let present: bool = conn.query_row(
+        let present: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'on_account')",
             [table],
             |row| row.get(0),
@@ -116,7 +117,7 @@ pub(crate) fn save_opening_in_transaction(
     }
     crate::opening_bills::check_aggregate_opening(conn, company, ledger, parsed_date, on_account)?;
     let date = parsed_date.format("%Y-%m-%d").to_string();
-    let last_clear: Option<String> = conn.query_row("SELECT MAX(v.date) FROM opening_balance_clears c JOIN vouchers v ON v.id = c.clearing_voucher_id AND v.company_id = c.company_id WHERE c.company_id = ?1 AND c.ledger_id = ?2", params![company, ledger], |r| r.get(0))?;
+    let last_clear: Option<String> = conn.read_row("SELECT MAX(v.date) FROM opening_balance_clears c JOIN vouchers v ON v.id = c.clearing_voucher_id AND v.company_id = c.company_id WHERE c.company_id = ?1 AND c.ledger_id = ?2", params![company, ledger], |r| r.get(0))?;
     if last_clear
         .as_deref()
         .is_some_and(|cleared| date.as_str() < cleared)
@@ -130,7 +131,7 @@ pub(crate) fn save_opening_in_transaction(
             "Opening balance must be a non-zero supported amount".into(),
         ));
     }
-    let exists: bool = conn.query_row(
+    let exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2)",
         params![ledger, company],
         |r| r.get(0),
@@ -159,7 +160,7 @@ pub(crate) fn save_opening_in_transaction(
     validate_voucher(&date, &postings)?;
     check_ledgers(conn, company, &postings)?;
     let existing: Option<(i64, bool)> = conn
-        .query_row(
+        .read_row(
             "SELECT voucher_id, on_account FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2",
             params![company, ledger],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -172,15 +173,15 @@ pub(crate) fn save_opening_in_transaction(
             ));
         }
         crate::banking::ensure_no_bank_clearance(conn, company, id)?;
-        conn.execute("INSERT INTO voucher_revisions(voucher_id, company_id, date, narration, kind, reference) SELECT id, company_id, date, narration, kind, reference FROM vouchers WHERE id = ?1 AND company_id = ?2", params![id, company])?;
+        conn.change("INSERT INTO voucher_revisions(voucher_id, company_id, date, narration, kind, reference) SELECT id, company_id, date, narration, kind, reference FROM vouchers WHERE id = ?1 AND company_id = ?2", params![id, company])?;
         let revision = conn.last_insert_rowid();
-        conn.execute("INSERT INTO revision_postings(revision_id, ledger_id, amount) SELECT ?1, ledger_id, amount FROM postings WHERE voucher_id = ?2 ORDER BY id", params![revision, id])?;
-        conn.execute(
+        conn.change("INSERT INTO revision_postings(revision_id, ledger_id, amount) SELECT ?1, ledger_id, amount FROM postings WHERE voucher_id = ?2 ORDER BY id", params![revision, id])?;
+        conn.change(
             "UPDATE vouchers SET date = ?1 WHERE id = ?2 AND company_id = ?3",
             params![date, id, company],
         )?;
-        conn.execute("DELETE FROM postings WHERE voucher_id = ?1", [id])?;
-        conn.execute("UPDATE opening_balances SET date = ?1, amount = ?2 WHERE company_id = ?3 AND ledger_id = ?4", params![date, amount, company, ledger])?;
+        conn.change("DELETE FROM postings WHERE voucher_id = ?1", [id])?;
+        conn.change("UPDATE opening_balances SET date = ?1, amount = ?2 WHERE company_id = ?3 AND ledger_id = ?4", params![date, amount, company, ledger])?;
         id
     } else {
         let narration = if on_account {
@@ -188,9 +189,9 @@ pub(crate) fn save_opening_in_transaction(
         } else {
             "Opening balance"
         };
-        conn.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, '', ?3, ?4)", params![company, VoucherKind::Journal.as_str(), date, narration])?;
+        conn.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, '', ?3, ?4)", params![company, VoucherKind::Journal.as_str(), date, narration])?;
         let id = conn.last_insert_rowid();
-        conn.execute(
+        conn.change(
             "INSERT INTO opening_balances(company_id, ledger_id, voucher_id, date, amount, on_account)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![company, ledger, id, date, amount, on_account],
@@ -198,7 +199,7 @@ pub(crate) fn save_opening_in_transaction(
         id
     };
     for posting in postings {
-        conn.execute(
+        conn.change(
             "INSERT INTO postings(voucher_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
             params![voucher_id, posting.ledger_id, posting.amount],
         )?;
@@ -245,7 +246,7 @@ impl Store {
         let reference = required(reference, "Clearing reference")?;
         let reason = required(reason, "Clearing reason")?;
         let tx = self.conn.transaction()?;
-        let (original, original_date, amount, on_account): (i64, String, i64, bool) = tx.query_row("SELECT voucher_id, date, amount, on_account FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| match e {
+        let (original, original_date, amount, on_account): (i64, String, i64, bool) = tx.read_row("SELECT voucher_id, date, amount, on_account FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2", params![company, ledger], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Error::Validation("No opening balance exists for this ledger".into()),
             other => Error::Database(other),
         })?;
@@ -271,7 +272,7 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
-        let voucher_date: String = tx.query_row(
+        let voucher_date: String = tx.read_row(
             "SELECT date FROM vouchers WHERE id = ?1 AND company_id = ?2",
             params![original, company],
             |r| r.get(0),
@@ -302,20 +303,20 @@ impl Store {
         let date = date.format("%Y-%m-%d").to_string();
         validate_voucher(&date, &reversed)?;
         check_ledgers(&tx, company, &reversed)?;
-        tx.execute("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, VoucherKind::Journal.as_str(), reference, date, format!("Clearing of opening balance voucher {original}: {reason}")])?;
+        tx.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, VoucherKind::Journal.as_str(), reference, date, format!("Clearing of opening balance voucher {original}: {reason}")])?;
         let clearing = tx.last_insert_rowid();
         for posting in reversed {
-            tx.execute(
+            tx.change(
                 "INSERT INTO postings(voucher_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
                 params![clearing, posting.ledger_id, posting.amount],
             )?;
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO opening_balance_clears(company_id, ledger_id, original_voucher_id, clearing_voucher_id, reason, on_account)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![company, ledger, original, clearing, reason, on_account],
         )?;
-        tx.execute(
+        tx.change(
             "DELETE FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2",
             params![company, ledger],
         )?;
@@ -324,7 +325,7 @@ impl Store {
     }
 
     pub fn opening_clear_history(&self, company: i64, ledger: i64) -> Result<Vec<OpeningClear>> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE company_id = ?1 AND id = ?2)",
             params![company, ledger],
             |r| r.get(0),
@@ -350,7 +351,7 @@ impl Store {
     }
 
     pub fn opening_balance(&self, company: i64, ledger: i64) -> Result<Option<OpeningBalance>> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2)",
             params![ledger, company],
             |r| r.get(0),
@@ -360,7 +361,7 @@ impl Store {
                 "Ledger not found in the selected company".into(),
             ));
         }
-        Ok(self.conn.query_row(
+        Ok(self.conn.read_row(
             "SELECT date, amount, voucher_id, on_account FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2",
             params![company, ledger],
             |r| Ok(OpeningBalance {

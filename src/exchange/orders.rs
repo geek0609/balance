@@ -578,7 +578,7 @@ pub(super) fn write(conn: &Connection, company: i64, order: &ImportedOrder) -> R
             lines: lines.clone(),
         },
     )?;
-    conn.execute(
+    conn.change(
         "INSERT INTO imported_order_numbers(order_id, voucher_number, reference_key) VALUES (?1, ?2, ?3)",
         params![id, order.voucher_number, normalized(&order.reference)],
     )?;
@@ -592,13 +592,13 @@ pub(super) fn write(conn: &Connection, company: i64, order: &ImportedOrder) -> R
         if !has_schedule && item.trade_default.is_none() {
             continue;
         }
-        let line_id: i64 = conn.query_row(
+        let line_id: i64 = conn.read_row(
             "SELECT id FROM order_lines WHERE order_id = ?1 AND item_id = ?2",
             params![id, line.item_id],
             |row| row.get(0),
         )?;
         if let Some(account) = &item.trade_default {
-            conn.execute(
+            conn.change(
                 "INSERT INTO order_line_trade_defaults(order_line_id, ledger_id) VALUES (?1, ?2)",
                 params![line_id, account.resolve(conn, company, party, order.kind)?],
             )?;
@@ -612,7 +612,7 @@ pub(super) fn write(conn: &Connection, company: i64, order: &ImportedOrder) -> R
                     "Order lot date cannot precede the order date".into(),
                 ));
             }
-            conn.execute("INSERT INTO order_delivery_lots(order_line_id, expected_on, quantity, source_location, source_batch)
+            conn.change("INSERT INTO order_delivery_lots(order_line_id, expected_on, quantity, source_location, source_batch)
                           VALUES (?1, ?2, ?3, ?4, ?5)", params![line_id, lot.date, lot.quantity, lot.location, lot.batch])?;
         }
     }
@@ -1371,7 +1371,7 @@ mod tests {
         );
         let (start, quantity): (i64, i64) = store
             .conn
-            .query_row(
+            .read_row(
                 "SELECT note_start, quantity FROM active_invoice_stock_links WHERE invoice_id = ?1",
                 [invoice.id],
                 |row| Ok((row.get(0)?, row.get(1)?)),

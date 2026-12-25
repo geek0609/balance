@@ -1,5 +1,6 @@
 //! Income tax deducted from payments (TDS) or collected with sales (TCS).
 //! The rates, limits and codes are the company's own settings.
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft,
     inventory::{
@@ -72,7 +73,7 @@ pub(crate) fn migrate_returns(conn: &Connection) -> Result<()> {
         ("tds_entries", "reason", "TEXT NOT NULL DEFAULT ''"),
         ("tds_entries", "certificate", "TEXT NOT NULL DEFAULT ''"),
     ] {
-        let known: bool = conn.query_row(
+        let known: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
             [table, column],
             |r| r.get(0),
@@ -145,7 +146,7 @@ fn insert_challan(
             party_lines: &[],
         },
     )?;
-    conn.execute(
+    conn.change(
         "INSERT INTO tds_deposits(company_id, voucher_id, challan, branch_code, interest, fee, salary_month)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![company, voucher, serial, challan.branch_code.trim(), challan.interest, challan.fee, salary_month],
@@ -378,7 +379,7 @@ impl Store {
                     "Taxing only the excess needs a yearly limit".into(),
                 ));
             }
-            tx.execute(
+            tx.change(
                 "INSERT INTO tds_sections(company_id, name, collected, code_individual, code_other, rate_individual, rate_other, rate_no_pan, single_limit, month_limit, year_limit, excess_only, ledger_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(company_id, name) DO UPDATE SET collected = excluded.collected, code_individual = excluded.code_individual, code_other = excluded.code_other,
@@ -408,7 +409,7 @@ impl Store {
         // The income tax year always starts in April.
         let year = crate::reports::financial_year(&day, "2000-04-01")?;
         let sums = |from: &str, to: &str| -> Result<(i128, i128)> {
-            let (all, taxed): (i64, i64) = self.conn.query_row(
+            let (all, taxed): (i64, i64) = self.conn.read_row(
                 &format!(
                     "SELECT COALESCE(SUM(base), 0), COALESCE(SUM(taxed_base), 0) FROM tds_entries e
                      WHERE company_id = ?1 AND section_id = ?2 AND party_ledger_id = ?3 AND date BETWEEN ?4 AND ?5 AND {LIVE}"
@@ -497,7 +498,7 @@ impl Store {
         }
         let tx = self.conn.transaction()?;
         if let Some(invoice) = d.invoice {
-            let known: bool = tx.query_row(
+            let known: bool = tx.read_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM tds_entries e WHERE company_id = ?1 AND invoice_id = ?2 AND section_id = ?3 AND {LIVE})"),
                 params![company, invoice.id, d.section.id],
                 |r| r.get(0),
@@ -556,7 +557,7 @@ impl Store {
                 },
             )?)
         };
-        tx.execute(
+        tx.change(
             "INSERT INTO tds_entries(company_id, section_id, party_ledger_id, invoice_id, voucher_id, date, base, taxed_base, rate, tax, code, pan, reason, certificate)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![company, d.section.id, d.party, d.invoice.map(|i| i.id), voucher, date, d.base, working.taxed_base, working.rate, working.tax, working.code, working.pan, reason, certificate],
@@ -604,7 +605,7 @@ impl Store {
         let (voucher, total) = insert_challan(&tx, company, challan, postings, None)?;
         let deposit = tx.last_insert_rowid();
         for (entry, ..) in &found {
-            tx.execute(
+            tx.change(
                 "UPDATE tds_entries SET deposit_id = ?2 WHERE id = ?1",
                 params![entry, deposit],
             )?;
@@ -665,7 +666,7 @@ impl Store {
             )));
         }
         let tx = self.conn.transaction()?;
-        let paid: bool = tx.query_row(
+        let paid: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM tds_deposits d WHERE company_id = ?1 AND salary_month = ?2
                 AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = d.voucher_id))",
             params![company, month],
@@ -736,7 +737,7 @@ impl Store {
         total.extend((0..8).map(|_| "".into()));
         total.push(sum.into());
         table.push_styled(total, RowStyle::Total, 0, None);
-        let waiting: i64 = self.conn.query_row(
+        let waiting: i64 = self.conn.read_row(
             &format!(
                 "SELECT COALESCE(SUM(e.tax), 0) FROM tds_entries e {DEPOSIT}
                  WHERE e.company_id = ?1 AND e.date BETWEEN ?2 AND ?3 AND e.tax > 0 AND d.id IS NULL AND {LIVE}"
@@ -879,7 +880,7 @@ pub(crate) fn follow_invoice(
         return Ok(());
     }
     let posted: Option<String> = conn
-        .query_row(
+        .read_row(
             &format!(
                 "SELECT v.reference FROM tds_entries e JOIN vouchers v ON v.id = e.voucher_id
                  WHERE e.company_id = ?1 AND e.invoice_id = ?2 AND {LIVE} LIMIT 1"
@@ -893,7 +894,7 @@ pub(crate) fn follow_invoice(
             "TDS or TCS was worked out on this amount. Delete its voucher {number} first, change the invoice and deduct again"
         )));
     }
-    conn.execute(
+    conn.change(
         "UPDATE tds_entries SET base = ?3 WHERE company_id = ?1 AND invoice_id = ?2 AND voucher_id IS NULL AND base = ?4 AND ?3 > 0",
         params![company, invoice, after as i64, before as i64],
     )?;
@@ -903,7 +904,7 @@ pub(crate) fn follow_invoice(
 /// Tax ledgers can settle a supplier's bill, as the tax is paid for them.
 pub(crate) fn is_tax_ledger(conn: &Connection, company: i64, ledger: i64) -> Result<bool> {
     Ok(conn
-        .query_row(
+        .read_row(
             "SELECT 1 FROM tds_sections WHERE company_id = ?1 AND ledger_id = ?2 AND collected = 0 LIMIT 1",
             params![company, ledger],
             |_| Ok(()),

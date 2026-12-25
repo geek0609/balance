@@ -337,7 +337,7 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "batch",
-        about: "Run many changes from JSON, after trying them all on a copy",
+        about: "Run many changes from JSON, all of them or none",
         writes: true,
         args: &[
             arg(

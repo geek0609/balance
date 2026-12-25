@@ -2,6 +2,7 @@
 
 use crate::inventory::InvoiceKind;
 use crate::orders::{insert_order, validate_order_draft, OrderDraft, OrderLine};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -160,7 +161,7 @@ fn insert_quotation(
         ));
     }
 
-    let changed = conn.execute(
+    let changed = conn.change(
         "INSERT INTO quotations(company_id, kind, party_ledger_id, reference, reference_key,
                                      date, expected_on, valid_through, notes)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -184,7 +185,7 @@ fn insert_quotation(
     }
     let id = conn.last_insert_rowid();
     for line in &draft.lines {
-        conn.execute(
+        conn.change(
             "INSERT INTO quotation_lines(quotation_id, item_id, quantity, unit_price)
                  VALUES (?1, ?2, ?3, ?4)",
             params![id, line.item_id, line.quantity, line.unit_price],
@@ -235,11 +236,11 @@ impl Store {
             ));
         }
         let replacement = insert_quotation(&tx, company, draft, valid_through)?;
-        tx.execute(
+        tx.change(
             "UPDATE quotations SET closed_at = CURRENT_TIMESTAMP, close_reason = ?1 WHERE id = ?2",
             params![reason, original],
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO quotation_revisions(original_id, replacement_id) VALUES (?1, ?2)",
             params![original, replacement],
         )?;
@@ -258,7 +259,7 @@ impl Store {
     pub fn order_quotation(&self, company: i64, order: i64) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT reference FROM quotations WHERE company_id = ?1 AND order_id = ?2",
                 params![company, order],
                 |row| row.get(0),
@@ -268,7 +269,7 @@ impl Store {
 
     pub fn close_quotation(&mut self, company: i64, quote: i64, reason: &str) -> Result<()> {
         let reason = required(reason, "Close reason")?;
-        let changed = self.conn.execute(
+        let changed = self.conn.change(
             "UPDATE quotations SET closed_at = CURRENT_TIMESTAMP, close_reason = ?1
              WHERE company_id = ?2 AND id = ?3 AND order_id IS NULL AND closed_at IS NULL",
             params![reason, company, quote],
@@ -317,7 +318,7 @@ impl Store {
             lines: quotation_lines(&tx, company, quote_id)?,
         };
         let order = insert_order(&tx, company, &draft)?;
-        tx.execute(
+        tx.change(
             "UPDATE quotations SET order_id = ?1, converted_at = CURRENT_TIMESTAMP
              WHERE company_id = ?2 AND id = ?3",
             params![order, company, quote_id],

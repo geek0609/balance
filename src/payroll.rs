@@ -1,6 +1,7 @@
 //! Payroll accruals from explicitly entered amounts.
 use crate::inventory::ledger_category;
 use crate::reversals::{counter_postings, write_counter_postings};
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, parse_date, required, validate_voucher, Category, Error, Posting, Result, Store,
     VoucherKind,
@@ -197,7 +198,7 @@ pub(crate) fn write_employee(tx: &Connection, company: i64, draft: &EmployeeDraf
             "Employee payable ledger must be a liability".into(),
         ));
     }
-    let wrote = tx.execute(
+    let wrote = tx.change(
             "INSERT INTO payroll_employees(company_id, code, code_key, name, department, title, start_date, end_date, payable_ledger_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(company_id, code_key) DO NOTHING",
@@ -229,7 +230,7 @@ pub(crate) fn write_pay_head(tx: &Connection, company: i64, draft: &PayHeadDraft
                 "Earnings require an expense ledger, deductions require a liability ledger, and employer contributions require one of each".into(),
             ));
     }
-    let wrote = tx.execute(
+    let wrote = tx.change(
             "INSERT INTO payroll_heads(company_id, name, name_key, kind, ledger_id, liability_ledger_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(company_id, name_key) DO NOTHING",
             params![company, name, name.to_lowercase(), draft.kind.label(), draft.ledger_id, draft.liability_ledger_id],
@@ -323,7 +324,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (payable, hired, departed): (i64, Option<String>, Option<String>) = tx.query_row(
+        let (payable, hired, departed): (i64, Option<String>, Option<String>) = tx.read_row(
             "SELECT payable_ledger_id, start_date, end_date FROM payroll_employees WHERE company_id = ?1 AND id = ?2",
             params![company, draft.employee_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?.ok_or_else(|| Error::Validation("Employee not found in this company".into()))?;
@@ -353,7 +354,7 @@ impl Store {
                     "Enter a positive amount once per pay head".into(),
                 ));
             }
-            let (kind, ledger, liability): (String, i64, Option<i64>) = tx.query_row(
+            let (kind, ledger, liability): (String, i64, Option<i64>) = tx.read_row(
                 "SELECT kind, ledger_id, liability_ledger_id FROM payroll_heads WHERE company_id = ?1 AND id = ?2",
                 params![company, row.head_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             ).optional()?.ok_or_else(|| Error::Validation("Pay head not found in this company".into()))?;
@@ -421,18 +422,18 @@ impl Store {
         validate_voucher(&date, &postings)?;
         check_ledgers(&tx, company, &postings)?;
         crate::opening::check_no_control_postings(&tx, company, &postings)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, VoucherKind::Journal.as_str(), reference, date, draft.narration.trim()],
         )?;
         let voucher = tx.last_insert_rowid();
         for posting in postings {
-            tx.execute(
+            tx.change(
                 "INSERT INTO postings(voucher_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
                 params![voucher, posting.ledger_id, posting.amount],
             )?;
         }
-        let inserted = tx.execute(
+        let inserted = tx.change(
             "INSERT INTO payroll_accruals(company_id, employee_id, voucher_id, period_start, period_end,
                 reference_key, gross, deductions, net, employer_contributions, payable_ledger_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
@@ -448,7 +449,7 @@ impl Store {
         }
         let accrual = tx.last_insert_rowid();
         for row in &draft.amounts {
-            tx.execute(
+            tx.change(
                 "INSERT INTO payroll_lines(accrual_id, head_id, amount) VALUES (?1, ?2, ?3)",
                 params![accrual, row.head_id, row.amount],
             )?;
@@ -647,7 +648,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (voucher, original_date, reversed): (i64, String, bool) = tx
-            .query_row(
+            .read_row(
                 "SELECT v.id, v.date, a.reversal_voucher_id IS NOT NULL FROM payroll_accruals a
              JOIN vouchers v ON v.id = a.voucher_id AND v.company_id = a.company_id
              WHERE a.company_id = ?1 AND a.id = ?2",
@@ -682,13 +683,13 @@ impl Store {
         }
         let date = date.format("%Y-%m-%d").to_string();
         let postings = counter_postings(&tx, company, voucher, &date)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, VoucherKind::Journal.as_str(), reference, date, format!("Payroll accrual {accrual} reversal: {reason}")],
         )?;
         let reversal = tx.last_insert_rowid();
         write_counter_postings(&tx, company, voucher, reversal, &postings)?;
-        tx.execute(
+        tx.change(
             "UPDATE payroll_accruals SET reversal_voucher_id = ?1, reversal_reason = ?2
              WHERE company_id = ?3 AND id = ?4",
             params![reversal, reason, company, accrual],

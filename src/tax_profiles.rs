@@ -1,5 +1,6 @@
 //! Configurable rates for calculating and retaining an invoice tax breakdown.
 use crate::inventory::{ledger_category, InvoiceKind};
+use crate::sharing::Cached as _;
 use crate::taxes::InvoiceTaxLine;
 use crate::{parse_date, required, Category, Error, Result, Store};
 use chrono::NaiveDate;
@@ -167,7 +168,7 @@ pub(crate) fn validate_invoice_calculation(
     context: TaxCalculation,
     taxes: &[InvoiceTaxLine],
 ) -> Result<()> {
-    let effective: String = conn.query_row(
+    let effective: String = conn.read_row(
         "SELECT v.effective_on FROM tax_profile_versions v JOIN tax_profiles p ON p.id = v.profile_id
          WHERE p.company_id = ?1 AND p.kind = ?2 AND v.id = ?3",
         params![company, kind.as_str(), context.version_id], |row| row.get(0),
@@ -203,7 +204,7 @@ pub(crate) fn write_calculation(
     calculation: Option<TaxCalculation>,
 ) -> Result<()> {
     if let Some(calculation) = calculation {
-        conn.execute(
+        conn.change(
             "INSERT INTO invoice_tax_calculations(invoice_id, version_id, taxable_amount, whole_invoice)
              VALUES (?1, ?2, ?3, ?4)",
             params![invoice, calculation.version_id, calculation.taxable_amount, calculation.whole_invoice],
@@ -228,7 +229,7 @@ pub(crate) fn calculation_detail(
          JOIN tax_profiles p ON p.id = v.profile_id WHERE t.{id_column} = ?1"
     );
     Ok(conn
-        .query_row(&sql, [id], |row| {
+        .read_row(&sql, [id], |row| {
             Ok(TaxCalculationDetail {
                 calculation: TaxCalculation {
                     version_id: row.get(0)?,
@@ -278,23 +279,23 @@ impl Store {
             }
         }
         let key = name.to_lowercase();
-        tx.execute(
+        tx.change(
             "INSERT INTO tax_profiles(company_id, kind, name, name_key) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(company_id, kind, name_key) DO NOTHING",
             params![company, draft.kind.as_str(), name, key],
         )?;
-        let profile: i64 = tx.query_row(
+        let profile: i64 = tx.read_row(
             "SELECT id FROM tax_profiles WHERE company_id = ?1 AND kind = ?2 AND name_key = ?3",
             params![company, draft.kind.as_str(), key],
             |row| row.get(0),
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO tax_profile_versions(profile_id, effective_on, reason) VALUES (?1, ?2, ?3)",
             params![profile, date, reason],
         )?;
         let version = tx.last_insert_rowid();
         for rate in &draft.rates {
-            tx.execute(
+            tx.change(
                 "INSERT INTO tax_profile_rates(version_id, ledger_id, rate) VALUES (?1, ?2, ?3)",
                 params![version, rate.ledger_id, rate.rate],
             )?;

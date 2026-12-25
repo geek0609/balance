@@ -113,6 +113,9 @@ impl Context<'_> {
         }
     }
     pub fn ledger_named(&self, company: i64, name: &str) -> Result<i64> {
+        if let Some(id) = self.store.named("ledgers", company, name)? {
+            return Ok(id);
+        }
         let list: Vec<_> = self
             .store
             .ledgers(company)?
@@ -134,6 +137,9 @@ impl Context<'_> {
         pick("account group", self.text(arg), &list)
     }
     pub fn item_named(&self, company: i64, name: &str) -> Result<i64> {
+        if let Some(id) = self.store.named("stock_items", company, name)? {
+            return Ok(id);
+        }
         let list: Vec<_> = self
             .store
             .stock_items(company)?

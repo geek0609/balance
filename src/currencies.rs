@@ -1,5 +1,6 @@
 //! Foreign amount records attached to balanced vouchers in the base currency.
 use crate::inventory::ledger_category;
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, parse_date, required, validate_voucher, Category, Error, Posting, Result, Store,
     VoucherKind,
@@ -171,7 +172,7 @@ pub fn format_exchange_rate(rate: i64) -> String {
 }
 
 fn currency(conn: &Connection, company: i64, id: i64) -> Result<ForeignCurrency> {
-    conn.query_row(
+    conn.read_row(
         "SELECT id, code, decimal_places FROM foreign_currencies WHERE company_id = ?1 AND id = ?2",
         params![company, id],
         |row| {
@@ -188,7 +189,7 @@ fn currency(conn: &Connection, company: i64, id: i64) -> Result<ForeignCurrency>
 
 fn base_code(conn: &Connection, company: i64) -> Result<Option<String>> {
     Ok(conn
-        .query_row(
+        .read_row(
             "SELECT base_code FROM company_currencies WHERE company_id = ?1",
             [company],
             |row| row.get(0),
@@ -288,7 +289,7 @@ fn prepare(
     let mut lines = Vec::with_capacity(draft.postings.len() + 1);
     let mut base_total = 0_i128;
     let ledger_name = |ledger: i64| -> Result<String> {
-        conn.query_row(
+        conn.read_row(
             "SELECT name FROM ledgers WHERE company_id = ?1 AND id = ?2",
             params![company, ledger],
             |row| row.get(0),
@@ -360,13 +361,13 @@ pub(crate) fn copy_foreign_reversal(
     original: i64,
     reversal: i64,
 ) -> Result<()> {
-    let added = conn.execute(
+    let added = conn.change(
         "INSERT INTO foreign_vouchers(voucher_id, company_id, rate_id)
          SELECT ?3, company_id, rate_id FROM foreign_vouchers WHERE company_id = ?1 AND voucher_id = ?2",
         params![company, original, reversal],
     )?;
     if added != 0 {
-        conn.execute(
+        conn.change(
             "WITH old AS (
                 SELECT p.id, ROW_NUMBER() OVER (ORDER BY p.id) AS ord FROM postings p WHERE p.voucher_id = ?1),
              counter AS (
@@ -393,7 +394,7 @@ impl Store {
         if base_code(&tx, company)?.as_deref() == Some(&value) {
             return Ok(());
         }
-        let locked: bool = tx.query_row(
+        let locked: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM foreign_currencies WHERE company_id = ?1)",
             [company],
             |row| row.get(0),
@@ -403,7 +404,7 @@ impl Store {
                 "Base currency is fixed once foreign currencies are added".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO company_currencies(company_id, base_code) VALUES (?1, ?2)
              ON CONFLICT(company_id) DO UPDATE SET base_code = excluded.base_code",
             params![company, value],
@@ -427,7 +428,7 @@ impl Store {
                 "The foreign currency must differ from the base currency".into(),
             ));
         }
-        let wrote = tx.execute(
+        let wrote = tx.change(
             "INSERT INTO foreign_currencies(company_id,code,decimal_places) VALUES (?1,?2,?3)
              ON CONFLICT(company_id,code) DO NOTHING",
             params![company, value, places],
@@ -469,7 +470,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         currency(&tx, company, id)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO foreign_rates(currency_id,date,rate,reason) VALUES (?1,?2,?3,?4)",
             params![id, date, rate, reason],
         )?;
@@ -509,22 +510,22 @@ impl Store {
                 "Exchange rate changed. Preview the voucher again.".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id,kind,reference,date,narration) VALUES (?1,?2,?3,?4,?5)",
             params![company, current.draft.kind.as_str(), current.draft.reference.trim(), current.date, current.draft.narration.trim()],
         )?;
         let voucher = tx.last_insert_rowid();
-        tx.execute(
+        tx.change(
             "INSERT INTO foreign_vouchers(voucher_id,company_id,rate_id) VALUES (?1,?2,?3)",
             params![voucher, company, current.rate.id],
         )?;
         for line in current.lines {
-            tx.execute(
+            tx.change(
                 "INSERT INTO postings(voucher_id,ledger_id,amount) VALUES (?1,?2,?3)",
                 params![voucher, line.ledger_id, line.base_amount],
             )?;
             if let Some(amount) = line.foreign_amount {
-                tx.execute(
+                tx.change(
                     "INSERT INTO foreign_posting_amounts(posting_id,foreign_amount) VALUES (?1,?2)",
                     params![tx.last_insert_rowid(), amount],
                 )?;
@@ -535,7 +536,7 @@ impl Store {
     }
 
     pub fn is_foreign_voucher(&self, company: i64, voucher: i64) -> Result<bool> {
-        Ok(self.conn.query_row(
+        Ok(self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM foreign_vouchers WHERE company_id = ?1 AND voucher_id = ?2)",
             params![company, voucher], |row| row.get(0),
         )?)

@@ -2,6 +2,7 @@
 
 use crate::inventory::{check_quantity_precision, InvoiceKind};
 use crate::invoice_credits::CreditLineDraft;
+use crate::sharing::Cached as _;
 use crate::stock_notes::{self, InvoiceQuantityShare, StockNoteLineDraft};
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
@@ -78,7 +79,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn migrate_voucher_links(conn: &Connection) -> Result<()> {
-    let migrated: bool = conn.query_row(
+    let migrated: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invoice_return_lines') WHERE name = 'voucher_id')",
         [], |row| row.get(0),
     )?;
@@ -138,7 +139,7 @@ pub(crate) fn migrate_voucher_links(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn migrate_stock_links(conn: &Connection) -> Result<()> {
-    let migrated: bool = conn.query_row(
+    let migrated: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invoice_return_lines') WHERE name = 'stock_link_id')",
         [],
         |row| row.get(0),
@@ -506,7 +507,7 @@ pub(crate) fn cost_share(
     let share = stock_notes::read_quantity_share(&mut stmt, id, line_quantity, returned)?;
     match delivery_quantity {
         Some(quantity) => {
-            let matched_start: Option<i64> = conn.query_row(
+            let matched_start: Option<i64> = conn.read_row(
                 "SELECT s.note_start FROM invoice_return_lines r JOIN invoice_stock_links s ON s.id = r.stock_link_id
                  WHERE r.id = ?1",
                 [id],
@@ -548,7 +549,7 @@ pub(crate) fn imported_return_dates(
     invoice: i64,
     through: Option<NaiveDate>,
 ) -> Result<(bool, Option<NaiveDate>, Option<NaiveDate>)> {
-    let (history, latest_active, latest_reversal): (bool, Option<String>, Option<String>) = conn.query_row(
+    let (history, latest_active, latest_reversal): (bool, Option<String>, Option<String>) = conn.read_row(
         "SELECT COUNT(*) > 0,
                 MAX(CASE WHEN (?3 IS NULL OR date <= ?3) AND (reversed_on IS NULL OR (?3 IS NOT NULL AND reversed_on > ?3)) THEN date END),
                 MAX(reversed_on)
@@ -796,7 +797,7 @@ fn post_planned_return(
         true,
         bill_allocations,
     )?;
-    let voucher = conn.query_row(
+    let voucher = conn.read_row(
         "SELECT voucher_id FROM invoice_credit_notes WHERE id = ?1",
         [note],
         |row| row.get(0),
@@ -817,7 +818,7 @@ fn write_return_movements(
     reason: &str,
     planned: Vec<ReturnPlan>,
 ) -> Result<()> {
-    let kind: String = conn.query_row(
+    let kind: String = conn.read_row(
         "SELECT kind FROM invoices WHERE company_id = ?1 AND id = ?2",
         params![company, invoice],
         |row| row.get(0),
@@ -831,7 +832,7 @@ fn write_return_movements(
                     "Return date cannot precede the stock match".into(),
                 ));
             }
-            let conflict: bool = conn.query_row(
+            let conflict: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM invoice_stock_return_history
                  WHERE stock_link_id = ?1 AND (date > ?2 OR reversed_on > ?2))",
                 params![row.allocation.source.stock_match(), date.to_string()],
@@ -855,27 +856,27 @@ fn write_return_movements(
             -stock_notes::stock_direction(kind),
             &movement_reason,
         )?;
-        conn.execute(
+        conn.change(
             "INSERT INTO invoice_return_lines(voucher_id, allocation_id, quantity, net_amount, adjustment_id, stock_link_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![voucher, row.allocation.available.id, row.allocation.stock.quantity, row.net_amount, adjustment, row.allocation.source.stock_match()],
         )?;
         let id = conn.last_insert_rowid();
         for span in row.share.spans() {
-            conn.execute(
+            conn.change(
                 "INSERT INTO invoice_return_spans VALUES (?1, ?2, ?3)",
                 params![id, span.start, span.end - span.start],
             )?;
         }
         let (invoice_line, size, note_line, delivered): (i64, i64, Option<i64>, Option<i64>) = conn
-            .query_row(
+            .read_row(
                 "SELECT line_id, invoice_quantity, delivery_line, delivery_quantity
              FROM invoice_stock_return_history WHERE id = ?1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
         if let Some(note_line) = note_line {
-            let assigned: bool = conn.query_row(
+            let assigned: bool = conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM order_lot_assignments WHERE note_line_id = ?1)",
                 [note_line],
                 |row| row.get(0),
@@ -1089,7 +1090,7 @@ pub(crate) fn reverse_movements(
             stock_notes::stock_direction(kind),
             reason,
         )?;
-        conn.execute(
+        conn.change(
             "UPDATE invoice_return_lines SET reversal_adjustment_id = ?1 WHERE id = ?2",
             params![adjustment, id],
         )?;

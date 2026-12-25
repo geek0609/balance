@@ -1,5 +1,6 @@
 //! Versioned income and expense budgets with actuals from saved postings.
 use crate::inventory::ledger_category;
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Category, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -296,7 +297,7 @@ pub(crate) fn write_version(tx: &Connection, company: i64, draft: &BudgetDraft) 
         ));
     }
     if let Some(centre) = draft.centre_id {
-        let exists: bool = tx.query_row(
+        let exists: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM cost_centres WHERE id = ?1 AND company_id = ?2)",
             params![centre, company],
             |row| row.get(0),
@@ -331,7 +332,7 @@ pub(crate) fn write_version(tx: &Connection, company: i64, draft: &BudgetDraft) 
             ));
         }
         let fits: Option<bool> = tx
-                .query_row(
+                .read_row(
                     "SELECT category IN ('Income','Expense') FROM account_groups WHERE id = ?1 AND company_id = ?2",
                     params![target.group_id, company],
                     |row| row.get(0),
@@ -344,17 +345,17 @@ pub(crate) fn write_version(tx: &Connection, company: i64, draft: &BudgetDraft) 
         }
     }
     let key = name.to_lowercase();
-    tx.execute(
+    tx.change(
         "INSERT INTO financial_budgets(company_id, name, name_key) VALUES (?1, ?2, ?3)
              ON CONFLICT(company_id, name_key) DO NOTHING",
         params![company, name, key],
     )?;
-    let budget: i64 = tx.query_row(
+    let budget: i64 = tx.read_row(
         "SELECT id FROM financial_budgets WHERE company_id = ?1 AND name_key = ?2",
         params![company, key],
         |row| row.get(0),
     )?;
-    tx.execute(
+    tx.change(
             "INSERT INTO budget_versions(budget_id, start_date, end_date, centre_id, include_children, reason)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![budget, from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string(),
@@ -362,13 +363,13 @@ pub(crate) fn write_version(tx: &Connection, company: i64, draft: &BudgetDraft) 
         )?;
     let version = tx.last_insert_rowid();
     for target in &draft.targets {
-        tx.execute(
+        tx.change(
             "INSERT INTO budget_targets(version_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
             params![version, target.ledger_id, target.amount],
         )?;
     }
     for target in &draft.groups {
-        tx.execute(
+        tx.change(
             "INSERT INTO budget_group_targets(version_id, group_id, amount) VALUES (?1, ?2, ?3)",
             params![version, target.group_id, target.amount],
         )?;
@@ -398,7 +399,7 @@ impl Store {
     pub fn budget_report(&self, company: i64, version: i64) -> Result<BudgetReport> {
         let tx = crate::sharing::snapshot(&self.conn)?;
         let version = tx
-            .query_row(
+            .read_row(
                 &format!("{VERSIONS} AND v.id = ?2"),
                 params![company, version],
                 read_version,

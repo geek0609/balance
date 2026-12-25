@@ -8,6 +8,7 @@ use super::{
     Kind::*,
     Output,
 };
+use crate::sharing::Cached as _;
 use crate::{
     cheques::Cheque,
     foreign_trade::{to_base, to_foreign},
@@ -486,7 +487,7 @@ pub fn saved_entry(store: &mut Store, company: i64, voucher: i64) -> Result<Save
     use rusqlite::OptionalExtension;
     let invoice: Option<i64> = store
         .conn
-        .query_row(
+        .read_row(
             "SELECT id FROM invoices WHERE company_id = ?1 AND voucher_id = ?2",
             [company, voucher],
             |r| r.get(0),

@@ -1,6 +1,7 @@
 //! Dated financial credits against unsettled portions of posted invoices.
 
 use crate::inventory::{invoice_total, InvoiceKind};
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, parse_date, required, Error, Posting, Result, Store, VoucherDraft,
     VoucherKind,
@@ -165,7 +166,7 @@ pub(crate) fn state(
 }
 
 pub(crate) fn is_linked_voucher(conn: &Connection, company: i64, voucher: i64) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM invoice_credit_notes
               WHERE company_id = ?1 AND ?2 IN (voucher_id, reversal_voucher_id)
               UNION ALL SELECT 1 FROM invoice_credit_refunds
@@ -194,7 +195,7 @@ impl Invoice {
 
 fn invoice_header(conn: &Connection, company: i64, invoice: i64) -> Result<Invoice> {
     let (voucher, date, kind, party, tax_amount): (i64, String, String, i64, i64) = conn
-        .query_row(
+        .read_row(
             "SELECT v.id, v.date, i.kind, i.party_ledger_id, i.tax_amount
          FROM invoices i JOIN vouchers v ON v.id = i.voucher_id AND v.company_id = i.company_id
          WHERE i.company_id = ?1 AND i.id = ?2",
@@ -280,7 +281,7 @@ fn components(
             ));
         }
         if remaining != 0 {
-            let ledger = conn.query_row(
+            let ledger = conn.read_row(
                 "SELECT name FROM ledgers WHERE company_id = ?1 AND id = ?2",
                 params![company, ledger_id],
                 |row| row.get(0),
@@ -539,7 +540,7 @@ pub(crate) fn insert_invoice_credit(
             party_lines: &[],
         },
     )?;
-    if tx.execute(
+    if tx.change(
         "INSERT INTO invoice_credit_notes(company_id, invoice_id, voucher_id, reference_key, amount, reason)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(invoice_id, reference_key) DO NOTHING",
@@ -549,20 +550,20 @@ pub(crate) fn insert_invoice_credit(
     }
     let note = tx.last_insert_rowid();
     for allocation in bill_allocations {
-        tx.execute(
+        tx.change(
             "INSERT INTO bill_split_note_credits(note_id, split_id, invoice_id, amount)
              VALUES (?1, ?2, ?3, ?4)",
             params![note, allocation.split_id, id, allocation.amount],
         )?;
     }
     if refundable > 0 {
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_refund_credits(note_id, amount) VALUES (?1, ?2)",
             params![note, refundable as i64],
         )?;
     }
     for (ledger, tax, reduction) in reductions {
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_credit_lines(note_id, ledger_id, is_tax, reduction)
              VALUES (?1, ?2, ?3, ?4)",
             params![note, ledger, tax, reduction],
@@ -646,7 +647,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (original, credit_date): (i64, String) = tx.query_row(
+        let (original, credit_date): (i64, String) = tx.read_row(
             "SELECT v.id, v.date FROM invoice_credit_notes n JOIN vouchers v ON v.id = n.voucher_id
              WHERE n.company_id = ?1 AND n.id = ?2 AND n.reversal_voucher_id IS NULL",
             params![company, note],
@@ -660,7 +661,7 @@ impl Store {
         crate::invoice_refunds::check_note_reversal(&tx, company, note, date)?;
         let date_text = date.to_string();
         let postings = crate::reversals::counter_postings(&tx, company, original, &date_text)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, date, narration, kind, reference) VALUES (?1, ?2, ?3, 'Journal', ?4)",
             params![company, date_text, format!("Invoice note {note} reversal: {reason}"), reference],
         )?;
@@ -673,7 +674,7 @@ impl Store {
             date,
             &format!("Invoice return {note} reversal: {reason}"),
         )?;
-        tx.execute(
+        tx.change(
             "UPDATE invoice_credit_notes SET reversal_voucher_id = ?1, reversal_reason = ?2
              WHERE company_id = ?3 AND id = ?4",
             params![voucher, reason, company, note],

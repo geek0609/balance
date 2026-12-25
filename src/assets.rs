@@ -1,4 +1,5 @@
 //! Fixed assets: a register, depreciation for the books and by income-tax block, and sales.
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, parse_date,
     reports::{financial_year, Period},
@@ -225,7 +226,7 @@ impl Asset {
 }
 
 fn check_ledger(conn: &Connection, company: i64, ledger: i64) -> Result<()> {
-    let known: bool = conn.query_row(
+    let known: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM ledgers WHERE id = ?1 AND company_id = ?2)",
         params![ledger, company],
         |r| r.get(0),
@@ -245,7 +246,7 @@ fn write_charges(
     charges: &[Charge],
 ) -> Result<()> {
     for c in charges {
-        conn.execute(
+        conn.change(
             "INSERT INTO asset_depreciation(company_id, asset_id, voucher_id, from_date, to_date, amount)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![company, asset, voucher, c.from.to_string(), c.to.to_string(), c.amount],
@@ -277,7 +278,7 @@ impl Store {
                 "Give a rate from 0 to 100 and a value that is not negative".into(),
             ));
         }
-        let wrote = self.conn.execute(
+        let wrote = self.conn.change(
             "INSERT INTO tax_blocks(company_id, name, name_key, rate, opening, opening_date)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
             params![company, name, name.to_lowercase(), rate, opening, year.from],
@@ -347,7 +348,7 @@ impl Store {
                 "The asset needs a ledger of its own, apart from the depreciation ledgers".into(),
             ));
         }
-        let wrote = tx.execute(
+        let wrote = tx.change(
             "INSERT INTO fixed_assets(company_id, name, name_key, ledger_id, expense_id, accumulated_id,
                 block_id, in_use_from, cost, residual, method, rate, depreciated, depreciated_to, place)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
@@ -383,7 +384,7 @@ impl Store {
 
     /// Take an asset out of the register that no voucher uses.
     pub fn remove_asset(&mut self, company: i64, asset: i64) -> Result<()> {
-        let used: bool = self.conn.query_row(
+        let used: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM asset_depreciation WHERE asset_id = ?1)
                  OR EXISTS(SELECT 1 FROM asset_sales WHERE asset_id = ?1)",
             [asset],
@@ -394,7 +395,7 @@ impl Store {
                 "Delete the asset's depreciation and sale vouchers first".into(),
             ));
         }
-        self.conn.execute(
+        self.conn.change(
             "DELETE FROM fixed_assets WHERE id = ?1 AND company_id = ?2",
             params![asset, company],
         )?;
@@ -581,7 +582,7 @@ impl Store {
             },
         )?;
         write_charges(&tx, company, asset.id, voucher, &charges)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO asset_sales(company_id, asset_id, voucher_id, date, price) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, asset.id, voucher, day.to_string(), price],
         )?;
@@ -668,7 +669,7 @@ impl Store {
             None,
         );
         for (ledger, (name, carried)) in ledgers {
-            let balance: i64 = self.conn.query_row(
+            let balance: i64 = self.conn.read_row(
                 "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
                  WHERE v.company_id = ?1 AND p.ledger_id = ?2 AND v.date <= ?3",
                 params![company, ledger, day.to_string()],
@@ -876,7 +877,7 @@ impl Store {
 
     pub fn asset_named(&self, company: i64, name: &str) -> Result<i64> {
         self.conn
-            .query_row(
+            .read_row(
                 "SELECT id FROM fixed_assets WHERE company_id = ?1 AND (name_key = ?2 OR CAST(id AS TEXT) = ?2)
                  ORDER BY name_key = ?2 DESC LIMIT 1",
                 params![company, name.trim().to_lowercase()],

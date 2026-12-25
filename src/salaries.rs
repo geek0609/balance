@@ -1,4 +1,5 @@
 //! Salary structures, attendance and the monthly payroll run.
+use crate::sharing::Cached as _;
 use crate::{
     parse_date,
     payroll::{PayAmount, PayHead, PayHeadKind, PayrollDraft},
@@ -27,7 +28,7 @@ pub(crate) fn migrate_slabs(conn: &Connection) -> Result<()> {
             UNIQUE(head_id, month, above)
         );",
     )?;
-    let known: bool = conn.query_row(
+    let known: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('salary_lines') WHERE name = 'slab')",
         [],
         |row| row.get(0),
@@ -360,7 +361,7 @@ impl Store {
             return Err(Error::Validation("The salary has no amounts".into()));
         }
         let tx = self.conn.transaction()?;
-        tx.execute(
+        tx.change(
             "DELETE FROM salary_lines WHERE company_id = ?1 AND employee_id = ?2 AND from_date = ?3",
             params![company, employee, from],
         )?;
@@ -371,7 +372,7 @@ impl Store {
                 Pay::Slab => (Some(0), None),
             };
             let base: Vec<String> = line.base.iter().map(i64::to_string).collect();
-            tx.execute(
+            tx.change(
                 "INSERT INTO salary_lines(company_id, employee_id, from_date, position, head_id, amount, percent, base, ceiling, only_to, rounding, less, slab)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![company, employee, from, position as i64, line.head_id, amount, percent, base.join(","), line.ceiling, line.only_to, line.rounding.as_str(), line.less, line.pay == Pay::Slab],
@@ -388,7 +389,7 @@ impl Store {
         employee: i64,
         on: &str,
     ) -> Result<Option<(String, Vec<SalaryLine>)>> {
-        let from: Option<String> = self.conn.query_row(
+        let from: Option<String> = self.conn.read_row(
             "SELECT MAX(from_date) FROM salary_lines WHERE company_id = ?1 AND employee_id = ?2 AND from_date <= ?3",
             params![company, employee, on],
             |r| r.get(0),
@@ -441,7 +442,7 @@ impl Store {
         if !self.employees(company)?.iter().any(|e| e.id == employee) {
             return Err(Error::Validation("There is no such employee".into()));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO attendance(company_id, employee_id, month, paid_days, of_days) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(employee_id, month) DO UPDATE SET paid_days = excluded.paid_days, of_days = excluded.of_days",
             params![company, employee, month, paid, of],
@@ -509,12 +510,12 @@ impl Store {
             ));
         }
         let tx = self.conn.transaction()?;
-        tx.execute(
+        tx.change(
             "DELETE FROM pay_head_slabs WHERE company_id = ?1 AND head_id = ?2 AND month = ?3",
             params![company, head, month],
         )?;
         for (above, amount) in slabs {
-            tx.execute(
+            tx.change(
                 "INSERT INTO pay_head_slabs(company_id, head_id, month, above, amount) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![company, head, month, above, amount],
             )?;
@@ -552,7 +553,7 @@ impl Store {
                 .unwrap_or(first)
                 .max(first);
             let left = day(&employee.details.end_date)?.unwrap_or(last).min(last);
-            let done: bool = self.conn.query_row(
+            let done: bool = self.conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM payroll_accruals WHERE company_id = ?1 AND employee_id = ?2
                     AND reversal_voucher_id IS NULL AND period_start <= ?4 AND period_end >= ?3)",
                 params![company, employee.id, first.to_string(), last.to_string()],
@@ -563,7 +564,7 @@ impl Store {
             }
             let recorded: Option<(i64, i64)> = self
                 .conn
-                .query_row(
+                .read_row(
                     "SELECT paid_days, of_days FROM attendance WHERE employee_id = ?1 AND month = ?2",
                     params![employee.id, month],
                     |r| Ok((r.get(0)?, r.get(1)?)),

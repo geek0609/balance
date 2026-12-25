@@ -2,6 +2,7 @@
 use crate::bill_note_credits::read_credits;
 use crate::inventory::InvoiceKind;
 use crate::settlement_discounts::postings;
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, params, parse_date, required, Connection, Error, Result, Store,
     VoucherDraft, VoucherKind,
@@ -165,7 +166,7 @@ pub(crate) fn attach_refunds(
 }
 
 pub(crate) fn total_for_voucher(conn: &Connection, voucher: i64) -> Result<i64> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT COALESCE(SUM(amount), 0) FROM bill_note_refunds WHERE voucher_id = ?1",
         [voucher],
         |row| row.get(0),
@@ -173,7 +174,7 @@ pub(crate) fn total_for_voucher(conn: &Connection, voucher: i64) -> Result<i64> 
 }
 
 pub(crate) fn is_linked(conn: &Connection, company: i64, voucher: i64) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM bill_note_refunds f JOIN vouchers v ON v.id = f.voucher_id
          WHERE f.voucher_id = ?1 AND v.company_id = ?2)",
         params![voucher, company],

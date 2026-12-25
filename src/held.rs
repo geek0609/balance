@@ -1,6 +1,7 @@
 //! Vouchers kept out of the books: optional, memorandum, post-dated and
 //! reversing ones. They count only when they are posted, or in a report that
 //! asks for them.
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, insert_voucher_draft, opening, parse_date, validate_voucher, Error, Posting,
     Result, Store, VoucherDraft, VoucherKind,
@@ -139,13 +140,13 @@ impl Store {
             ));
         }
         let tx = self.conn.transaction()?;
-        tx.execute(
+        tx.change(
             "INSERT INTO held_vouchers(company_id, hold, kind, voucher_type_id, date, until, narration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![company, draft.hold.as_str(), draft.kind.as_str(), draft.voucher_type_id, date.to_string(), until.map(|d| d.to_string()), draft.narration.trim()],
         )?;
         let id = tx.last_insert_rowid();
         for (index, posting) in draft.postings.iter().enumerate() {
-            tx.execute(
+            tx.change(
                 "INSERT INTO held_voucher_lines(held_id, ledger_id, amount, is_party) VALUES (?1, ?2, ?3, ?4)",
                 params![id, posting.ledger_id, posting.amount, draft.party_lines.contains(&index)],
             )?;
@@ -254,7 +255,7 @@ impl Store {
                 party_lines: &held.party_lines,
             },
         )?;
-        let updated = tx.execute(
+        let updated = tx.change(
             "UPDATE held_vouchers SET voucher_id = ?2 WHERE id = ?1 AND voucher_id IS NULL AND dropped = 0",
             params![held.id, voucher],
         )?;
@@ -297,7 +298,7 @@ impl Store {
         self.open_held(company, id)?;
         let updated: Option<i64> = self
             .conn
-            .query_row(
+            .read_row(
                 "UPDATE held_vouchers SET dropped = 1 WHERE company_id = ?1 AND id = ?2 AND voucher_id IS NULL RETURNING id",
                 params![company, id],
                 |r| r.get(0),
@@ -322,7 +323,7 @@ impl Store {
             }
         }
         let holds: Vec<_> = scenario.holds.iter().map(|h| h.as_str()).collect();
-        Ok(self.conn.query_row(
+        Ok(self.conn.read_row(
             "INSERT INTO scenarios(company_id, name, name_key, holds, types) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(company_id, name_key) DO UPDATE SET holds = excluded.holds, types = excluded.types
              RETURNING id",
@@ -353,7 +354,7 @@ impl Store {
     }
 
     pub fn remove_scenario(&mut self, company: i64, id: i64) -> Result<()> {
-        self.conn.execute(
+        self.conn.change(
             "DELETE FROM scenarios WHERE company_id = ?1 AND id = ?2",
             [company, id],
         )?;

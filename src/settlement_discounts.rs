@@ -1,5 +1,6 @@
 //! Noncash discounts recorded alongside a bill settlement.
 use crate::inventory::{ledger_category, InvoiceKind};
+use crate::sharing::Cached as _;
 use crate::{params, Category, Connection, Error, Posting, Result};
 use std::collections::HashSet;
 
@@ -84,7 +85,7 @@ pub(crate) fn save(
     discounts: &[SettlementDiscount],
 ) -> Result<()> {
     for discount in discounts {
-        conn.execute(
+        conn.change(
             "INSERT INTO settlement_discounts(voucher_id, ledger_id, amount) VALUES (?1, ?2, ?3)",
             params![voucher, discount.ledger_id, discount.amount],
         )?;

@@ -1,4 +1,5 @@
 //! Voucher types with their own numbers, such as retail sales numbered R/26-27/001.
+use crate::sharing::Cached as _;
 use crate::{parse_date, reports::Period, required, Error, Result, Store, VoucherKind};
 use chrono::{Datelike, Days, Months, NaiveDate};
 use rusqlite::{params, OptionalExtension};
@@ -135,7 +136,7 @@ impl Store {
         }
         let taken: Option<i64> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT id FROM voucher_types WHERE company_id = ?1 AND name = ?2 AND id != ?3",
                 params![company, name, draft.id],
                 |r| r.get(0),
@@ -161,14 +162,14 @@ impl Store {
             draft.id
         ];
         if draft.id == 0 {
-            self.conn.execute(
+            self.conn.change(
                 "INSERT INTO voucher_types(company_id, name, base_kind, numbering, prefix, suffix, width, start_number, restart, prevent_duplicates, active)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE ?12 = 0",
                 values,
             )?;
             return Ok(self.conn.last_insert_rowid());
         }
-        let changed = self.conn.execute(
+        let changed = self.conn.change(
             "UPDATE voucher_types SET name = ?2, base_kind = ?3, numbering = ?4, prefix = ?5, suffix = ?6, width = ?7,
                     start_number = ?8, restart = ?9, prevent_duplicates = ?10, active = ?11
              WHERE company_id = ?1 AND id = ?12",
@@ -283,7 +284,7 @@ impl Store {
             return Ok(());
         }
         let period = self.numbering_period(company, voucher_type, date)?;
-        let used: bool = self.conn.query_row(
+        let used: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM vouchers v JOIN voucher_details d ON d.voucher_id = v.id
              WHERE v.company_id = ?1 AND d.voucher_type_id = ?2 AND lower(v.reference) = lower(?3) AND v.date BETWEEN ?4 AND ?5)",
             params![company, voucher_type.id, number.trim(), period.from, period.to],
@@ -300,7 +301,7 @@ impl Store {
 
     /// Record which type a voucher was entered as.
     pub fn set_voucher_type(&self, company: i64, voucher: i64, voucher_type: i64) -> Result<()> {
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO voucher_details(voucher_id, company_id, voucher_type_id)
              SELECT v.id, v.company_id, t.id FROM vouchers v JOIN voucher_types t ON t.company_id = v.company_id
              WHERE v.id = ?2 AND v.company_id = ?1 AND t.id = ?3

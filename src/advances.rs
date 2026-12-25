@@ -4,6 +4,7 @@ use crate::inventory::{
 };
 use crate::reversals::{counter_postings, write_counter_postings};
 use crate::settlement_discounts::{self, SettlementDiscount};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Category, Error, Posting, Result, Store, VoucherKind};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -147,7 +148,7 @@ pub(crate) fn migrate_combined_reversal_guard(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn migrate_source_bill_terms(conn: &Connection) -> Result<()> {
-    let present: bool = conn.query_row(
+    let present: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('party_advances') WHERE name = 'source_bill_credit_days')",
         [],
         |row| row.get(0),
@@ -173,7 +174,7 @@ pub(crate) fn migrate_opening_advances(conn: &Connection) -> Result<()> {
     if has_advance_vouchers(conn)? {
         return Ok(());
     }
-    let present: bool = conn.query_row(
+    let present: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('party_advances') WHERE name = 'opening_original_date')",
         [],
         |row| row.get(0),
@@ -185,7 +186,7 @@ pub(crate) fn migrate_opening_advances(conn: &Connection) -> Result<()> {
 }
 
 fn has_advance_vouchers(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'advance_vouchers')",
         [],
         |row| row.get(0),
@@ -398,7 +399,7 @@ fn insert_advance_voucher(
     // Numbers start again every year.
     let year = crate::reports::year_of(conn, company, &date.to_string())?;
     let key = format!("{} {}", &year.from[..4], reference.to_lowercase());
-    let duplicate: bool = conn.query_row(
+    let duplicate: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM advance_vouchers
                        WHERE company_id = ?1 AND kind = ?2 AND party_ledger_id = ?3 AND reference_key = ?4)",
         params![company, draft.kind.as_str(), draft.party_ledger_id, key], |row| row.get(0),
@@ -445,14 +446,14 @@ fn insert_advance_voucher(
         )?;
         (kind, postings)
     };
-    conn.execute(
+    conn.change(
         "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![company, voucher_kind.as_str(), reference, date.to_string(), draft.narration.trim()],
     )?;
     let voucher = conn.last_insert_rowid();
     write_postings(conn, voucher, &postings)?;
     settlement_discounts::save(conn, voucher, discounts)?;
-    conn.execute(
+    conn.change(
         "INSERT INTO advance_vouchers(voucher_id, company_id, kind, party_ledger_id, bank_ledger_id,
                                       reference_key, opening_original_date)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -461,7 +462,7 @@ fn insert_advance_voucher(
     )?;
     let mut advances = Vec::with_capacity(parts.len());
     for (amount, source_bill) in parts {
-        conn.execute(
+        conn.change(
             "INSERT INTO party_advances(voucher_id, amount, source_bill_type, source_bill_reference,
                                         source_bill_due_date, source_bill_credit_days)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -525,7 +526,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (original, original_date, kind, prior, opening): (i64, String, String, Option<i64>, bool) = tx
-            .query_row(
+            .read_row(
                 "SELECT v.id, v.date, h.kind, h.reversal_voucher_id, h.opening_original_date IS NOT NULL
              FROM party_advances a JOIN advance_vouchers h ON h.voucher_id = a.voucher_id
              JOIN vouchers v ON v.id = h.voucher_id AND v.company_id = h.company_id
@@ -567,13 +568,13 @@ impl Store {
         } else {
             counter_postings(&tx, company, original, &date)?
         };
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, kind.as_str(), reference, date, format!("Reversal of advance voucher {original}: {reason}")],
         )?;
         let voucher = tx.last_insert_rowid();
         write_counter_postings(&tx, company, original, voucher, &postings)?;
-        tx.execute(
+        tx.change(
             "UPDATE advance_vouchers SET reversal_voucher_id = ?1, reversal_reason = ?2 WHERE voucher_id = ?3 AND company_id = ?4",
             params![voucher, reason, original, company],
         )?;
@@ -588,7 +589,7 @@ impl Store {
 }
 
 fn voucher_has_bill_settlements(conn: &Connection, company: i64, voucher: i64) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM invoice_settlements WHERE company_id = ?1 AND voucher_id = ?2)",
         params![company, voucher],
         |row| row.get(0),
@@ -849,7 +850,7 @@ pub(crate) fn insert_advance_allocation(
     }
     check_open_date(conn, company, date)?;
     let (kind, party, advance_date, advance_amount, reversed): (String, i64, String, i64, bool) =
-        conn.query_row(
+        conn.read_row(
             "SELECT h.kind, h.party_ledger_id, v.date, a.amount, h.reversal_voucher_id IS NOT NULL
              FROM party_advances a JOIN advance_vouchers h ON h.voucher_id = a.voucher_id
              JOIN vouchers v ON v.id = h.voucher_id AND v.company_id = h.company_id
@@ -873,7 +874,7 @@ pub(crate) fn insert_advance_allocation(
         ));
     }
     let (invoice_kind, invoice_party, invoice_date, tax): (String, i64, String, i64) = conn
-        .query_row(
+        .read_row(
             "SELECT i.kind, i.party_ledger_id, v.date, i.tax_amount FROM invoices i
              JOIN vouchers v ON v.id = i.voucher_id AND v.company_id = i.company_id
              WHERE i.company_id = ?1 AND i.id = ?2",
@@ -952,14 +953,14 @@ pub(crate) fn insert_advance_allocation(
             )));
         }
     }
-    conn.execute(
+    conn.change(
             "INSERT INTO advance_allocations(company_id, advance_id, invoice_id, date, amount, narration)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![company, advance, invoice, date.format("%Y-%m-%d").to_string(), amount, narration.trim()],
         )?;
     let id = conn.last_insert_rowid();
     if let Some(bill) = bill {
-        conn.execute(
+        conn.change(
             "INSERT INTO bill_split_advances(allocation_id, split_id, invoice_id)
                  VALUES (?1, ?2, ?3)",
             params![id, bill.id, invoice],
@@ -1024,7 +1025,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_open_date(&tx, company, date)?;
-        let (original_date, released): (String, bool) = tx.query_row(
+        let (original_date, released): (String, bool) = tx.read_row(
             "SELECT date, released_on IS NOT NULL FROM advance_allocations WHERE company_id = ?1 AND id = ?2",
             params![company, allocation], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?.ok_or_else(|| Error::Validation("Allocation not found in this company".into()))?;
@@ -1038,7 +1039,7 @@ impl Store {
                 "Release cannot precede the allocation date".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "UPDATE advance_allocations SET released_on = ?1, release_reason = ?2 WHERE company_id = ?3 AND id = ?4",
             params![date.format("%Y-%m-%d").to_string(), reason, company, allocation],
         )?;

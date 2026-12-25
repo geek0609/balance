@@ -4,6 +4,7 @@ use super::{
     source::{BudgetLine, EmployeeRecord},
     Base, Run,
 };
+use crate::sharing::Cached as _;
 use crate::{
     budgets::{write_version, BudgetDraft, BudgetTarget, GroupTarget},
     held::Scenario,
@@ -173,7 +174,7 @@ impl Run<'_, '_> {
             let saved: Option<(i64, i64)> = self
                 .books
                 .conn
-                .query_row(
+                .read_row(
                     "SELECT paid_days, of_days FROM attendance WHERE employee_id = ?1 AND month = ?2",
                     params![employee, month],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -491,7 +492,7 @@ impl Run<'_, '_> {
                     missing.push(name.clone());
                     continue;
                 };
-                self.conn().execute(
+                self.conn().change(
                     "INSERT INTO salary_lines(company_id, employee_id, from_date, position, head_id, amount, base, rounding)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'nearest')",
                     params![self.books.company, employee, from, seen.len() as i64, head.id, amount],

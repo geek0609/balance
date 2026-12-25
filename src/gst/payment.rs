@@ -1,6 +1,7 @@
 //! Paying a month's GST: credit set off against tax, the rest from the bank.
 //! Credit that may not be claimed, or has to be given back, is kept here too.
 use super::{rates::TaxBook, Head, TaxTotals};
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, parse_date, reports::Period, required, Error, Posting, Result, Store,
     VoucherDraft, VoucherKind,
@@ -81,12 +82,12 @@ pub(crate) fn mark_blocked(
     blocked: bool,
 ) -> Result<()> {
     if blocked {
-        conn.execute(
+        conn.change(
             "INSERT INTO gst_blocked(voucher_id, company_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
             params![voucher, company],
         )?;
     } else {
-        conn.execute("DELETE FROM gst_blocked WHERE voucher_id = ?1", [voucher])?;
+        conn.change("DELETE FROM gst_blocked WHERE voucher_id = ?1", [voucher])?;
     }
     Ok(())
 }
@@ -172,7 +173,7 @@ impl Store {
                 party_lines: &[],
             },
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO gst_credit_changes(company_id, voucher_id, kind, igst, cgst, sgst, cess)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![company, voucher, kind, tax.igst, tax.cgst, tax.sgst, tax.cess],
@@ -185,7 +186,7 @@ impl Store {
     pub fn gst_payment(&self, company: i64, period: &Period) -> Result<Option<(i64, String)>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT v.id, v.reference FROM gst_payments p JOIN vouchers v ON v.id = p.voucher_id
                  WHERE p.company_id = ?1 AND p.from_date <= ?3 AND p.to_date >= ?2
                    AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = v.id)
@@ -309,7 +310,7 @@ impl Store {
                 party_lines: &[],
             },
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO gst_payments(company_id, voucher_id, from_date, to_date, challan) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, voucher, p.period.from, p.period.to, challan],
         )?;

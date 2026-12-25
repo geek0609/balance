@@ -1,4 +1,5 @@
 //! Filtered sales and purchase invoice register.
+use crate::sharing::Cached as _;
 use crate::{
     inventory::{InvoiceKind, InvoiceSummary},
     parse_date, Error, Result, Store,
@@ -31,7 +32,7 @@ impl Store {
             ));
         }
         if let Some(party) = party {
-            let exists: bool = self.conn.query_row(
+            let exists: bool = self.conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM ledgers WHERE company_id = ?1 AND id = ?2)",
                 params![company, party],
                 |r| r.get(0),

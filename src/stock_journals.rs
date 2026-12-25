@@ -2,9 +2,10 @@
 use crate::inventory::{
     check_quantity_precision, check_stock_batch, check_stock_location, stock_bucket_quantity,
 };
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
@@ -212,7 +213,7 @@ pub(crate) struct AllocationInput<'a> {
 
 pub(crate) fn write(conn: &Connection, company: i64, journal: JournalInput<'_>) -> Result<i64> {
     parse_date(journal.date)?;
-    let inserted = conn.execute(
+    let inserted = conn.change(
         "INSERT INTO stock_journals(company_id, date, voucher_type, reference, type_key, reference_key, narration)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(company_id, date, type_key, reference_key) DO NOTHING",
@@ -236,7 +237,7 @@ pub(crate) fn write(conn: &Connection, company: i64, journal: JournalInput<'_>) 
     let reason = format!("{} {}", journal.voucher_type, journal.reference);
     let mut changes = BTreeMap::<_, (i128, bool)>::new();
     for entry in journal.entries {
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_journal_entries(journal_id, item_id, quantity, rate, amount)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -259,7 +260,7 @@ pub(crate) fn write(conn: &Connection, company: i64, journal: JournalInput<'_>) 
                 allocation.quantity,
                 &reason,
             )?;
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_journal_allocations(entry_id, adjustment_id, rate, amount)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![entry_id, adjustment, allocation.rate, allocation.amount],
@@ -470,7 +471,7 @@ impl Store {
         draft.date = date.to_string();
         draft.reference = required(&draft.reference, "Journal reference")?.to_owned();
         draft.narration = draft.narration.trim().to_owned();
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tx = self.conn.unchecked_transaction()?;
         let balances = read_draft_balances(&tx, company, date, &draft)?;
         write_draft(&tx, company, &draft)?;
         tx.rollback()?;
@@ -521,7 +522,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (original_date, voucher_type, linked): (String, String, bool) = tx.query_row(
+        let (original_date, voucher_type, linked): (String, String, bool) = tx.read_row(
             "SELECT j.date, j.voucher_type,
                     EXISTS(SELECT 1 FROM stock_journal_reversals r WHERE r.original_id = j.id OR r.reversal_id = j.id)
              FROM stock_journals j WHERE j.company_id = ?1 AND j.id = ?2",
@@ -557,7 +558,7 @@ impl Store {
                 enforce_negative_stock: true,
             },
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO stock_journal_reversals(original_id, reversal_id) VALUES (?1, ?2)",
             params![original, reversal],
         )?;
@@ -758,7 +759,7 @@ mod tests {
         let west = store.create_stock_location(company, "West").unwrap();
         let date: String = store
             .conn
-            .query_row("SELECT date('now','localtime')", [], |r| r.get(0))
+            .read_row("SELECT date('now','localtime')", [], |r| r.get(0))
             .unwrap();
         store
             .adjust_stock_at(company, item, main, &date, 5000, "Opening")

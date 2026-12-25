@@ -358,14 +358,16 @@ pub fn submit(
         }
         (command.run)(&mut context).map_err(super::Failure::from)
     };
-    let output = if rehearsal || held {
+    let output = if held {
         rehearse(store, play)
+    } else if rehearsal && command.writes {
+        super::try_out(command, store, play)
     } else {
         let _turn = command
             .writes
             .then(|| crate::sharing::take_turn(database))
             .transpose()?;
-        play(store)
+        super::in_one_go(command, store, play)
     }
     .map_err(|failure| plain(failure.message))?;
     Ok(match output {

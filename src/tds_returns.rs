@@ -2,6 +2,7 @@
 //! Protean's file validation utility takes. The layout is version 1.2 for tax
 //! years from 2026-27: Form 138 for salaries, 140 for other payments to
 //! residents and 143 for tax collected at source.
+use crate::sharing::Cached as _;
 use crate::{
     gst::{state_code, valid_gstin},
     parse_date,
@@ -290,7 +291,7 @@ impl Store {
     pub fn tax_deductor(&self, company: i64) -> Result<TaxDeductor> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT tan, pan, kind, person, designation, person_pan, person_address, person_state, person_pincode, person_email, person_phone
                  FROM tax_deductors WHERE company_id = ?1",
                 [company],
@@ -338,7 +339,7 @@ impl Store {
                 d.kind
             )));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO tax_deductors(company_id, tan, pan, kind, person, designation, person_pan, person_address, person_state, person_pincode, person_email, person_phone)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(company_id) DO UPDATE SET tan = excluded.tan, pan = excluded.pan, kind = excluded.kind, person = excluded.person,
@@ -745,7 +746,7 @@ impl Store {
             let tax: i64 = parties.values().map(|party| party.tax).sum();
             let paid = self
                 .conn
-                .query_row(
+                .read_row(
                     "SELECT d.challan, d.branch_code, v.date, d.interest, d.fee,
                             (SELECT SUM(amount) FROM postings WHERE voucher_id = v.id AND amount > 0)
                      FROM tds_deposits d JOIN vouchers v ON v.id = d.voucher_id

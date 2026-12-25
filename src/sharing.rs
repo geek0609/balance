@@ -4,9 +4,10 @@
 //! Writers wait for each other instead of failing, and a turn is held over a
 //! whole command, so that two people do not get the same voucher number.
 use crate::{Error, Result, Store};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Params, Row, TransactionBehavior};
 use std::{
     fs::{File, OpenOptions, TryLockError},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -26,11 +27,131 @@ pub(crate) fn connect(conn: &mut Connection) -> Result<()> {
 }
 
 /// One consistent view of the books, without keeping writers out.
-pub(crate) fn snapshot(conn: &Connection) -> Result<Transaction<'_>> {
-    Ok(Transaction::new_unchecked(
-        conn,
-        TransactionBehavior::Deferred,
-    )?)
+pub(crate) fn snapshot(conn: &Connection) -> Result<Work<'_>> {
+    Ok(Work::begin(conn, "BEGIN DEFERRED")?)
+}
+
+/// The connection of a store. Its transactions fit inside each other, so that
+/// many changes can be saved, or undone, as one.
+pub(crate) struct Books(Connection);
+
+impl From<Connection> for Books {
+    fn from(conn: Connection) -> Self {
+        Self(conn)
+    }
+}
+#[cfg(test)]
+impl From<Books> for Connection {
+    fn from(books: Books) -> Self {
+        books.0
+    }
+}
+impl Deref for Books {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+impl DerefMut for Books {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.0
+    }
+}
+impl Books {
+    pub fn transaction(&mut self) -> rusqlite::Result<Work<'_>> {
+        self.unchecked_transaction()
+    }
+    /// Everything that changes the books waits for its turn at the start.
+    pub fn transaction_with_behavior(
+        &mut self,
+        _: TransactionBehavior,
+    ) -> rusqlite::Result<Work<'_>> {
+        self.unchecked_transaction()
+    }
+    pub fn unchecked_transaction(&self) -> rusqlite::Result<Work<'_>> {
+        Work::begin(&self.0, "BEGIN IMMEDIATE")
+    }
+}
+
+/// Statements that are kept ready. Preparing one takes longer than running it,
+/// as the views and the audit log are part of it.
+pub(crate) trait Cached {
+    fn read_row<T>(
+        &self,
+        sql: &str,
+        values: impl Params,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T>;
+    fn change(&self, sql: &str, values: impl Params) -> rusqlite::Result<usize>;
+}
+
+impl Cached for Connection {
+    fn read_row<T>(
+        &self,
+        sql: &str,
+        values: impl Params,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.prepare_cached(sql)?.query_row(values, read)
+    }
+    fn change(&self, sql: &str, values: impl Params) -> rusqlite::Result<usize> {
+        self.prepare_cached(sql)?.execute(values)
+    }
+}
+
+/// A transaction, or a part of the one that is open already. Dropping it
+/// without a commit undoes it.
+#[must_use]
+pub(crate) struct Work<'a> {
+    conn: &'a Connection,
+    part: bool,
+    open: bool,
+}
+
+impl<'a> Work<'a> {
+    fn begin(conn: &'a Connection, start: &str) -> rusqlite::Result<Self> {
+        let part = !conn.is_autocommit();
+        conn.execute_batch(if part { "SAVEPOINT work" } else { start })?;
+        Ok(Self {
+            conn,
+            part,
+            open: true,
+        })
+    }
+    pub fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn
+            .execute_batch(if self.part { "RELEASE work" } else { "COMMIT" })?;
+        self.open = false;
+        Ok(())
+    }
+    pub fn rollback(mut self) -> rusqlite::Result<()> {
+        self.open = false;
+        self.undo()
+    }
+    fn undo(&self) -> rusqlite::Result<()> {
+        if self.conn.is_autocommit() {
+            // A full disk and similar failures undo everything themselves.
+            return Ok(());
+        }
+        self.conn.execute_batch(if self.part {
+            "ROLLBACK TO work; RELEASE work"
+        } else {
+            "ROLLBACK"
+        })
+    }
+}
+impl Deref for Work<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+impl Drop for Work<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.undo();
+        }
+    }
 }
 
 /// The right to change the books. Others wait until it is dropped.
@@ -71,6 +192,51 @@ fn wait_for_turn(database: &Path, patience: Duration) -> Result<Turn> {
 }
 
 impl Store {
+    /// Do all the work in one transaction. It is undone when it fails, and
+    /// also when it is not to be kept.
+    pub(crate) fn as_one<T, E: From<Error>>(
+        &mut self,
+        keep: bool,
+        work: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let wrap = |e: rusqlite::Error| E::from(e.into());
+        if !self.conn.is_autocommit() {
+            return work(self);
+        }
+        let user = self.signed_in();
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(wrap)?;
+        let result = work(self);
+        let saved = match &result {
+            Ok(_) if keep => self.conn.execute_batch("COMMIT").map_err(wrap),
+            _ => Ok(()),
+        };
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK").map_err(wrap)?;
+            // The first user signs in on being created.
+            self.return_to(user);
+        }
+        saved.and(result)
+    }
+
+    /// Read everything from one moment, however long it takes.
+    pub(crate) fn at_once<T, E: From<Error>>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let wrap = |e: rusqlite::Error| E::from(e.into());
+        if !self.conn.is_autocommit() {
+            return work(self);
+        }
+        self.conn.execute_batch("BEGIN DEFERRED").map_err(wrap)?;
+        let result = work(self);
+        if !self.conn.is_autocommit() {
+            self.conn
+                .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+                .map_err(wrap)?;
+        }
+        result
+    }
+
     /// Changes when someone else has saved something.
     pub fn data_version(&self) -> Result<i64> {
         Ok(self
@@ -107,6 +273,35 @@ mod tests {
         drop(first);
         drop(wait_for_turn(&path, Duration::from_millis(50)).unwrap());
         std::fs::remove_file(turn_file(&path)).unwrap();
+    }
+
+    #[test]
+    fn work_fits_inside_other_work() {
+        let mut store = Store::memory().unwrap();
+        let names = |store: &Store| -> Vec<String> {
+            let companies = store.companies().unwrap();
+            companies.into_iter().map(|c| c.name).collect()
+        };
+        // Tried out and undone, although each part was committed.
+        store
+            .as_one(false, |store| store.create_company("Tried"))
+            .unwrap();
+        assert!(names(&store).is_empty());
+        // A part that fails takes only itself along.
+        store
+            .as_one(true, |store| {
+                store.create_company("Kept")?;
+                assert!(store.create_company("Kept").is_err());
+                store.create_company("Also kept")
+            })
+            .unwrap();
+        assert_eq!(names(&store), ["Also kept", "Kept"]);
+        let failed: Result<()> = store.as_one(true, |store| {
+            store.create_company("Lost")?;
+            Err(Error::Validation("Stop".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(names(&store).len(), 2);
     }
 
     #[test]

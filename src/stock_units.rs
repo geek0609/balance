@@ -1,4 +1,5 @@
 //! Compound unit definitions and exact conversion to stock quantities.
+use crate::sharing::Cached as _;
 use crate::{
     inventory::{parse_quantity, InvoiceRateBasis},
     required, Error, Result, Store,
@@ -52,7 +53,7 @@ pub(crate) fn insert_compound(
     factor: Decimal,
 ) -> Result<i64> {
     let symbol = required(symbol, "Unit symbol")?;
-    let primary_is_simple: bool = conn.query_row(
+    let primary_is_simple: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_units u WHERE u.id = ?1 AND u.company_id = ?2
          AND NOT EXISTS(SELECT 1 FROM stock_unit_compounds c WHERE c.unit_id = u.id))",
         params![primary, company],
@@ -61,19 +62,19 @@ pub(crate) fn insert_compound(
     if primary == tail || !primary_is_simple || factor <= Decimal::ZERO {
         return Err(Error::Validation("Invalid compound unit components".into()));
     }
-    let (storage, precision): (i64, u8) = conn.query_row(
+    let (storage, precision): (i64, u8) = conn.read_row(
         "SELECT COALESCE(c.stock_unit_id, u.id), u.decimal_places FROM stock_units u
          LEFT JOIN stock_unit_compounds c ON c.unit_id = u.id
          WHERE u.id = ?1 AND u.company_id = ?2",
         params![tail, company],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?3, ?4)",
         params![company, symbol, formal_name.trim(), precision],
     )?;
     let unit = conn.last_insert_rowid();
-    conn.execute(
+    conn.change(
         "INSERT INTO stock_unit_compounds(unit_id, primary_unit_id, tail_unit_id, stock_unit_id, factor)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![unit, primary, tail, storage, factor.to_string()],

@@ -1,5 +1,6 @@
 //! Fixed monthly journal schedules with explicitly posted or skipped occurrences.
 
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, insert_voucher_draft, opening, parse_date, party_posting_flags,
     read_voucher_postings, required, validate_voucher, Error, Posting, Result, Store, VoucherDraft,
@@ -114,7 +115,7 @@ fn journal_lines(
 }
 
 pub(crate) fn contains_voucher(conn: &Connection, company: i64, voucher: i64) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(
             SELECT 1 FROM recurring_journal_occurrences o
             JOIN recurring_journals j ON j.id = o.journal_id
@@ -171,7 +172,7 @@ impl Store {
         check_ledgers(&tx, company, draft.postings)?;
         opening::check_no_control_postings(&tx, company, draft.postings)?;
         let flags = party_posting_flags(draft.postings.len(), draft.party_lines)?;
-        let duplicate: bool = tx.query_row(
+        let duplicate: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM recurring_journals
                            WHERE company_id = ?1 AND name = ?2 AND closed_at IS NULL)",
             params![company, name],
@@ -183,7 +184,7 @@ impl Store {
             ));
         }
 
-        tx.execute(
+        tx.change(
             "INSERT INTO recurring_journals(company_id, name, first_date, narration)
              VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -318,7 +319,7 @@ impl Store {
         } else {
             None
         };
-        tx.execute(
+        tx.change(
             "INSERT INTO recurring_journal_occurrences(journal_id, month_number, date, voucher_id, skip_reason)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, journal.next_month, date_text, voucher_id, skip_reason],
@@ -334,7 +335,7 @@ impl Store {
         reason: &str,
     ) -> Result<()> {
         let reason = required(reason, "Close reason")?;
-        let changed = self.conn.execute(
+        let changed = self.conn.change(
             "UPDATE recurring_journals SET closed_at = CURRENT_TIMESTAMP, close_reason = ?1
              WHERE company_id = ?2 AND id = ?3 AND closed_at IS NULL",
             params![reason, company, journal],

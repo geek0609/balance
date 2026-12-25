@@ -1,5 +1,6 @@
 //! What the provident fund, state insurance, the bank and the income tax office
 //! need to know about salaries.
+use crate::sharing::Cached as _;
 use crate::{
     parse_date,
     payroll::{PayHeadKind, PayrollAccrual},
@@ -59,7 +60,7 @@ pub(crate) fn migrate_declarations(conn: &Connection) -> Result<()> {
 
 /// Salary paid before these books started, or by another employer.
 pub(crate) fn migrate_earlier(conn: &Connection) -> Result<()> {
-    let known: bool = conn.query_row(
+    let known: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('salary_lines') WHERE name = 'less')",
         [],
         |r| r.get(0),
@@ -320,7 +321,7 @@ impl Store {
                 "An IFSC has 11 characters, the fifth a zero".into(),
             ));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO employee_details(employee_id, company_id, uan, esi_number, pan, account_number, ifsc)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(employee_id) DO UPDATE SET uan = excluded.uan, esi_number = excluded.esi_number,
@@ -340,7 +341,7 @@ impl Store {
             .ok_or_else(|| Error::Validation("There is no such pay head".into()))?;
         let Some(used) = used else {
             self.conn
-                .execute("DELETE FROM pay_head_uses WHERE head_id = ?1", [head])?;
+                .change("DELETE FROM pay_head_uses WHERE head_id = ?1", [head])?;
             return Ok(());
         };
         if kind != used.kind() {
@@ -349,7 +350,7 @@ impl Store {
                 used.kind().label()
             )));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO pay_head_uses(head_id, company_id, use) VALUES (?1, ?2, ?3)
              ON CONFLICT(head_id) DO UPDATE SET use = excluded.use",
             params![head, company, used.name()],
@@ -426,7 +427,7 @@ impl Store {
             let days = i64::from(last.day()) * 100;
             let (paid_days, of_days) = self
                 .conn
-                .query_row(
+                .read_row(
                     "SELECT paid_days, of_days FROM attendance WHERE employee_id = ?1 AND month = ?2",
                     params![salary.employee_id, month],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -637,7 +638,7 @@ impl Store {
         let start = format!("{april}-04-01");
         let earlier: Option<(i64, i64)> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT salary, tax FROM earlier_salaries WHERE employee_id = ?1 AND year = ?2",
                 params![employee, april],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -735,7 +736,7 @@ impl Store {
         let uses = self.head_uses(company)?;
         let earlier: Option<(i64, i64)> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT salary, tax FROM earlier_salaries WHERE employee_id = ?1 AND year = ?2",
                 params![employee, year],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -891,7 +892,7 @@ impl Store {
                 "Exempt allowances and deductions count only under the old regime".into(),
             ));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO tax_declarations(company_id, employee_id, year, old_regime, exempt, deductions, other_income, age)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(employee_id, year) DO UPDATE SET old_regime = excluded.old_regime, exempt = excluded.exempt,
@@ -919,7 +920,7 @@ impl Store {
                 "Give the salary and the tax deducted from it".into(),
             ));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO earlier_salaries(company_id, employee_id, year, salary, tax) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(employee_id, year) DO UPDATE SET salary = excluded.salary, tax = excluded.tax",
             params![company, employee, year, salary, tax],

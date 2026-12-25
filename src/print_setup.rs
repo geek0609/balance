@@ -1,5 +1,6 @@
 //! What a company adds to the documents it prints: a logo, a signature, terms
 //! and a UPI code to pay by.
+use crate::sharing::Cached as _;
 use crate::{gst::qr_svg, tables::escape, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fmt::Write;
@@ -22,7 +23,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 
 /// The bank account that invoices ask to be paid into.
 pub(crate) fn migrate_bank(conn: &Connection) -> Result<()> {
-    let there: bool = conn.query_row(
+    let there: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('print_setups') WHERE name = 'bank_id')",
         [],
         |r| r.get(0),
@@ -224,7 +225,7 @@ impl Store {
             return Err(Error::Validation("Print 1, 2 or 3 copies".into()));
         }
         if let Some(bank) = setup.bank {
-            let ours: bool = self.conn.query_row(
+            let ours: bool = self.conn.read_row(
                 &format!(
                     "{} SELECT EXISTS(SELECT 1 FROM ledgers WHERE company_id = ?1 AND id = ?2
                        AND group_id IN (SELECT id FROM bank))",
@@ -239,7 +240,7 @@ impl Store {
                 ));
             }
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO print_setups(company_id, logo, signature, terms, upi, copies, bank_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(company_id) DO UPDATE SET logo = excluded.logo, signature = excluded.signature,

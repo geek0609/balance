@@ -197,7 +197,7 @@ pub(super) fn parse(node: Node<'_, '_>, metadata: SourceMetadata) -> Result<Impo
 }
 
 pub(super) fn write(conn: &Connection, company: i64, record: &ImportedCancelled) -> Result<()> {
-    let inserted = conn.execute(
+    let inserted = conn.change(
         "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT DO NOTHING",
@@ -255,7 +255,7 @@ impl ImportedOptional {
     }
 
     pub(super) fn duplicate(&self, conn: &Connection, company: i64) -> Result<bool> {
-        Ok(self.unkeyed() && conn.query_row(
+        Ok(self.unkeyed() && conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM optional_vouchers WHERE company_id = ?1 AND has_source_id = 0 AND payload = ?2)",
             params![company, self.payload],
             |row| row.get::<_, bool>(0),
@@ -269,7 +269,7 @@ impl ImportedOptional {
             ));
         }
         let header = &self.header;
-        conn.execute(
+        conn.change(
             "INSERT INTO optional_vouchers(company_id, date, voucher_type, reference, party, narration, payload, has_source_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![company, header.date, header.voucher_type, header.reference, header.party, header.narration, self.payload, !self.unkeyed()],
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].reference, "J-1");
         assert_eq!(cancelled[0].narration, "Duplicate entry");
-        let key: String = store.conn.query_row(
+        let key: String = store.conn.read_row(
             "SELECT voucher_key FROM imported_record_metadata WHERE company_id = ?1 AND kind = ?2 AND voucher_key != ''",
             params![company, KIND],
             |row| row.get(0),

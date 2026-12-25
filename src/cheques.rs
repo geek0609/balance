@@ -1,4 +1,5 @@
 //! Cheque details of bank payments, and printing them on bank cheque leaves.
+use crate::sharing::Cached as _;
 use crate::{
     banking::BANKS,
     details::{add_bank_instrument, BankInstrument},
@@ -24,7 +25,7 @@ impl Store {
         let number = required(&cheque.number, "Cheque or transfer number")?;
         let found: Option<(i64, i64, String)> = self
             .conn
-            .query_row(
+            .read_row(
                 &format!(
                     "{BANKS} SELECT p.ledger_id, p.amount, v.date FROM postings p
                      JOIN vouchers v ON v.id = p.voucher_id JOIN ledgers l ON l.id = p.ledger_id
@@ -46,7 +47,7 @@ impl Store {
         };
         let payee = match &cheque.payee {
             Some(payee) => payee.trim().to_owned(),
-            None => self.conn.query_row(
+            None => self.conn.read_row(
                 "SELECT l.name FROM postings p JOIN ledgers l ON l.id = p.ledger_id
                  WHERE p.voucher_id = ?1 AND p.ledger_id != ?2 ORDER BY p.is_party DESC, ABS(p.amount) DESC LIMIT 1",
                 params![voucher, ledger_id],
@@ -54,11 +55,11 @@ impl Store {
             ).optional()?.unwrap_or_default(),
         };
         let tx = self.conn.transaction()?;
-        tx.execute(
+        tx.change(
             "DELETE FROM bank_instruments WHERE company_id = ?1 AND voucher_id = ?2 AND ledger_id = ?3",
             params![company, voucher, ledger_id],
         )?;
-        let used: bool = tx.query_row(
+        let used: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM bank_instruments b WHERE b.company_id = ?1 AND b.ledger_id = ?2 AND b.instrument_number = ?3
                 AND b.transaction_type = ?4 AND b.amount < 0 AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = b.voucher_id))",
             params![company, ledger_id, number, cheque.mode],
@@ -160,7 +161,7 @@ impl Store {
     ) -> Result<String> {
         let found: Option<(i64, String, String)> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT b.amount, COALESCE(NULLIF(b.instrument_date, ''), v.date), b.payee
                  FROM bank_instruments b JOIN vouchers v ON v.id = b.voucher_id
                  WHERE b.company_id = ?1 AND b.voucher_id = ?2 AND b.amount < 0

@@ -2,6 +2,7 @@
 //!
 //! Money columns that can hold either side are positive for debit and
 //! negative for credit.
+use crate::sharing::Cached as _;
 use crate::{
     actual_cost::StockWorth,
     parse_date, required,
@@ -106,7 +107,7 @@ fn following(references: &[String]) -> String {
 pub(crate) fn year_of(conn: &rusqlite::Connection, company: i64, date: &str) -> Result<Period> {
     use rusqlite::OptionalExtension;
     let starts: Option<Option<String>> = conn
-        .query_row(
+        .read_row(
             "SELECT financial_year_start FROM company_profiles WHERE company_id = ?1",
             [company],
             |r| r.get(0),
@@ -371,7 +372,7 @@ impl Store {
     fn opening_control(&self, company: i64) -> Result<Option<i64>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT opening_difference_ledger_id FROM company_controls WHERE company_id = ?1",
                 [company],
                 |r| r.get(0),
@@ -506,7 +507,7 @@ impl Store {
 
     /// Value of stock entered as opening stock, which has no ledger posting.
     fn opening_stock_entered(&self, company: i64, through: &str) -> Result<i128> {
-        let value: i64 = self.conn.query_row(
+        let value: i64 = self.conn.read_row(
             "SELECT COALESCE(SUM((SELECT c.amount FROM stock_receipt_costs c
                     WHERE c.adjustment_id = a.id ORDER BY c.id DESC LIMIT 1)), 0)
              FROM stock_adjustments a
@@ -1688,10 +1689,10 @@ impl Store {
         // Monthly journals and types with their own prefix are numbered apart.
         let mut statement = self.conn.prepare_cached(
             "SELECT v.reference FROM vouchers v
-             LEFT JOIN voucher_details d ON d.voucher_id = v.id
-             LEFT JOIN voucher_types t ON t.id = d.voucher_type_id
              WHERE v.company_id = ?1 AND v.kind = ?2 AND v.date BETWEEN ?3 AND ?4
-               AND v.reference NOT GLOB 'MJ-[0-9]*' AND COALESCE(t.prefix || t.suffix, '') = ''",
+               AND v.reference NOT GLOB 'MJ-[0-9]*'
+               AND v.id NOT IN (SELECT voucher_id FROM voucher_details WHERE voucher_type_id IN
+                   (SELECT id FROM voucher_types WHERE prefix || suffix != ''))",
         )?;
         let mut rows = statement
             .query_map(params![company, kind.as_str(), year.from, year.to], |r| {

@@ -1,4 +1,5 @@
 //! Non-posting voucher history.
+use crate::sharing::Cached as _;
 use crate::{parse_date, Error, Result, Store, VoucherKind};
 use rusqlite::OptionalExtension;
 
@@ -81,7 +82,7 @@ impl Store {
     pub fn optional_voucher_xml(&self, company_id: i64, id: i64) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT payload FROM optional_vouchers WHERE company_id = ?1 AND id = ?2",
                 rusqlite::params![company_id, id],
                 |row| row.get(0),

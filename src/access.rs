@@ -4,6 +4,7 @@
 //! can go around them. Someone with the database file and another program can,
 //! which is what the seals on the audit log are for: each entry's seal covers
 //! the one before it, so an altered or removed entry breaks the chain.
+use crate::sharing::Cached as _;
 use crate::{
     format_amount, parse_date, required,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
@@ -178,7 +179,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             BEGIN SELECT RAISE(ABORT, 'The audit log cannot be changed'); END;",
     )?;
     let started: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM audit_log)", [], |r| r.get(0))?;
+        conn.read_row("SELECT EXISTS(SELECT 1 FROM audit_log)", [], |r| r.get(0))?;
     if !started {
         conn.execute_batch(&entry(
             "'Started'",
@@ -493,7 +494,7 @@ impl Store {
     pub fn has_users(&self) -> Result<bool> {
         Ok(self
             .conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?)
+            .read_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?)
     }
 
     pub fn signed_in(&self) -> Option<User> {
@@ -512,7 +513,7 @@ impl Store {
         let outcome = (|| {
             let found = self
                 .conn
-                .query_row(
+                .read_row(
                     "SELECT id, name, role, active, password_hash, failures,
                             CAST(strftime('%s', 'now') AS INTEGER) - failed_at
                      FROM users WHERE name = ?1",
@@ -545,7 +546,7 @@ impl Store {
                 ));
             }
             if !password_fits(password, &hash) || !user.active {
-                self.conn.execute(
+                self.conn.change(
                     "UPDATE users SET failures = failures + 1, failed_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = ?1",
                     [user.id],
                 )?;
@@ -553,7 +554,7 @@ impl Store {
             }
             if failures > 0 {
                 self.conn
-                    .execute("UPDATE users SET failures = 0 WHERE id = ?1", [user.id])?;
+                    .change("UPDATE users SET failures = 0 WHERE id = ?1", [user.id])?;
             }
             user.role = Role::parse(&role)?;
             Ok(user)
@@ -569,7 +570,7 @@ impl Store {
     pub(crate) fn password_mark(&self, id: i64) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT password_hash FROM users WHERE id = ?1 AND active = 1",
                 [id],
                 |r| r.get::<_, String>(0),
@@ -595,6 +596,14 @@ impl Store {
             self.session.set(Some(user));
             self.guard();
         }
+    }
+
+    /// Go back to an earlier session after the work in this one was undone.
+    pub(crate) fn return_to(&mut self, user: Option<User>) {
+        if self.signed_in().is_some() && user.is_none() {
+            self.unguard();
+        }
+        self.session.set(user);
     }
 
     pub fn users(&self) -> Result<Vec<User>> {
@@ -628,7 +637,7 @@ impl Store {
             return Err(Error::Validation("The first user must be an owner".into()));
         }
         let hash = hash_password(password)?;
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO users(name, password_hash, role) VALUES (?1, ?2, ?3)",
             params![name, hash, role.as_str()],
         )?;
@@ -657,11 +666,11 @@ impl Store {
 
     fn change_user(&mut self, id: i64, role: Role, active: bool) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let changed = tx.execute(
+        let changed = tx.change(
             "UPDATE users SET role = ?1, active = ?2 WHERE id = ?3",
             params![role.as_str(), active, id],
         )?;
-        let owners: i64 = tx.query_row(
+        let owners: i64 = tx.read_row(
             "SELECT COUNT(*) FROM users WHERE role = 'Owner' AND active = 1",
             [],
             |r| r.get(0),
@@ -692,7 +701,7 @@ impl Store {
         }
         let hash = hash_password(password)?;
         self.unguard();
-        let result = self.conn.execute(
+        let result = self.conn.change(
             "UPDATE users SET password_hash = ?1, failures = 0 WHERE id = ?2",
             params![hash, id],
         );
@@ -1002,7 +1011,7 @@ mod tests {
         assert!(count > 6);
         assert!(store
             .conn
-            .execute("DELETE FROM audit_log WHERE id = 3", [])
+            .change("DELETE FROM audit_log WHERE id = 3", [])
             .is_err());
         // Someone with another program can remove the triggers, but not hide it.
         store.unguard();
@@ -1012,7 +1021,7 @@ mod tests {
             .unwrap();
         store
             .conn
-            .execute("UPDATE audit_log SET user = 'Someone' WHERE id = 3", [])
+            .change("UPDATE audit_log SET user = 'Someone' WHERE id = 3", [])
             .unwrap();
         assert!(store
             .verify_audit()

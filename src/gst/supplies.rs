@@ -4,6 +4,7 @@ use super::{
     registrations::MAIN,
     spread_tax, write_lines, GstLine, TaxTotals,
 };
+use crate::sharing::Cached as _;
 use crate::{
     details::{write_voucher_details, VoucherDetails},
     inventory::{self, InvoiceAdjustment, InvoiceDraft, StockInvoicePosting},
@@ -100,7 +101,7 @@ struct Party {
 impl Store {
     fn gst_party(&self, company: i64, ledger: i64) -> Result<Party> {
         let profile = self.ledger_profile(company, ledger)?;
-        let name = self.conn.query_row(
+        let name = self.conn.read_row(
             "SELECT name FROM ledgers WHERE id = ?1 AND company_id = ?2",
             params![ledger, company],
             |r| r.get(0),
@@ -152,7 +153,7 @@ impl Store {
         draft: &InvoiceDraft,
         choices: Option<&GstChoices>,
     ) -> Result<()> {
-        let voucher: i64 = self.conn.query_row(
+        let voucher: i64 = self.conn.read_row(
             "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
             params![invoice, company],
             |r| r.get(0),
@@ -178,7 +179,7 @@ impl Store {
         choices: Option<&GstChoices>,
     ) -> Result<()> {
         let Some(choices) = choices else {
-            let voucher: i64 = self.conn.query_row(
+            let voucher: i64 = self.conn.read_row(
                 "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
                 params![invoice, company],
                 |r| r.get(0),
@@ -194,7 +195,7 @@ impl Store {
             return Ok(());
         };
         let mut taxed = self.apply_gst(company, draft, choices)?;
-        let voucher: i64 = self.conn.query_row(
+        let voucher: i64 = self.conn.read_row(
             "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
             params![invoice, company],
             |r| r.get(0),
@@ -216,7 +217,7 @@ impl Store {
     /// Keep the return details of an invoice made from an order or a note.
     pub fn record_gst(&mut self, company: i64, invoice: i64, taxed: &TaxedInvoice) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let voucher = tx.query_row(
+        let voucher = tx.read_row(
             "SELECT voucher_id FROM invoices WHERE id = ?1 AND company_id = ?2",
             params![invoice, company],
             |r| r.get(0),
@@ -524,7 +525,7 @@ impl Store {
             let home = homes.get(&registered_as).copied().flatten();
             let original_kind: String =
                 self.conn
-                    .query_row("SELECT kind FROM vouchers WHERE id = ?1", [source], |r| {
+                    .read_row("SELECT kind FROM vouchers WHERE id = ?1", [source], |r| {
                         r.get(0)
                     })?;
             let kind = VoucherKind::parse(&original_kind)?;
@@ -571,7 +572,7 @@ impl Store {
                 sign = -sign;
             }
             let party_ledger = match f.invoice.as_ref().map(|i| i.0).or(f.linked) {
-                Some(invoice) => Some(self.conn.query_row(
+                Some(invoice) => Some(self.conn.read_row(
                     "SELECT party_ledger_id FROM invoices WHERE id = ?1",
                     [invoice],
                     |r| r.get::<_, i64>(0),
@@ -645,7 +646,7 @@ impl Store {
             if let Some(invoice) = f.linked {
                 let original = self
                     .conn
-                    .query_row(
+                    .read_row(
                         "SELECT v.id, v.reference, v.date, COALESCE((SELECT ABS(SUM(p.amount)) FROM postings p
                             WHERE p.voucher_id = v.id AND p.ledger_id = i.party_ledger_id), 0)
                          FROM invoices i JOIN vouchers v ON v.id = i.voucher_id WHERE i.id = ?1",
@@ -704,7 +705,7 @@ impl Store {
                     let invoice = match f.undoes {
                         Some(_) => self
                             .conn
-                            .query_row(
+                            .read_row(
                                 "SELECT id FROM invoices WHERE voucher_id = ?1",
                                 [source],
                                 |r| r.get(0),
@@ -807,7 +808,7 @@ impl Store {
         }
         let mut lines = Vec::new();
         if let Some(invoice) = invoice.or(credited.map(|(_, invoice)| invoice)) {
-            let trade: i64 = self.conn.query_row(
+            let trade: i64 = self.conn.read_row(
                 "SELECT trade_ledger_id FROM invoices WHERE id = ?1",
                 [invoice],
                 |r| r.get(0),

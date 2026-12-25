@@ -1,6 +1,7 @@
 //! Carry receivable and payable bills into new books with their original dates.
 
 use crate::inventory::{check_invoice_references, ledger_category, write_postings, InvoiceKind};
+use crate::sharing::Cached as _;
 use crate::{
     check_ledgers, opening, parse_date, required, validate_voucher, Category, Error, Posting,
     Result, Store, VoucherKind,
@@ -50,7 +51,7 @@ pub(crate) fn for_invoice(
     invoice: i64,
 ) -> Result<Option<OpeningBill>> {
     Ok(conn
-        .query_row(
+        .read_row(
             "SELECT b.original_date, b.amount FROM opening_bills b
          JOIN invoices i ON i.id = b.invoice_id
          WHERE i.company_id = ?1 AND i.id = ?2",
@@ -117,7 +118,7 @@ fn check_opening_bill_date(
     ledger: i64,
     date: NaiveDate,
 ) -> Result<()> {
-    let balance: Option<(String, bool)> = conn.query_row(
+    let balance: Option<(String, bool)> = conn.read_row(
         "SELECT date, on_account FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2",
         params![company, ledger],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -174,7 +175,7 @@ pub(crate) fn clearing_postings(
     kind: InvoiceKind,
     bill: &OpeningBill,
 ) -> Result<[Posting; 2]> {
-    let party = conn.query_row(
+    let party = conn.read_row(
         "SELECT party_ledger_id FROM invoices WHERE id = ?1 AND company_id = ?2",
         params![invoice, company],
         |row| row.get(0),
@@ -257,7 +258,7 @@ pub(crate) fn insert_opening_bill(
     validate_voucher(&date, &postings)?;
     check_ledgers(conn, company, &postings)?;
 
-    conn.execute(
+    conn.change(
         "INSERT INTO vouchers(company_id, kind, reference, date, narration)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -270,14 +271,14 @@ pub(crate) fn insert_opening_bill(
     )?;
     let voucher = conn.last_insert_rowid();
     write_postings(conn, voucher, &postings)?;
-    conn.execute(
+    conn.change(
         "INSERT INTO invoices(company_id, voucher_id, kind, party_ledger_id, trade_ledger_id, tax_amount, due_date, credit_days)
          VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
         params![company, voucher, draft.kind.as_str(), draft.party_ledger_id, control,
             due.map(|d| d.to_string()), draft.credit_days],
     )?;
     let invoice = conn.last_insert_rowid();
-    conn.execute(
+    conn.change(
         "INSERT INTO opening_bills(invoice_id, original_date, amount) VALUES (?1, ?2, ?3)",
         params![invoice, original.to_string(), draft.amount],
     )?;

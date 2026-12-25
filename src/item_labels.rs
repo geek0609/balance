@@ -1,4 +1,5 @@
 //! Stock categories and barcodes: other ways to sort and find items.
+use crate::sharing::Cached as _;
 use crate::{
     reports::Period,
     required,
@@ -39,7 +40,7 @@ impl Store {
     pub fn set_item_category(&mut self, company: i64, item: i64, category: &str) -> Result<()> {
         self.has_item(company, item)?;
         if category.trim().is_empty() {
-            self.conn.execute(
+            self.conn.change(
                 "DELETE FROM stock_item_categories WHERE item_id = ?1",
                 [item],
             )?;
@@ -48,13 +49,13 @@ impl Store {
         // Keep the spelling a category already has.
         let known: Option<String> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT category FROM stock_item_categories WHERE company_id = ?1 AND category = ?2 LIMIT 1",
                 params![company, category.trim()],
                 |r| r.get(0),
             )
             .optional()?;
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO stock_item_categories(item_id, company_id, category) VALUES (?1, ?2, ?3)
              ON CONFLICT(item_id) DO UPDATE SET category = excluded.category",
             params![item, company, known.as_deref().unwrap_or(category.trim())],
@@ -84,7 +85,7 @@ impl Store {
                 "The barcode {code} belongs to another item"
             )));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO stock_item_codes(company_id, item_id, code) VALUES (?1, ?2, ?3)",
             params![company, item, code],
         )?;
@@ -92,7 +93,7 @@ impl Store {
     }
 
     pub fn remove_item_code(&mut self, company: i64, code: &str) -> Result<()> {
-        let removed = self.conn.execute(
+        let removed = self.conn.change(
             "DELETE FROM stock_item_codes WHERE company_id = ?1 AND code = ?2",
             params![company, code.trim()],
         )?;
@@ -116,7 +117,7 @@ impl Store {
     }
 
     fn has_item(&self, company: i64, item: i64) -> Result<()> {
-        let known: bool = self.conn.query_row(
+        let known: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM stock_items WHERE company_id = ?1 AND id = ?2)",
             params![company, item],
             |r| r.get(0),

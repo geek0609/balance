@@ -1,5 +1,6 @@
 //! Tax components and reporting for invoices and their reversals.
 use crate::inventory::{ledger_category, InvoiceDraft, InvoiceKind};
+use crate::sharing::Cached as _;
 use crate::{parse_date, Category, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection};
@@ -31,13 +32,13 @@ pub(crate) fn migrate_source_rates(conn: &Connection) -> Result<()> {
         "invoice_additional_taxes",
         "invoice_revision_additional_taxes",
     ] {
-        let present: bool = conn.query_row(
+        let present: bool = conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'source_rates')",
             [table],
             |row| row.get(0),
         )?;
         if !present {
-            conn.execute(
+            conn.change(
                 &format!("ALTER TABLE {table} ADD COLUMN source_rates TEXT NOT NULL DEFAULT ''"),
                 [],
             )?;
@@ -142,7 +143,7 @@ pub(crate) fn write_additional(
             .map(Decimal::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        conn.execute(
+        conn.change(
             "INSERT INTO invoice_additional_taxes(invoice_id, ledger_id, amount, source_rates)
              VALUES (?1, ?2, ?3, ?4)",
             params![invoice, tax.ledger_id, tax.amount, rates],

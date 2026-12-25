@@ -1,4 +1,5 @@
 //! Bill allocations on financial notes with their own ledger postings.
+use crate::sharing::Cached as _;
 use crate::{params, Connection, Result, Store};
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
@@ -59,7 +60,7 @@ pub(crate) fn history(
 }
 
 pub(crate) fn is_bill_note(conn: &Connection, company: i64, voucher: i64) -> Result<bool> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM vouchers v WHERE v.id = ?1 AND v.company_id = ?2
          AND (EXISTS(SELECT 1 FROM bill_note_allocations a WHERE a.voucher_id = v.id)
            OR EXISTS(SELECT 1 FROM bill_note_credits c WHERE c.voucher_id = v.id)))",

@@ -5,6 +5,7 @@ use crate::inventory::{
     insert_invoice_on_connection, ledger_category, line_amount, InvoiceDraft, InvoiceKind,
 };
 use crate::orders::{FulfilmentChange, OrderAllocation};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Category, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -786,7 +787,7 @@ pub(crate) fn write_stock_note(
             assignments[index] = lots;
         }
     }
-    let inserted = conn.execute(
+    let inserted = conn.change(
         "INSERT INTO stock_notes(company_id, kind, party_ledger_id, order_id, reference,
              reference_key, date, narration)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -831,14 +832,14 @@ pub(crate) fn write_stock_note(
             stock_direction(draft.kind),
             &reason,
         )?;
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_note_lines(note_id, item_id, location_id, batch_id, quantity, unit_price, adjustment_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![note, line.item_id, line.location_id, line.batch_id, line.quantity, line.unit_price, movement],
         )?;
         if let Some(source) = source {
             let note_line = conn.last_insert_rowid();
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_note_order_allocations(note_line_id, order_id, expected_on)
                  VALUES (?1, ?2, ?3)",
                 params![note_line, source.order_id, source.expected_on],
@@ -848,7 +849,7 @@ pub(crate) fn write_stock_note(
                 crate::order_lots::Source::NoteLine(note_line),
                 &assignments[index],
             )?;
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_note_trade_defaults(note_line_id, ledger_id)
                  SELECT ?1, trade.ledger_id FROM order_lines l
                  JOIN order_line_trade_defaults trade ON trade.order_line_id = l.id
@@ -985,12 +986,12 @@ impl Store {
                 -stock_direction(note.kind),
                 &movement_reason,
             )?;
-            tx.execute(
+            tx.change(
                 "UPDATE stock_note_lines SET reversal_adjustment_id = ?1 WHERE id = ?2",
                 params![movement, line.id],
             )?;
         }
-        tx.execute(
+        tx.change(
             "UPDATE stock_notes SET reversed_on = ?1, reversal_reason = ?2 WHERE id = ?3",
             params![date.to_string(), reason, id],
         )?;
@@ -1111,7 +1112,7 @@ fn bill_stock_notes(
 
     let (invoice, _) = insert_invoice_on_connection(conn, company, draft)?;
     for id in note_ids {
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_note_invoices(invoice_id, note_id) VALUES (?1, ?2)",
             params![invoice, id],
         )?;
@@ -1125,12 +1126,12 @@ fn bill_stock_notes(
         return Err(invalid_spans());
     }
     for (invoice_line, (note_line, spans)) in invoice_lines.into_iter().zip(plan) {
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_note_invoice_lines(invoice_line_id, note_line_id) VALUES (?1, ?2)",
             params![invoice_line, note_line],
         )?;
         for span in spans {
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_note_invoice_spans(invoice_line_id, start_quantity, quantity) VALUES (?1, ?2, ?3)",
                 params![invoice_line, span.start, span.end - span.start],
             )?;

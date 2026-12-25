@@ -1,4 +1,5 @@
 //! Goods and services tax: rates, returns, e-invoice and e-way bill data.
+use crate::sharing::Cached as _;
 use crate::Result;
 use rusqlite::{params, Connection};
 
@@ -170,7 +171,7 @@ pub(crate) fn write_lines(
     voucher: i64,
     lines: &[GstLine],
 ) -> Result<()> {
-    conn.execute("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher])?;
+    conn.change("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher])?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO gst_lines(company_id, voucher_id, description, hsn, supply_type, quantity, unit, taxable, taxability, rate, cgst, sgst, igst, cess)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",

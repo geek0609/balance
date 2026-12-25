@@ -1,4 +1,5 @@
 //! Optional contact details attached to company ledgers.
+use crate::sharing::Cached as _;
 use crate::{Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -38,7 +39,7 @@ fn profile_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<
     })
 }
 fn profile_in(conn: &Connection, company_id: i64, ledger_id: i64) -> Result<Option<LedgerProfile>> {
-    Ok(conn.query_row("SELECT mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type FROM ledger_profiles WHERE company_id = ?1 AND ledger_id = ?2", params![company_id, ledger_id], |r| profile_from_row(r, 0)).optional()?)
+    Ok(conn.read_row("SELECT mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type FROM ledger_profiles WHERE company_id = ?1 AND ledger_id = ?2", params![company_id, ledger_id], |r| profile_from_row(r, 0)).optional()?)
 }
 pub(crate) fn insert_new_profile(
     conn: &Connection,
@@ -49,12 +50,12 @@ pub(crate) fn insert_new_profile(
     if *profile == LedgerProfile::default() {
         return Ok(());
     }
-    conn.execute("INSERT INTO ledger_profiles(ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", params![ledger_id, company_id, profile.mailing_name, profile.address, profile.postal_code, profile.country, profile.region, profile.email, profile.email_cc, profile.phone, profile.mobile, profile.tax_id, profile.tax_registration_type])?;
+    conn.change("INSERT INTO ledger_profiles(ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", params![ledger_id, company_id, profile.mailing_name, profile.address, profile.postal_code, profile.country, profile.region, profile.email, profile.email_cc, profile.phone, profile.mobile, profile.tax_id, profile.tax_registration_type])?;
     Ok(())
 }
 impl Store {
     pub fn ledger_profile(&self, company_id: i64, ledger_id: i64) -> Result<LedgerProfile> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE company_id = ?1 AND id = ?2)",
             params![company_id, ledger_id],
             |r| r.get(0),
@@ -73,7 +74,7 @@ impl Store {
         profile: &LedgerProfile,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let exists: bool = tx.query_row(
+        let exists: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM ledgers WHERE company_id = ?1 AND id = ?2)",
             params![company_id, ledger_id],
             |r| r.get(0),
@@ -88,9 +89,9 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            tx.execute("INSERT INTO ledger_profile_revisions(ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type) SELECT ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type FROM ledger_profiles WHERE company_id = ?1 AND ledger_id = ?2", params![company_id, ledger_id])?;
+            tx.change("INSERT INTO ledger_profile_revisions(ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type) SELECT ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type FROM ledger_profiles WHERE company_id = ?1 AND ledger_id = ?2", params![company_id, ledger_id])?;
         }
-        tx.execute("INSERT INTO ledger_profiles(ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(ledger_id) DO UPDATE SET mailing_name=excluded.mailing_name, address=excluded.address, postal_code=excluded.postal_code, country=excluded.country, region=excluded.region, email=excluded.email, email_cc=excluded.email_cc, phone=excluded.phone, mobile=excluded.mobile, tax_id=excluded.tax_id, tax_registration_type=excluded.tax_registration_type", params![ledger_id, company_id, profile.mailing_name, profile.address, profile.postal_code, profile.country, profile.region, profile.email, profile.email_cc, profile.phone, profile.mobile, profile.tax_id, profile.tax_registration_type])?;
+        tx.change("INSERT INTO ledger_profiles(ledger_id, company_id, mailing_name, address, postal_code, country, region, email, email_cc, phone, mobile, tax_id, tax_registration_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(ledger_id) DO UPDATE SET mailing_name=excluded.mailing_name, address=excluded.address, postal_code=excluded.postal_code, country=excluded.country, region=excluded.region, email=excluded.email, email_cc=excluded.email_cc, phone=excluded.phone, mobile=excluded.mobile, tax_id=excluded.tax_id, tax_registration_type=excluded.tax_registration_type", params![ledger_id, company_id, profile.mailing_name, profile.address, profile.postal_code, profile.country, profile.region, profile.email, profile.email_cc, profile.phone, profile.mobile, profile.tax_id, profile.tax_registration_type])?;
         tx.commit()?;
         Ok(())
     }

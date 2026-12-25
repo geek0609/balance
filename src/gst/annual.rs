@@ -1,5 +1,6 @@
 //! The annual return (GSTR-9), and what composition dealers pay and file (CMP-08, GSTR-4).
 use super::{supplies::Supply, Figures, GstLine, GstPayment, Paid, TaxTotals};
+use crate::sharing::Cached as _;
 use crate::{
     insert_voucher_draft, parse_date,
     reports::Period,
@@ -410,7 +411,7 @@ impl Store {
                 party_lines: &[],
             },
         )?;
-        tx.execute(
+        tx.change(
             "INSERT INTO gst_payments(company_id, voucher_id, from_date, to_date, challan) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, voucher, p.period.from, p.period.to, challan],
         )?;

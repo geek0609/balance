@@ -1,4 +1,5 @@
 //! Bills, contracts and other files kept with a voucher, inside the books.
+use crate::sharing::Cached as _;
 use crate::{
     tables::{ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
@@ -38,7 +39,7 @@ impl Store {
                 "Attach a file of up to 20 MB that is not empty".into(),
             ));
         }
-        let added = self.conn.execute(
+        let added = self.conn.change(
             "INSERT INTO attachments(company_id, voucher_id, name, size, content)
              SELECT company_id, id, ?3, ?4, ?5 FROM vouchers WHERE company_id = ?1 AND id = ?2",
             params![company, voucher, name, content.len() as i64, content],
@@ -52,7 +53,7 @@ impl Store {
     /// The name and content of an attached file.
     pub fn attached_file(&self, company: i64, id: i64) -> Result<(String, Vec<u8>)> {
         self.conn
-            .query_row(
+            .read_row(
                 "SELECT name, content FROM attachments WHERE company_id = ?1 AND id = ?2",
                 params![company, id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -63,7 +64,7 @@ impl Store {
 
     pub fn detach_file(&mut self, company: i64, id: i64) -> Result<()> {
         self.attached_file(company, id)?;
-        self.conn.execute(
+        self.conn.change(
             "DELETE FROM attachments WHERE company_id = ?1 AND id = ?2",
             params![company, id],
         )?;

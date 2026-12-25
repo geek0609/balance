@@ -1,4 +1,5 @@
 //! Standard cost schedules and management reports for stocks and item sales.
+use crate::sharing::Cached as _;
 use crate::{inventory::StockItem, parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -136,7 +137,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = tx.execute(
+        let inserted = tx.change(
             "INSERT INTO standard_stock_costs(company_id, item_id, date, unit_cost, reason)
              SELECT ?1, id, ?3, ?4, ?5 FROM stock_items WHERE company_id = ?1 AND id = ?2",
             params![company, item, date, unit_cost, reason],

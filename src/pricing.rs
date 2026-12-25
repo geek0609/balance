@@ -1,11 +1,12 @@
 //! Effective-dated, append-only stock price lists.
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub(crate) const TABLES: &[&str] = &["party_price_lists"];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    let levels: bool = conn.query_row(
+    let levels: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('stock_prices') WHERE name = 'discount')",
         [],
         |r| r.get(0),
@@ -64,7 +65,7 @@ pub struct StockPrice {
 
 impl Store {
     pub fn price_lists(&self, company: i64) -> Result<Vec<PriceList>> {
-        let exists: bool = self.conn.query_row(
+        let exists: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM companies WHERE id = ?1)",
             [company],
             |r| r.get(0),
@@ -97,7 +98,7 @@ impl Store {
                 "A price list with this name already exists".into(),
             ));
         }
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO price_lists(company_id, name) VALUES (?1, ?2)",
             params![company, name],
         )?;
@@ -144,13 +145,13 @@ impl Store {
             return Err(Error::Validation("Price cannot be negative".into()));
         }
         let tx = self.conn.transaction()?;
-        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM price_lists p JOIN stock_items i ON i.company_id = p.company_id WHERE p.id = ?1 AND i.id = ?2 AND p.company_id = ?3)", params![list, item, company], |r| r.get(0))?;
+        let valid: bool = tx.read_row("SELECT EXISTS(SELECT 1 FROM price_lists p JOIN stock_items i ON i.company_id = p.company_id WHERE p.id = ?1 AND i.id = ?2 AND p.company_id = ?3)", params![list, item, company], |r| r.get(0))?;
         if !valid {
             return Err(Error::Validation(
                 "Choose a price list and item in the selected company".into(),
             ));
         }
-        tx.execute("INSERT INTO stock_prices(company_id, price_list_id, item_id, effective_date, unit_price, reason, from_quantity, discount) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![company, list, item, date, price, reason, level.from_quantity, level.discount])?;
+        tx.change("INSERT INTO stock_prices(company_id, price_list_id, item_id, effective_date, unit_price, reason, from_quantity, discount) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![company, list, item, date, price, reason, level.from_quantity, level.discount])?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -178,13 +179,13 @@ impl Store {
         quantity: i64,
     ) -> Result<Option<PriceLevel>> {
         let date = parse_date(date)?.format("%Y-%m-%d").to_string();
-        let valid: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM price_lists p JOIN stock_items i ON i.company_id = p.company_id WHERE p.id = ?1 AND i.id = ?2 AND p.company_id = ?3)", params![list, item, company], |r| r.get(0))?;
+        let valid: bool = self.conn.read_row("SELECT EXISTS(SELECT 1 FROM price_lists p JOIN stock_items i ON i.company_id = p.company_id WHERE p.id = ?1 AND i.id = ?2 AND p.company_id = ?3)", params![list, item, company], |r| r.get(0))?;
         if !valid {
             return Err(Error::Validation(
                 "Choose a price list and item in the selected company".into(),
             ));
         }
-        Ok(self.conn.query_row("SELECT unit_price, from_quantity, discount FROM stock_prices WHERE company_id = ?1 AND price_list_id = ?2 AND item_id = ?3 AND effective_date <= ?4 AND from_quantity <= ?5 ORDER BY from_quantity DESC, effective_date DESC, id DESC LIMIT 1", params![company, list, item, date, quantity], |r| Ok(PriceLevel { unit_price: r.get(0)?, from_quantity: r.get(1)?, discount: r.get(2)? })).optional()?)
+        Ok(self.conn.read_row("SELECT unit_price, from_quantity, discount FROM stock_prices WHERE company_id = ?1 AND price_list_id = ?2 AND item_id = ?3 AND effective_date <= ?4 AND from_quantity <= ?5 ORDER BY from_quantity DESC, effective_date DESC, id DESC LIMIT 1", params![company, list, item, date, quantity], |r| Ok(PriceLevel { unit_price: r.get(0)?, from_quantity: r.get(1)?, discount: r.get(2)? })).optional()?)
     }
 
     /// The price list a customer or supplier buys or sells on.
@@ -205,13 +206,13 @@ impl Store {
         list: Option<i64>,
     ) -> Result<()> {
         let Some(list) = list else {
-            self.conn.execute(
+            self.conn.change(
                 "DELETE FROM party_price_lists WHERE company_id = ?1 AND ledger_id = ?2",
                 params![company, party],
             )?;
             return Ok(());
         };
-        let saved = self.conn.execute(
+        let saved = self.conn.change(
             "INSERT INTO party_price_lists(ledger_id, company_id, price_list_id)
              SELECT l.id, l.company_id, p.id FROM ledgers l JOIN price_lists p ON p.company_id = l.company_id
              WHERE l.company_id = ?1 AND l.id = ?2 AND p.id = ?3
@@ -266,7 +267,7 @@ impl Store {
     }
 
     pub fn stock_price_history(&self, company: i64, list: i64) -> Result<Vec<StockPrice>> {
-        let valid: bool = self.conn.query_row(
+        let valid: bool = self.conn.read_row(
             "SELECT EXISTS(SELECT 1 FROM price_lists WHERE company_id = ?1 AND id = ?2)",
             params![company, list],
             |r| r.get(0),

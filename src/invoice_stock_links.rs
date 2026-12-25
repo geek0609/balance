@@ -1,5 +1,6 @@
 //! Match separately recorded deliveries and receipts to items billed in advance.
 use crate::inventory::check_quantity_precision;
+use crate::sharing::Cached as _;
 use crate::stock_notes::{self, InvoiceQuantityShare, StockNote, StockNoteLine};
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
@@ -324,7 +325,7 @@ fn attach_spans(
 }
 
 fn check_link_date(conn: &Connection, allocation: i64, note_line: i64, date: &str) -> Result<()> {
-    let invalid: bool = conn.query_row(
+    let invalid: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM invoice_stock_link_history
          WHERE (invoice_allocation_id = ?1 OR note_line_id = ?2)
            AND (linked_on > ?3 OR released_on > ?3 OR note_reversed_on > ?3 OR invoice_reversed_on > ?3))",
@@ -344,7 +345,7 @@ pub(crate) fn check_invoice_reversal_date(
     invoice: i64,
     date: NaiveDate,
 ) -> Result<()> {
-    let invalid: bool = conn.query_row(
+    let invalid: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM invoice_stock_link_history WHERE invoice_id = ?1 AND COALESCE(released_on, linked_on) > ?2)",
         params![invoice, date.to_string()],
         |r| r.get(0),
@@ -358,7 +359,7 @@ pub(crate) fn check_invoice_reversal_date(
 }
 
 pub(crate) fn deferred_quantity(conn: &Connection, invoice_line: i64) -> Result<i64> {
-    Ok(conn.query_row(
+    Ok(conn.read_row(
         "SELECT COALESCE(SUM(billed_quantity), 0) FROM invoice_line_allocations
          WHERE line_id = ?1 AND quantity = 0",
         [invoice_line],
@@ -608,7 +609,7 @@ impl Store {
             ));
         }
         let date = date.to_string();
-        let has_returns: bool = tx.query_row(
+        let has_returns: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM invoice_stock_return_history r
              JOIN active_invoice_stock_links s ON s.id = r.stock_link_id
              WHERE s.note_id = ?1 AND s.invoice_id = ?2 AND (r.reversed_on IS NULL OR r.reversed_on > ?3))",
@@ -632,7 +633,7 @@ impl Store {
                 check_link_date(&tx, allocation, note_line, &date)?;
             }
         }
-        let count = tx.execute(
+        let count = tx.change(
             "UPDATE invoice_stock_links SET released_on = ?3, release_reason = ?4
              WHERE id IN (SELECT id FROM active_invoice_stock_links WHERE note_id = ?1 AND invoice_id = ?2)",
             params![note, invoice, date, reason],

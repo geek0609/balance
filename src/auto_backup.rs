@@ -1,4 +1,5 @@
 //! Backups made on their own, and how long they are kept.
+use crate::sharing::Cached as _;
 use crate::{check_database_signature, snapshot_to, Error, Result, Store};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{
@@ -50,7 +51,7 @@ impl BackupPlan {
 
 impl Store {
     fn save_setting(&self, name: &str, value: &str) -> Result<()> {
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO settings(name, value) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             params![name, value],
@@ -80,7 +81,7 @@ impl Store {
 
 fn read_plan(conn: &Connection) -> Result<BackupPlan> {
     let setting = |name: &str| {
-        conn.query_row("SELECT value FROM settings WHERE name = ?1", [name], |r| {
+        conn.read_row("SELECT value FROM settings WHERE name = ?1", [name], |r| {
             r.get::<_, String>(0)
         })
         .optional()
@@ -161,7 +162,7 @@ pub fn backup_if_due(database: &Path, now: bool) -> Result<Option<PathBuf>> {
     let failed = |what: &str, e: std::io::Error| Error::Validation(format!("{what}: {e}"));
     let folder = plan.folder_for(database);
     std::fs::create_dir_all(&folder).map_err(|e| failed("Cannot create the backup folder", e))?;
-    let stamp: String = conn.query_row(
+    let stamp: String = conn.read_row(
         "SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')",
         [],
         |r| r.get(0),

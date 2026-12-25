@@ -1,4 +1,5 @@
 //! Assign order fulfilment and closures to individual delivery lots.
+use crate::sharing::Cached as _;
 use crate::{Error, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -177,7 +178,7 @@ pub(crate) fn write(
 ) -> Result<()> {
     let (invoice, note, closure) = source.ids();
     for entry in assignments {
-        conn.execute(
+        conn.change(
             "INSERT INTO order_lot_assignments(lot_id, invoice_allocation_id, note_line_id, closure_id, start_quantity, quantity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![entry.lot, invoice, note, closure, entry.span.start, entry.span.end - entry.span.start],
@@ -223,7 +224,7 @@ pub(crate) fn record_return(
             .map(|range| (end.min(range.end) - start.max(range.start)).max(0))
             .sum();
         if quantity > 0 {
-            conn.execute(
+            conn.change(
                 "INSERT INTO order_lot_returns(assignment_id, invoice_return_line_id, stock_return_line_id, quantity)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![assignment, invoice_return, stock_return, quantity],
@@ -240,7 +241,7 @@ pub(crate) fn note_delivery_spans(
     capacity: i64,
     due: &str,
 ) -> Result<Vec<Range<i64>>> {
-    let whole_line_date: Option<String> = conn.query_row(
+    let whole_line_date: Option<String> = conn.read_row(
         "SELECT COALESCE(saved.expected_on, CASE WHEN NOT EXISTS(
              SELECT 1 FROM order_lines l JOIN order_delivery_lots lot ON lot.order_line_id = l.id
              WHERE l.order_id = src.order_id AND l.item_id = nl.item_id
@@ -287,7 +288,7 @@ pub(crate) fn note_delivery_spans(
 }
 
 pub(crate) fn check_capacity(conn: &Connection, order: i64) -> Result<()> {
-    let invalid: bool = conn.query_row(
+    let invalid: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM order_delivery_lot_balances b
          JOIN order_lines l ON l.id = b.order_line_id
          WHERE l.order_id = ?1 AND (b.unassigned < 0 OR b.assigned < 0))",

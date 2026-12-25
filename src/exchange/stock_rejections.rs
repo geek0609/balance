@@ -442,7 +442,7 @@ pub(super) fn write(
             selected.sort_by_key(|span| span.start);
         }
     }
-    if conn.execute(
+    if conn.change(
         "INSERT INTO imported_stock_returns(company_id, kind, party_ledger_id, date, reference, reference_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(company_id, kind, party_ledger_id, date, reference_key) DO NOTHING",
@@ -474,7 +474,7 @@ pub(super) fn write(
             &source.reason,
             &selections,
         )?;
-        conn.execute(
+        conn.change(
             "INSERT INTO imported_stock_return_parts(return_id, document_id) VALUES (?1, ?2)",
             params![id, document],
         )?;

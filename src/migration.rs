@@ -4,6 +4,7 @@
 //! books, retained without posting (optional, memorandum and cancelled
 //! vouchers), or listed as an exception with its XML. Nothing is dropped
 //! silently, and a run either completes or leaves the database untouched.
+use crate::sharing::Cached as _;
 use crate::{
     details::{
         add_bank_instrument, add_bill_reference, write_ledger_details, write_voucher_details,
@@ -670,7 +671,7 @@ impl Run<'_, '_> {
             return Ok(());
         }
         // The same record can already be linked from an earlier run.
-        let linked: bool = self.conn().query_row(
+        let linked: bool = self.conn().read_row(
             "SELECT EXISTS(SELECT 1 FROM imported_record_metadata WHERE company_id = ?1 AND kind = ?2
                 AND (local_id = ?3 OR lower(guid) = ?4))",
             params![self.books.company, kind, id, guid.to_ascii_lowercase()],
@@ -690,7 +691,7 @@ impl Run<'_, '_> {
 
     fn rates(&self, kind: &str, owner: i64, rows: &[RateRecord]) -> Result<()> {
         for row in rows {
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO tax_rates(company_id, owner_kind, owner_id, effective_from, hsn, description, taxability, rate, cess_rate, reverse_charge)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING",
                 params![
@@ -716,7 +717,7 @@ impl Run<'_, '_> {
                 continue;
             }
             let (above, _) = self.books.groups[&key(parent)];
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)",
                 params![company, name, category.as_str(), above],
             )?;
@@ -766,7 +767,7 @@ impl Run<'_, '_> {
                     (self.books.groups[&key(category.as_str())].0, category)
                 }
             };
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO account_groups(company_id, name, category, parent_id) VALUES (?1, ?2, ?3, ?4)",
                 params![company, group.name, category.as_str(), parent],
             )?;
@@ -805,7 +806,7 @@ impl Run<'_, '_> {
         };
         for centre in ordered.iter().chain(&orphans) {
             let parent = self.books.centres.get(&key(&centre.parent)).copied();
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO cost_centres(company_id, name, name_key, parent_id, category) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     self.books.company,
@@ -860,11 +861,11 @@ impl Run<'_, '_> {
             } else {
                 "Automatic"
             };
-            added += self.conn().execute(
+            added += self.conn().change(
                 "INSERT INTO voucher_types(company_id, name, base_kind, abbreviation, numbering, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
                 params![company, record.name, base_name, record.abbreviation, numbering, record.active],
             )?;
-            let id = self.conn().query_row(
+            let id = self.conn().read_row(
                 "SELECT id FROM voucher_types WHERE company_id = ?1 AND name = ?2",
                 params![company, record.name],
                 |r| r.get(0),
@@ -974,7 +975,7 @@ impl Run<'_, '_> {
         if let Some(days) =
             days.filter(|_| matches!(category, Category::Asset | Category::Liability))
         {
-            conn.execute(
+            conn.change(
                 "INSERT INTO ledger_terms(company_id, ledger_id, credit_days) VALUES (?1, ?2, ?3)",
                 params![company, id, days],
             )?;
@@ -983,7 +984,7 @@ impl Run<'_, '_> {
         let mut money = false;
         let mut at = Some(group);
         while let Some(current) = at {
-            let (name, parent): (String, Option<i64>) = conn.query_row(
+            let (name, parent): (String, Option<i64>) = conn.read_row(
                 "SELECT name, parent_id FROM account_groups WHERE id = ?1",
                 [current],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1090,7 +1091,7 @@ impl Run<'_, '_> {
                 let id = if let Some((primary, tail, factor)) = &unit.compound {
                     let find = |name: &str| -> Result<i64> {
                         self.conn()
-                            .query_row(
+                            .read_row(
                                 "SELECT id FROM stock_units WHERE company_id = ?1 AND lower(symbol) = lower(?2)",
                                 params![company, name],
                                 |r| r.get(0),
@@ -1108,7 +1109,7 @@ impl Run<'_, '_> {
                         crate::stock_units::factor(factor)?,
                     )?
                 } else {
-                    self.conn().execute(
+                    self.conn().change(
                         "INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places) VALUES (?1, ?2, ?3, ?4)",
                         params![company, unit.name, unit.formal_name, unit.decimals.min(3)],
                     )?;
@@ -1165,7 +1166,7 @@ impl Run<'_, '_> {
             let parent = Some(&place.parent)
                 .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("primary"))
                 .and_then(|p| self.books.godowns.get(&key(self.books.godown(p))));
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO stock_locations(company_id, name, parent_id) VALUES (?1, ?2, ?3)",
                 params![company, place.name, parent],
             )?;
@@ -1196,7 +1197,7 @@ impl Run<'_, '_> {
         );
         for group in ordered.iter().chain(&orphans) {
             let parent = groups.get(&key(&group.parent)).copied().unwrap_or(primary);
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO stock_groups(company_id, name, parent_id) VALUES (?1, ?2, ?3)",
                 params![company, group.name, parent],
             )?;
@@ -1249,7 +1250,7 @@ impl Run<'_, '_> {
         let company = self.books.company;
         let conn = self.conn();
         let unit = if record.unit.is_empty() {
-            conn.execute(
+            conn.change(
                 "INSERT INTO stock_units(company_id, symbol, formal_name, decimal_places)
                  SELECT ?1, 'No unit', 'No unit', 3 WHERE NOT EXISTS(SELECT 1 FROM stock_units WHERE company_id = ?1 AND symbol = 'No unit')",
                 [company],
@@ -1263,7 +1264,7 @@ impl Run<'_, '_> {
                     .ok_or_else(|| Error::Validation(format!("Unit {} is missing", record.unit)))?,
             )
         };
-        let unit_id: i64 = conn.query_row(
+        let unit_id: i64 = conn.read_row(
             "SELECT id FROM stock_units WHERE company_id = ?1 AND symbol = ?2",
             params![company, unit.symbol],
             |r| r.get(0),
@@ -1284,7 +1285,7 @@ impl Run<'_, '_> {
             .find(|u| u.name.eq_ignore_ascii_case(&record.unit))
             .map(|u| u.code.clone())
             .unwrap_or_default();
-        conn.execute(
+        conn.change(
             "INSERT INTO stock_item_details(item_id, company_id, alias, part_number, category, supply_type, valuation_method, unit_code) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id, company, record.alias, record.part_number, record.category,
@@ -1788,7 +1789,7 @@ impl Run<'_, '_> {
         let company = self.books.company;
         let meta = metadata(&v.guid, &v.alter_id);
         if v.cancelled {
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO cancelled_vouchers(company_id, date, voucher_type, reference, party, narration, type_key, reference_key, has_source_id, registration_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
                 params![company, v.date, v.voucher_type, v.number, v.party, v.narration, v.voucher_type.to_lowercase(), v.number.to_lowercase(), self.registered_as(v)],
@@ -1800,7 +1801,7 @@ impl Run<'_, '_> {
             "<ENVELOPE><BODY><DATA><MESSAGE>{}</MESSAGE></DATA></BODY></ENVELOPE>",
             v.xml
         );
-        self.conn().execute(
+        self.conn().change(
             "INSERT INTO optional_vouchers(company_id, date, voucher_type, reference, party, narration, payload, has_source_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
             params![company, v.date, v.voucher_type, v.number, v.party, v.narration, payload],
@@ -1973,7 +1974,7 @@ impl Run<'_, '_> {
         if let Some(journal) = self.move_stock(v, row, None, |tracking| {
             tracking.is_empty() || !tracked.contains(&(outgoing, key(tracking)))
         })? {
-            self.conn().execute(
+            self.conn().change(
                 "INSERT INTO migration_stock_links(voucher_id, journal_id) VALUES (?1, ?2)",
                 params![id, journal],
             )?;
@@ -2092,7 +2093,7 @@ impl Run<'_, '_> {
     fn free_journal_number(&self, kind: &str, date: &str, reference: &str) -> Result<String> {
         let mut number = reference.to_owned();
         for n in 2.. {
-            let taken: bool = self.conn().query_row(
+            let taken: bool = self.conn().read_row(
                 "SELECT EXISTS(SELECT 1 FROM stock_journals WHERE company_id = ?1 AND date = ?2 AND type_key = ?3 AND reference_key = ?4)",
                 params![self.books.company, date, kind.to_lowercase(), number.to_lowercase()],
                 |r| r.get(0),
@@ -2166,7 +2167,7 @@ impl Run<'_, '_> {
     fn annotate(&self, v: &VoucherRecord, row: &Planned) -> Result<()> {
         let id = self
             .conn()
-            .query_row(
+            .read_row(
                 "SELECT local_id FROM imported_record_metadata WHERE company_id = ?1 AND kind = 'voucher' AND lower(guid) = ?2",
                 params![self.books.company, v.guid.to_ascii_lowercase()],
                 |r| r.get::<_, i64>(0),
@@ -2226,7 +2227,7 @@ impl Run<'_, '_> {
             });
             if let Some((r, _)) = best {
                 own = r.gstin.clone();
-                self.conn().execute(
+                self.conn().change(
                     "UPDATE company_profiles SET tax_id = ?2, registration_type = ?3 WHERE company_id = ?1",
                     params![company, own, registration_kind(&r.kind)],
                 )?;
@@ -2397,7 +2398,7 @@ impl Run<'_, '_> {
             used.insert(posting);
             for (centre, share) in shares {
                 if let Some(centre) = self.books.centres.get(&key(centre)) {
-                    conn.execute(
+                    conn.change(
                         "INSERT INTO cost_allocations(posting_id, centre_id, amount) VALUES (?1, ?2, ?3)
                          ON CONFLICT(posting_id, centre_id) DO UPDATE SET amount = amount + excluded.amount",
                         params![posting, centre, share.abs()],
@@ -2423,7 +2424,7 @@ impl Run<'_, '_> {
                 continue;
             }
             let books: i64 = match self.books.ledgers.get(&key(name)) {
-                Some(ledger) => self.conn().query_row(
+                Some(ledger) => self.conn().read_row(
                     "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
                      WHERE v.company_id = ?1 AND p.ledger_id = ?2",
                     params![company, ledger.id],
@@ -2446,7 +2447,7 @@ impl Run<'_, '_> {
             let Some((id, unit)) = self.books.items.get(&key(name)) else {
                 continue;
             };
-            let books: i64 = self.conn().query_row(
+            let books: i64 = self.conn().read_row(
                 "SELECT COALESCE(SUM(quantity), 0) FROM warehouse_stock_movements
                  WHERE company_id = ?1 AND item_id = ?2 AND location_only = 0",
                 params![company, id],
@@ -2494,25 +2495,25 @@ impl Run<'_, '_> {
             ));
         }
         let conn = self.books.conn;
-        conn.execute(
+        conn.change(
             "INSERT INTO migration_runs(company_id, source, tally_company) VALUES (?1, ?2, ?3)",
             params![self.books.company, source, self.data.company.name],
         )?;
         let run = conn.last_insert_rowid();
         for (position, count) in self.counts.iter().filter(|c| c.found > 0).enumerate() {
-            conn.execute(
+            conn.change(
                 "INSERT INTO migration_counts(run_id, position, kind, found, added, present, retained, failed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![run, position, count.kind, count.found, count.added, count.present, count.retained, count.failed],
             )?;
         }
         for (severity, name, date, reason, xml) in &self.exceptions {
-            conn.execute(
+            conn.change(
                 "INSERT INTO migration_exceptions(run_id, severity, name, date, reason, xml) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![run, severity, name, date, reason, xml],
             )?;
         }
         for check in checks {
-            conn.execute(
+            conn.change(
                 "INSERT INTO migration_checks(run_id, kind, name, tally, books) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
                 params![run, check.kind, check.name, check.tally, check.books],
             )?;
@@ -2617,13 +2618,13 @@ impl Store {
                     )));
                 }
                 self.conn
-                    .execute("INSERT INTO companies(name) VALUES (?1)", [name])?;
+                    .change("INSERT INTO companies(name) VALUES (?1)", [name])?;
                 let id = self.conn.last_insert_rowid();
                 crate::seed_groups(&self.conn, id)?;
                 inventory::seed_stock_groups(&self.conn, id)?;
                 inventory::seed_stock_locations(&self.conn, id)?;
                 let info = &data.company;
-                self.conn.execute(
+                self.conn.change(
                     "INSERT INTO company_profiles(company_id, address, region, postal_code, country, email, phone, tax_id, registration_type, financial_year_start, books_start)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
@@ -2713,7 +2714,7 @@ impl Store {
     }
 
     pub fn resolve_migration_exception(&self, id: i64, resolved: bool) -> Result<()> {
-        self.conn.execute(
+        self.conn.change(
             "UPDATE migration_exceptions SET resolved = ?2 WHERE id = ?1",
             params![id, resolved],
         )?;
@@ -2776,7 +2777,7 @@ mod tests {
         let checks = store.migration_checks(id).unwrap();
         let invoices: i64 = store
             .conn
-            .query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))
+            .read_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))
             .unwrap();
         assert_eq!(invoices, 6, "five trade invoices and one opening bill");
         assert!(checks.len() > 10);
@@ -2890,7 +2891,7 @@ mod tests {
         assert_eq!(amounts(ravi.id).1, [Pay::Fixed(2_000_000)]);
         let earlier: (i64, i64) = store
             .conn
-            .query_row(
+            .read_row(
                 "SELECT salary, tax FROM earlier_salaries WHERE employee_id = ?1 AND year = 2026",
                 [meera.id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3052,7 +3053,7 @@ mod tests {
         assert!(problems[0].xml.contains("Nobody"));
         let invoices = store.invoices(company).unwrap();
         assert_eq!(invoices.len(), 2, "both credit sales keep their invoices");
-        let count = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let count = |sql: &str| -> i64 { store.conn.read_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
             count("SELECT SUM(quantity) FROM warehouse_stock_movements WHERE location_only = 0"),
             93_000
@@ -3102,7 +3103,7 @@ mod tests {
         );
         let marked: String = store
             .conn
-            .query_row(
+            .read_row(
                 "SELECT group_concat(v.reference || ' ' || r.name)
                  FROM voucher_registrations m JOIN vouchers v ON v.id = m.voucher_id
                  JOIN gst_registrations r ON r.id = m.registration_id",
@@ -3172,7 +3173,7 @@ mod tests {
         );
         let marks: i64 = store
             .conn
-            .query_row(
+            .read_row(
                 "SELECT COUNT(*) FROM vouchers WHERE instr(reference || narration, '\u{27e6}')",
                 [],
                 |r| r.get(0),

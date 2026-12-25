@@ -1,5 +1,6 @@
 //! Company settings for nonnegative dated warehouse stock balances.
 use crate::inventory::{format_quantity, stock_bucket_changes, StockChanges};
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -65,7 +66,7 @@ fn check_closing_balances(
         .find(|(_, balance)| *balance < 0)
     {
         let (item_name, location_name, batch_name): (String, String, Option<String>) = conn
-            .query_row(
+            .read_row(
                 "SELECT s.name, l.name, b.name FROM stock_items s CROSS JOIN stock_locations l
              LEFT JOIN stock_batches b ON b.id = ?3 WHERE s.id = ?1 AND l.id = ?2",
                 params![item, location, batch],
@@ -145,7 +146,7 @@ impl Store {
         if let Some(date) = from {
             check_company_from(&tx, company, date)?;
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO negative_stock_policy_changes(company_id, blocked_from, reason) VALUES (?1, ?2, ?3)",
             params![company, from.map(|date| date.to_string()), reason],
         )?;
@@ -258,7 +259,7 @@ mod tests {
              PRAGMA user_version = 68;",
             )
             .unwrap();
-        let mut store = Store::from_connection(store.conn).unwrap();
+        let mut store = Store::from_connection(store.conn.into()).unwrap();
         assert_eq!(store.negative_stock_blocked_from(company).unwrap(), None);
         let mut draft = InvoiceDraft {
             external_reference: Default::default(),

@@ -1,5 +1,6 @@
 //! Invoices, receipts and payments in a foreign currency: what is owed in it,
 //! and the gain or loss as its rate moves.
+use crate::sharing::Cached as _;
 use crate::{
     currencies::{format_exchange_rate, format_foreign_amount, ForeignCurrency, ForeignRate},
     parse_date, required,
@@ -161,7 +162,7 @@ impl Store {
     ) -> Result<()> {
         let billed: Option<(i64, i64, i64)> = self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT f.rate_id, SUM(p.amount), SUM(a.foreign_amount) FROM foreign_vouchers f
                  JOIN postings p ON p.voucher_id = f.voucher_id JOIN foreign_posting_amounts a ON a.posting_id = p.id
                  WHERE f.company_id = ?1 AND f.voucher_id = ?2 AND p.ledger_id = ?3 GROUP BY f.rate_id",
@@ -172,7 +173,7 @@ impl Store {
         let Some((rate, base, foreign)) = billed else {
             return Ok(());
         };
-        let credited: i64 = self.conn.query_row(
+        let credited: i64 = self.conn.read_row(
             "SELECT COALESCE(SUM(amount), 0) FROM postings WHERE voucher_id = ?1 AND ledger_id = ?2",
             params![note_voucher, party],
             |r| r.get(0),
@@ -188,7 +189,7 @@ impl Store {
     pub fn foreign_total(&self, company: i64, voucher: i64) -> Result<Option<ForeignTotal>> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT c.code, c.decimal_places, r.rate,
                         (SELECT COALESCE(MAX(SUM(MAX(a.foreign_amount, 0)), -SUM(MIN(a.foreign_amount, 0))), 0)
                          FROM postings p JOIN foreign_posting_amounts a ON a.posting_id = p.id WHERE p.voucher_id = f.voucher_id)
@@ -375,7 +376,7 @@ impl Store {
                 party_lines: &[],
             },
         )?;
-        self.conn.execute(
+        self.conn.change(
             "INSERT INTO currency_revaluations(voucher_id, company_id) VALUES (?1, ?2)",
             params![voucher, company],
         )?;
@@ -406,7 +407,7 @@ fn attach(
             "The voucher has no such amount in the foreign currency".into(),
         ));
     }
-    conn.execute(
+    conn.change(
         "INSERT OR IGNORE INTO foreign_vouchers(voucher_id, company_id, rate_id) VALUES (?1, ?2, ?3)",
         params![voucher, company, rate],
     )?;
@@ -419,7 +420,7 @@ fn attach(
         };
         left -= share;
         if share != 0 {
-            conn.execute(
+            conn.change(
                 "INSERT INTO foreign_posting_amounts(posting_id, foreign_amount) VALUES (?1, ?2)",
                 params![posting, share],
             )?;

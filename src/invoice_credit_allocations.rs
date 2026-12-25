@@ -2,6 +2,7 @@
 
 use crate::advances::{read_allocation_state, AllocationState};
 use crate::inventory::BillSettlementTarget;
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -136,13 +137,13 @@ impl Store {
                 "Credit allocation exceeds the outstanding bill balance".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_credit_allocations(company_id, note_id, invoice_id, date, amount) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, note, invoice, date.to_string(), amount],
         )?;
         let id = tx.last_insert_rowid();
         if let Some(bill) = bill {
-            tx.execute(
+            tx.change(
                 "INSERT INTO bill_split_credit_allocations(allocation_id, split_id, invoice_id)
                  VALUES (?1, ?2, ?3)",
                 params![id, bill.id, invoice],
@@ -165,7 +166,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::advances::check_open_date(&tx, company, date)?;
-        let original = tx.query_row(
+        let original = tx.read_row(
             "SELECT date FROM invoice_credit_allocations WHERE company_id = ?1 AND id = ?2 AND released_on IS NULL",
             params![company, allocation], |row| row.get::<_, String>(0),
         ).optional()?.ok_or_else(|| Error::Validation("Select an active credit allocation".into()))?;
@@ -174,7 +175,7 @@ impl Store {
                 "Credit release date cannot precede the allocation".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "UPDATE invoice_credit_allocations SET released_on = ?1, release_reason = ?2 WHERE company_id = ?3 AND id = ?4",
             params![date.to_string(), reason, company, allocation],
         )?;

@@ -1,5 +1,6 @@
 //! Cash movement reporting with explicit ledger and voucher classifications.
 use crate::inventory::ledger_category;
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store, VoucherKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -149,7 +150,7 @@ impl Store {
                 "A cash ledger must be an asset or a bank account".into(),
             ));
         }
-        let previous: Option<String> = tx.query_row(
+        let previous: Option<String> = tx.read_row(
             "SELECT role FROM cash_flow_ledger_rules WHERE company_id = ?1 AND ledger_id = ?2 ORDER BY id DESC LIMIT 1",
             params![company, ledger], |row| row.get(0),
         ).optional()?;
@@ -158,7 +159,7 @@ impl Store {
                 "This ledger classification is already saved".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO cash_flow_ledger_rules(company_id, ledger_id,role,reason) VALUES (?1,?2,?3,?4)",
             params![company, ledger, role.stored(), reason],
         )?;
@@ -204,7 +205,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: bool = tx.query_row(
+        let exists: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM vouchers WHERE company_id = ?1 AND id = ?2)",
             params![company, voucher],
             |row| row.get(0),
@@ -214,7 +215,7 @@ impl Store {
                 "Voucher not found in this company".into(),
             ));
         }
-        let previous: Option<Option<String>> = tx.query_row(
+        let previous: Option<Option<String>> = tx.read_row(
             "SELECT classification FROM cash_flow_voucher_rules WHERE company_id = ?1 AND voucher_id = ?2 ORDER BY id DESC LIMIT 1",
             params![company, voucher], |row| row.get(0),
         ).optional()?;
@@ -227,7 +228,7 @@ impl Store {
                 "This voucher classification is already in effect".into(),
             ));
         }
-        tx.execute(
+        tx.change(
             "INSERT INTO cash_flow_voucher_rules(company_id,voucher_id,classification,reason) VALUES (?1,?2,?3,?4)",
             params![company, voucher, stored, reason],
         )?;

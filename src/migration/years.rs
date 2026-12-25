@@ -4,6 +4,7 @@
 //! carries its year. The marks are taken off again at the end, which leaves
 //! every invoice with the number it has in Tally.
 use super::{financial_year, key, source::VoucherRecord, Base, Run};
+use crate::sharing::Cached as _;
 use crate::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -175,7 +176,7 @@ impl Run<'_, '_> {
             for year in years {
                 // Where the plain name is taken, the year stays in a readable form.
                 for (words, plain) in [("OR IGNORE", String::new()), ("", format!(" ({year})"))] {
-                    self.conn().execute(
+                    self.conn().change(
                         &format!(
                             "UPDATE {words} \"{table}\" SET \"{column}\" = replace(\"{column}\", ?1, ?2) WHERE instr(\"{column}\", ?1) > 0"
                         ),

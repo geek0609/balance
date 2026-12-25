@@ -1,4 +1,5 @@
 //! Company transaction cutoffs and their change history.
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use chrono::{Datelike, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -92,7 +93,7 @@ pub(crate) fn normalize_voucher_dates(conn: &Connection) -> Result<()> {
          DROP TRIGGER period_lock_vouchers_DELETE;",
     )?;
     for (id, date) in changes {
-        conn.execute(
+        conn.change(
             "UPDATE vouchers SET date = ?1 WHERE id = ?2",
             params![date, id],
         )?;
@@ -102,7 +103,7 @@ pub(crate) fn normalize_voucher_dates(conn: &Connection) -> Result<()> {
 
 pub(crate) fn cutoff(conn: &Connection, company: i64) -> Result<Option<NaiveDate>> {
     let cutoff: Option<Option<String>> = conn
-        .query_row(
+        .read_row(
             "SELECT locked_through FROM period_lock_events
              WHERE company_id = ?1 ORDER BY id DESC LIMIT 1",
             [company],
@@ -134,7 +135,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let company_exists: bool = tx.query_row(
+        let company_exists: bool = tx.read_row(
             "SELECT EXISTS(SELECT 1 FROM companies WHERE id = ?1)",
             [company],
             |row| row.get(0),
@@ -148,7 +149,7 @@ impl Store {
             ));
         }
         let date = requested.map(|date| date.format("%Y-%m-%d").to_string());
-        tx.execute(
+        tx.change(
             "INSERT INTO period_lock_events(company_id, locked_through, reason) VALUES (?1, ?2, ?3)",
             params![company, date, reason],
         )?;

@@ -1,5 +1,6 @@
 //! Full invoice reversals preserve the invoice and post dated counter-entries.
 use crate::inventory::InvoiceKind;
+use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store, VoucherKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -44,7 +45,7 @@ pub(crate) fn for_invoice(
     invoice: i64,
 ) -> Result<Option<InvoiceReversal>> {
     Ok(conn
-        .query_row(
+        .read_row(
             "SELECT v.id, v.date, v.reference, r.reason
          FROM invoice_reversals r JOIN vouchers v ON v.id = r.reversal_voucher_id
          WHERE r.company_id = ?1 AND r.invoice_id = ?2",
@@ -78,7 +79,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (kind, original, invoice_date): (String, i64, String) = tx
-            .query_row(
+            .read_row(
                 "SELECT i.kind, v.id, v.date FROM invoices i
              JOIN vouchers v ON v.id = i.voucher_id AND v.company_id = i.company_id
              WHERE i.id = ?1 AND i.company_id = ?2",
@@ -175,13 +176,13 @@ impl Store {
                     format!("Invoice {invoice} reversal: {reason}"),
                 )
             };
-        tx.execute(
+        tx.change(
             "INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![company, voucher_kind.as_str(), reference, date, note_reason],
         )?;
         let voucher = tx.last_insert_rowid();
         crate::reversals::write_counter_postings(&tx, company, original, voucher, &postings)?;
-        tx.execute(
+        tx.change(
             "INSERT INTO invoice_reversals(invoice_id, company_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)",
             params![invoice, company, voucher, reason],
         )?;
@@ -208,7 +209,7 @@ impl Store {
                     direction * quantity,
                     &note_reason,
                 )?;
-                tx.execute(
+                tx.change(
                     "INSERT INTO invoice_reversal_stock(invoice_id, allocation_id, adjustment_id) VALUES (?1, ?2, ?3)",
                     params![invoice, allocation, adjustment],
                 )?;

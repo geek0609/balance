@@ -1,6 +1,6 @@
 //! Indexes that keep a large company quick, and the statistics SQLite plans with.
-use crate::{Result, Store};
-use rusqlite::Connection;
+use crate::{sharing::Cached as _, Result, Store};
+use rusqlite::{params, Connection, OptionalExtension};
 
 const COLUMNS: &[(&str, &str)] = &[
     ("revision_postings", "revision_id"),
@@ -50,7 +50,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         ))?;
     }
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS vouchers_by_number ON vouchers(company_id, reference COLLATE NOCASE);",
+        "CREATE INDEX IF NOT EXISTS vouchers_by_number ON vouchers(company_id, reference COLLATE NOCASE);
+         CREATE INDEX IF NOT EXISTS vouchers_by_kind ON vouchers(company_id, kind, date, reference);",
     )?;
     Ok(())
 }
@@ -62,6 +63,18 @@ pub(crate) fn tune(conn: &Connection) {
 }
 
 impl Store {
+    /// The record with exactly this name, without reading all of them.
+    pub(crate) fn named(&self, table: &str, company: i64, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .read_row(
+                &format!("SELECT id FROM {table} WHERE company_id = ?1 AND name = ?2"),
+                params![company, name.trim()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Call after adding many records at once.
     pub(crate) fn tune(&mut self) {
         let _ = self.unrestricted(|store| {

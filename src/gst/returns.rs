@@ -5,6 +5,7 @@ use super::{
     supplies::Supply,
     GstLine, TaxTotals,
 };
+use crate::sharing::Cached as _;
 use crate::{
     reports::Period,
     tables::{Cell, ColumnKind::*, ReportTable, RowStyle},
@@ -1415,7 +1416,7 @@ impl Store {
                 .eq_ignore_ascii_case("composition"),
             ..Default::default()
         };
-        let start: Option<String> = self.conn.query_row(
+        let start: Option<String> = self.conn.read_row(
             "SELECT MIN(date) FROM vouchers WHERE company_id = ?1",
             [company],
             |r| r.get(0),

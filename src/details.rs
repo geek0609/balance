@@ -2,6 +2,7 @@
 //! voucher details, bill references, bank instruments, ledger particulars and
 //! dated HSN and tax rates. Monetary amounts are hundredths, debit positive.
 //! Rates are held in thousandths of a percent (18% is 18000).
+use crate::sharing::Cached as _;
 use crate::{Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -202,7 +203,7 @@ pub(crate) fn write_ledger_details(
     ledger: i64,
     d: &LedgerDetails,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO ledger_details(ledger_id, company_id, alias, pan, tax_type, duty_head, bill_wise, cost_centres, bank_name, branch, account_holder, account_number, ifsc, interest_rate, deductee_type, nature_of_payment)
          SELECT id, company_id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16 FROM ledgers WHERE id = ?1 AND company_id = ?2
          ON CONFLICT(ledger_id) DO UPDATE SET alias=excluded.alias, pan=excluded.pan, tax_type=excluded.tax_type, duty_head=excluded.duty_head, bill_wise=excluded.bill_wise, cost_centres=excluded.cost_centres, bank_name=excluded.bank_name, branch=excluded.branch, account_holder=excluded.account_holder, account_number=excluded.account_number, ifsc=excluded.ifsc, interest_rate=excluded.interest_rate, deductee_type=excluded.deductee_type, nature_of_payment=excluded.nature_of_payment",
@@ -223,7 +224,7 @@ pub(crate) fn write_voucher_details(
     voucher: i64,
     d: &VoucherDetails,
 ) -> Result<()> {
-    let rows = conn.execute(
+    let rows = conn.change(
         "INSERT INTO voucher_details(voucher_id, company_id, voucher_type_id, party_name, party_gstin, party_registration, place_of_supply, reverse_charge, supply_type, original_number, original_date, consignee, dispatch_details, irn, irn_ack_number, irn_ack_date, irn_qr, eway_bill_number, eway_bill_date)
          SELECT id, company_id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19 FROM vouchers WHERE id = ?1 AND company_id = ?2
          ON CONFLICT(voucher_id) DO UPDATE SET voucher_type_id=excluded.voucher_type_id, party_name=excluded.party_name, party_gstin=excluded.party_gstin, party_registration=excluded.party_registration, place_of_supply=excluded.place_of_supply, reverse_charge=excluded.reverse_charge, supply_type=excluded.supply_type, original_number=excluded.original_number, original_date=excluded.original_date, consignee=excluded.consignee, dispatch_details=excluded.dispatch_details, irn=excluded.irn, irn_ack_number=excluded.irn_ack_number, irn_ack_date=excluded.irn_ack_date, irn_qr=excluded.irn_qr, eway_bill_number=excluded.eway_bill_number, eway_bill_date=excluded.eway_bill_date",
@@ -243,7 +244,7 @@ pub(crate) fn add_bill_reference(
     voucher: i64,
     b: &BillReference,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO bill_references(company_id, voucher_id, ledger_id, kind, name, amount, bill_date, due_date) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![company, voucher, b.ledger_id, b.kind, b.name.trim(), b.amount, b.bill_date, b.due_date],
     )?;
@@ -256,7 +257,7 @@ pub(crate) fn add_bank_instrument(
     voucher: i64,
     b: &BankInstrument,
 ) -> Result<()> {
-    conn.execute(
+    conn.change(
         "INSERT INTO bank_instruments(company_id, voucher_id, ledger_id, amount, transaction_type, instrument_number, instrument_date, bank_date, payee, bank_name, branch, account_number, ifsc) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![company, voucher, b.ledger_id, b.amount, b.transaction_type, b.instrument_number, b.instrument_date, b.bank_date, b.payee, b.bank_name, b.branch, b.account_number, b.ifsc],
     )?;
@@ -267,7 +268,7 @@ impl Store {
     pub fn ledger_details(&self, company: i64, ledger: i64) -> Result<LedgerDetails> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT alias, pan, tax_type, duty_head, bill_wise, cost_centres, bank_name, branch, account_holder, account_number, ifsc, interest_rate, deductee_type, nature_of_payment FROM ledger_details WHERE company_id = ?1 AND ledger_id = ?2",
                 params![company, ledger],
                 |r| {
@@ -305,7 +306,7 @@ impl Store {
     pub fn voucher_details(&self, company: i64, voucher: i64) -> Result<VoucherDetails> {
         Ok(self
             .conn
-            .query_row(
+            .read_row(
                 "SELECT voucher_type_id, party_name, party_gstin, party_registration, place_of_supply, reverse_charge, supply_type, original_number, original_date, consignee, dispatch_details, irn, irn_ack_number, irn_ack_date, irn_qr, eway_bill_number, eway_bill_date FROM voucher_details WHERE company_id = ?1 AND voucher_id = ?2",
                 params![company, voucher],
                 |r| {
