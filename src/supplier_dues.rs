@@ -291,6 +291,7 @@ impl Store {
         };
         let filter = InvoiceFilter {
             to: Some(to),
+            brief: true,
             ..InvoiceFilter::default()
         };
         for invoice in self.invoices_matching(company, &filter)? {

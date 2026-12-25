@@ -9,6 +9,7 @@ use crate::{
     Error, Posting, Result, Store, VoucherDraft, VoucherKind,
 };
 use rusqlite::params;
+use std::collections::HashMap;
 
 /// Where an open bill comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +53,21 @@ impl Store {
         as_of: &str,
     ) -> Result<Vec<PartyBill>> {
         let as_of = parse_date(as_of)?.to_string();
+        // A bill open on the day may have been settled by a later voucher.
+        let still_open: HashMap<_, _> = self
+            .outstanding_bills(company, "9999-12-31", Some(party))?
+            .into_iter()
+            .map(|bill| ((bill.invoice_id, bill.split_id), bill.outstanding))
+            .collect();
         let mut bills: Vec<PartyBill> = self
             .outstanding_bills(company, &as_of, Some(party))?
             .into_iter()
             .filter(|bill| bill.kind == kind)
+            .filter_map(|mut bill| {
+                let open = *still_open.get(&(bill.invoice_id, bill.split_id))?;
+                bill.outstanding = bill.outstanding.min(open);
+                (bill.outstanding > 0).then_some(bill)
+            })
             .map(|bill| PartyBill {
                 source: BillSource::Invoice(BillSettlementTarget {
                     invoice_id: bill.invoice_id,
@@ -69,10 +81,12 @@ impl Store {
             .collect();
         let sign = if kind == InvoiceKind::Sale { 1 } else { -1 };
         let mut statement = self.conn.prepare_cached(
-            "SELECT MIN(b.name), MIN(COALESCE(b.bill_date, v.date)), MIN(b.due_date), SUM(b.amount) * ?4
+            "SELECT MIN(b.name), MIN(COALESCE(b.bill_date, v.date)), MIN(b.due_date),
+                    MIN(SUM(CASE WHEN v.date <= ?3 THEN b.amount ELSE 0 END) * ?4, SUM(b.amount) * ?4)
              FROM bill_references b JOIN vouchers v ON v.id = b.voucher_id
-             WHERE b.company_id = ?1 AND b.ledger_id = ?2 AND v.date <= ?3 AND b.kind != 'On Account'
-             GROUP BY lower(trim(b.name)) HAVING SUM(b.amount) * ?4 > 0",
+             WHERE b.company_id = ?1 AND b.ledger_id = ?2 AND b.kind != 'On Account'
+             GROUP BY lower(trim(b.name))
+             HAVING MIN(SUM(CASE WHEN v.date <= ?3 THEN b.amount ELSE 0 END) * ?4, SUM(b.amount) * ?4) > 0",
         )?;
         let rows = statement.query_map(params![company, party, as_of, sign], |r| {
             Ok(PartyBill {

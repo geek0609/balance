@@ -13,6 +13,8 @@ pub struct InvoiceFilter<'a> {
     pub reference: Option<&'a str>,
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
+    /// Leave the lines out, as when only the totals matter.
+    pub brief: bool,
 }
 
 impl InvoiceFilter<'_> {
@@ -87,7 +89,11 @@ const LINKS: [&str; 8] = [
      UNION ALL SELECT invoice_id FROM bill_note_credit_applications
      UNION ALL SELECT l.invoice_id FROM invoice_return_lines r
         JOIN invoice_line_allocations a ON a.id = r.allocation_id JOIN invoice_lines l ON l.id = a.line_id",
-    "SELECT invoice_id FROM invoice_orders UNION ALL SELECT invoice_id FROM stock_note_billing_history",
+    "SELECT invoice_id FROM invoice_order_links
+     UNION ALL SELECT invoice_id FROM invoice_order_sources
+     UNION ALL SELECT invoice_id FROM stock_note_invoices
+     UNION ALL SELECT l.invoice_id FROM invoice_stock_links s
+        JOIN invoice_line_allocations a ON a.id = s.invoice_allocation_id JOIN invoice_lines l ON l.id = a.line_id",
     "SELECT invoice_id FROM invoice_bill_splits",
     "SELECT invoice_id FROM invoice_tax_calculations",
 ];
@@ -101,23 +107,20 @@ impl Linked {
         if filter.is_narrow() {
             return Ok(Self(None));
         }
-        if let Some(party) = filter.party {
-            // Looking up the few invoices of one party beats reading every link.
-            let few = conn
-                .prepare_cached(
-                    "SELECT COUNT(*) <= 300 FROM (SELECT 1 FROM invoices i WHERE i.party_ledger_id = ?1
-                     AND i.company_id = (SELECT company_id FROM ledgers WHERE id = ?1) LIMIT 301)",
-                )?
-                .query_row([party], |r| r.get(0))?;
-            if few {
-                return Ok(Self(None));
-            }
-        }
         let sets = LINKS
             .iter()
             .map(|sql| {
-                conn.prepare_cached(sql)?
-                    .query_map([], |r| r.get(0))?
+                // One party has few of the invoices.
+                let sql = match filter.party {
+                    Some(_) => format!(
+                        "SELECT invoice_id FROM ({sql}) WHERE invoice_id IN (
+                         SELECT id FROM invoices WHERE party_ledger_id = ?1
+                         AND company_id = (SELECT company_id FROM ledgers WHERE id = ?1))"
+                    ),
+                    None => (*sql).to_owned(),
+                };
+                conn.prepare_cached(&sql)?
+                    .query_map(rusqlite::params_from_iter(filter.party), |r| r.get(0))?
                     .collect::<rusqlite::Result<HashSet<i64>>>()
             })
             .collect::<rusqlite::Result<Vec<_>>>()?;

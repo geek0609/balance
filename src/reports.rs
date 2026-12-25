@@ -12,6 +12,7 @@ use crate::{
 use chrono::{Datelike, Days, NaiveDate};
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Period {
@@ -518,15 +519,21 @@ impl Store {
         Ok(value.into())
     }
 
-    pub(crate) fn stock_worth(&self, company: i64, date: &str) -> Result<HashMap<i64, StockWorth>> {
-        let year = self.financial_year(company, date)?;
-        let start = parse_date(&year.from)?;
-        crate::actual_cost::average_stock_worth(
-            &self.conn,
-            company,
-            date,
-            (start.month(), start.day()),
-        )
+    pub(crate) fn stock_worth(
+        &self,
+        company: i64,
+        date: &str,
+    ) -> Result<Arc<HashMap<i64, StockWorth>>> {
+        self.keep(&format!("stock worth {company} {date}"), || {
+            let year = self.financial_year(company, date)?;
+            let start = parse_date(&year.from)?;
+            crate::actual_cost::average_stock_worth(
+                &self.conn,
+                company,
+                date,
+                (start.month(), start.day()),
+            )
+        })
     }
 
     /// Total value of stock, and how many items could not be valued.
@@ -1319,6 +1326,19 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT m.item_id, SUM(MAX(m.quantity, 0)), SUM(MAX(-m.quantity, 0))
+             FROM warehouse_stock_movements m JOIN stock_items i ON i.id = m.item_id
+             WHERE i.company_id = ?1 AND m.date BETWEEN ?2 AND ?3 GROUP BY m.item_id",
+        )?;
+        let moved: HashMap<i64, (i128, i128)> = statement
+            .query_map(params![company, period.from, period.to], |r| {
+                Ok((
+                    r.get(0)?,
+                    (r.get::<_, i64>(1)?.into(), r.get::<_, i64>(2)?.into()),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         for item in self.stock_items(company)? {
             let nothing = StockWorth {
                 quantity: 0,
@@ -1329,16 +1349,7 @@ impl Store {
             opening.quantity += entered.0;
             opening.value = opening.value.map(|value| value + entered.1);
             let closing = after.get(&item.id).copied().unwrap_or(nothing);
-            let register =
-                self.stock_register(company, item.id, Some(&period.from), Some(&period.to))?;
-            let (mut inward, mut outward) = (0_i128, 0_i128);
-            for movement in &register.movements {
-                if movement.quantity > 0 {
-                    inward += i128::from(movement.quantity);
-                } else {
-                    outward -= i128::from(movement.quantity);
-                }
-            }
+            let (mut inward, outward) = moved.get(&item.id).copied().unwrap_or((0, 0));
             inward -= entered.0;
             let rate = closing
                 .value
@@ -1687,13 +1698,16 @@ impl Store {
         }
         let year = self.financial_year(company, date)?;
         // Monthly journals and types with their own prefix are numbered apart.
-        let mut statement = self.conn.prepare_cached(
-            "SELECT v.reference FROM vouchers v
-             WHERE v.company_id = ?1 AND v.kind = ?2 AND v.date BETWEEN ?3 AND ?4
-               AND v.reference NOT GLOB 'MJ-[0-9]*'
-               AND v.id NOT IN (SELECT voucher_id FROM voucher_details WHERE voucher_type_id IN
-                   (SELECT id FROM voucher_types WHERE prefix || suffix != ''))",
-        )?;
+        // Numbers of twenty digits and more are not counted on.
+        let count = crate::indexes::COUNT;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT reference FROM vouchers INDEXED BY vouchers_by_count
+             WHERE company_id = ?1 AND kind = ?2 AND date BETWEEN ?3 AND ?4
+               AND reference GLOB '*[0-9]' AND reference NOT GLOB 'MJ-[0-9]*' AND {count} < 1000000000000000000
+               AND NOT EXISTS (SELECT 1 FROM voucher_details d JOIN voucher_types t ON t.id = d.voucher_type_id
+                   WHERE d.voucher_id = vouchers.id AND t.prefix || t.suffix != '')
+             ORDER BY {count} DESC, date LIMIT 1",
+        ))?;
         let mut rows = statement
             .query_map(params![company, kind.as_str(), year.from, year.to], |r| {
                 r.get::<_, String>(0)

@@ -2465,6 +2465,33 @@ mod tests {
     }
 
     #[test]
+    fn receipts_can_be_entered_out_of_order() {
+        let desk = Desk::new("late");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run(r#"ledger create Slow --under "Sundry Debtors" --state Karnataka"#);
+        run("item create Rice --unit Nos");
+        for day in ["01", "02"] {
+            run(&format!(
+                r#"invoice create --kind sale --party Slow --date 2026-06-{day} --line "Rice;qty=1;rate=100" --no-gst"#
+            ));
+        }
+        run("party receive --party Slow --bank Bank --amount 130 --oldest --date 2026-06-20");
+        // The first bill was open on this day, but it has been paid since.
+        run("party receive --party Slow --bank Bank --amount 60 --oldest --date 2026-06-10");
+        let open = desk.ok(&["query", "SELECT SUM(amount) AS n FROM invoice_settlements"]);
+        assert_eq!(open["rows"][0]["n"], "19000");
+        let refused = [
+            "party", "receive", "--party", "Slow", "--bank", "Bank", "--amount", "100",
+        ];
+        let refused = [&refused[..], &["--bill", "1=100", "--date", "2026-06-10"]].concat();
+        desk.refused(&refused, 1, "no open bill 1");
+    }
+
+    #[test]
     fn mistakes_can_be_deleted_with_what_belongs_to_them() {
         let desk = Desk::new("delete");
         desk.traders();

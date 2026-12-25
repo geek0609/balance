@@ -3747,7 +3747,21 @@ impl Store {
         };
         let (scope, values) = filter.scope(company_id);
         let linked = Linked::load(&self.conn, filter)?;
-        let mut line_rows = read_invoice_lines(&self.conn, &scope, &values)?;
+        let (mut line_rows, mut line_totals) = if filter.brief {
+            let mut stmt = self.conn.prepare_cached(&format!(
+                "SELECT l.invoice_id, SUM(l.amount) FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
+                 JOIN invoice_lines l ON l.invoice_id = i.id WHERE {scope} GROUP BY l.invoice_id"
+            ))?;
+            let totals = stmt
+                .query_map(rusqlite::params_from_iter(&values), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<HashMap<i64, i64>>>()?;
+            (HashMap::new(), totals)
+        } else {
+            let lines = read_invoice_lines(&self.conn, &scope, &values)?;
+            (lines, HashMap::new())
+        };
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT i.id, i.voucher_id, i.kind, v.date, v.reference, l.name, i.tax_amount, i.due_date,
                     i.credit_days, i.party_ledger_id, x.name, COALESCE(i.bill_reference, v.reference), i.entry_mode,
@@ -3797,7 +3811,7 @@ impl Store {
             let taxes =
                 crate::taxes::tax_details(&self.conn, id, false, primary_tax_name.as_deref(), tax)?;
             let tax = crate::taxes::checked_total(taxes.iter().map(|line| line.amount))?;
-            let mut total = i128::from(tax);
+            let mut total = i128::from(tax) + i128::from(line_totals.remove(&id).unwrap_or(0));
             let mut lines = Vec::new();
             for line in line_rows.remove(&id).unwrap_or_default() {
                 total += i128::from(line.amount);
@@ -4213,7 +4227,9 @@ impl Store {
         company_id: i64,
         as_of: &str,
     ) -> Result<Vec<OutstandingInvoice>> {
-        self.outstanding_bills(company_id, as_of, None)
+        let name = format!("outstanding {company_id} {as_of}");
+        let bills = self.keep(&name, || self.outstanding_bills(company_id, as_of, None))?;
+        Ok(bills.to_vec())
     }
     /// Open bills, of one party if given.
     pub fn outstanding_bills(
@@ -4233,6 +4249,7 @@ impl Store {
         let filter = InvoiceFilter {
             party,
             to: Some(&end_text),
+            brief: true,
             ..InvoiceFilter::default()
         };
         for invoice in self.invoices_matching(company_id, &filter)? {

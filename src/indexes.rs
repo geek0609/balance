@@ -43,6 +43,10 @@ const COLUMNS: &[(&str, &str)] = &[
     ("held_voucher_lines", "ledger_id"),
 ];
 
+/// The digits a voucher's number ends with, as a number.
+pub(crate) const COUNT: &str =
+    "CAST(substr(reference, length(rtrim(reference, '0123456789')) + 1) AS INTEGER)";
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     for (table, column) in COLUMNS {
         conn.execute_batch(&format!(
@@ -53,6 +57,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS vouchers_by_number ON vouchers(company_id, reference COLLATE NOCASE);
          CREATE INDEX IF NOT EXISTS vouchers_by_kind ON vouchers(company_id, kind, date, reference);",
     )?;
+    conn.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS vouchers_by_count ON vouchers(company_id, kind, {COUNT} DESC, date);"
+    ))?;
     Ok(())
 }
 

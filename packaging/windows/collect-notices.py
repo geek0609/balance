@@ -33,6 +33,7 @@ while pending:
 
 names = ('license', 'licence', 'copying', 'copyright', 'notice', 'unlicense')
 upstreams = {
+    'asn1-rs-impl': ('rusticata/asn1-rs', ('LICENSE-APACHE', 'LICENSE-MIT')),
     'clipboard-win': ('DoumanAsh/clipboard-win', ('LICENSE',)),
     'profiling': ('aclysma/profiling', ('LICENSE-APACHE', 'LICENSE-MIT')),
 }

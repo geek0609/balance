@@ -349,7 +349,7 @@ impl TaxBook {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let tree = |table: &str| -> Result<HashMap<i64, Option<i64>>> {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT id, parent_id FROM {table} WHERE company_id = ?1"
             ))?;
             let rows = stmt.query_map([company], |r| Ok((r.get(0)?, r.get(1)?)))?;

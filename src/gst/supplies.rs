@@ -445,11 +445,29 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<Vec<Supply>> {
-        self.collect_supplies(
-            company,
-            "v.date BETWEEN ?2 AND ?3",
-            params![company, from, to],
-        )
+        if let Some(all) = self.recall::<Vec<Supply>>(&format!("supplies {company}"))? {
+            let within = all
+                .iter()
+                .filter(|s| (from..=to).contains(&s.date.as_str()));
+            return Ok(within.cloned().collect());
+        }
+        let name = format!("supplies {company} {from} {to}");
+        let found = self.keep(&name, || {
+            self.collect_supplies(
+                company,
+                "v.date BETWEEN ?2 AND ?3",
+                params![company, from, to],
+            )
+        })?;
+        Ok(found.to_vec())
+    }
+
+    /// Read all documents once, before going through many periods.
+    pub(crate) fn gather_supplies(&self, company: i64) -> Result<()> {
+        self.keep(&format!("supplies {company}"), || {
+            self.collect_supplies(company, "1 = 1", params![company])
+        })?;
+        Ok(())
     }
 
     pub fn gst_supply(&self, company: i64, voucher: i64) -> Result<Supply> {

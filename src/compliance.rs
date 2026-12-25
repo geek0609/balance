@@ -74,6 +74,7 @@ impl Store {
             return Ok(());
         }
         let filings = self.gst_filings(company)?;
+        self.gather_supplies(company)?;
         let mut month = start;
         while month <= as_of {
             let last = month + Months::new(1) - Days::new(1);

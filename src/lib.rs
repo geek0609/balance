@@ -53,6 +53,7 @@ pub mod invoice_reversals;
 pub mod invoice_stock_links;
 pub mod item_labels;
 pub mod job_work;
+mod kept;
 pub mod ledgers;
 pub mod letters;
 pub mod manufacturing;
@@ -105,7 +106,7 @@ pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
 
-const SCHEMA_VERSION: i64 = 140;
+const SCHEMA_VERSION: i64 = 141;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -342,6 +343,7 @@ pub struct Store {
     session: access::Session,
     /// The GST registration work is done under, when one is chosen.
     registration: std::cell::Cell<Option<i64>>,
+    kept: kept::Kept,
 }
 fn snapshot_to(conn: &Connection, destination: &Path) -> Result<()> {
     if !destination.is_absolute() {
@@ -1275,7 +1277,7 @@ impl Store {
                 (137, supplier_dues::migrate),
                 (138, gst::migrate_registrations),
                 (139, print_setup::migrate_bank),
-                (140, indexes::migrate),
+                (141, indexes::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1292,6 +1294,7 @@ impl Store {
             conn: conn.into(),
             session,
             registration: Default::default(),
+            kept: Default::default(),
         })
     }
     pub fn create_company(&self, name: &str) -> Result<i64> {

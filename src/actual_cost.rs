@@ -895,9 +895,9 @@ fn events(conn: &Connection, company: i64, end: NaiveDate) -> Result<HashMap<i64
              JOIN vouchers v ON v.id = i.voucher_id AND v.company_id = i.company_id
              LEFT JOIN invoice_reversals r ON r.invoice_id = i.id AND r.company_id = i.company_id
              LEFT JOIN vouchers rv ON rv.id = r.reversal_voucher_id
-             WHERE i.company_id = ?1",
+             WHERE i.company_id = ?1 AND v.date <= ?2",
         )?;
-        let mut rows = stmt.query([company])?;
+        let mut rows = stmt.query(params![company, end.to_string()])?;
         while let Some(row) = rows.next()? {
             let date = parse_date(&row.get::<_, String>(3)?)?;
             if date > end {
