@@ -18,6 +18,7 @@ use crate::{
     reports::Papers,
     stock_notes::{StockNoteDraft, StockNoteLineDraft},
     tables::{ColumnKind as Column, ReportTable},
+    voucher_delete::Paper,
     Error, InvoiceKind, Result, VoucherKind,
 };
 use serde_json::json;
@@ -78,6 +79,17 @@ pub(super) const COMMANDS: &[Command] = &[
             let reason = c.text("reason").to_owned();
             c.store.close_order(company, order, &reason)?;
             done(order, "Order closed")
+        },
+    },
+    Command {
+        name: "order delete",
+        about: "Delete a mistaken order that nothing was delivered or billed for. Its quotation is open again",
+        writes: true,
+        args: &[ORDER],
+        run: |c| {
+            let company = c.company()?;
+            let id = find_order(c, company)?;
+            delete(c, company, Paper::Order, id)
         },
     },
     Command {
@@ -249,6 +261,17 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "quotation delete",
+        about: "Delete a mistaken quotation. An order made from it stays",
+        writes: true,
+        args: &[QUOTE],
+        run: |c| {
+            let company = c.company()?;
+            let id = find_quote(c, company)?;
+            delete(c, company, Paper::Quotation, id)
+        },
+    },
+    Command {
         name: "quotation print",
         about: PAGE,
         writes: false,
@@ -367,6 +390,17 @@ pub(super) const COMMANDS: &[Command] = &[
             let reason = c.text("reason").to_owned();
             c.store.reverse_stock_note(company, note.id, &date, &reason)?;
             done(note.id, "Note cancelled")
+        },
+    },
+    Command {
+        name: "note delete",
+        about: "Delete a mistaken delivery or receipt note that is not invoiced, with the stock it moved",
+        writes: true,
+        args: &[NOTE],
+        run: |c| {
+            let company = c.company()?;
+            let id = find_note(c, company)?.id;
+            delete(c, company, Paper::Note, id)
         },
     },
     Command {
@@ -531,6 +565,11 @@ fn new_table(
     let mut table = ReportTable::new(title, &c.store.company_name(company)?, "", columns);
     table.indian_digits = true;
     Ok(table)
+}
+
+pub(super) fn delete(c: &mut Context<'_>, company: i64, paper: Paper, id: i64) -> Result<Output> {
+    c.store.delete_paper(company, paper, id)?;
+    done(id, format!("{} deleted", paper.label()))
 }
 
 /// An order with its party and number.

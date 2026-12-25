@@ -4504,6 +4504,157 @@ mod tests {
     }
 
     #[test]
+    fn statements_stand_side_by_side_by_month() {
+        let desk = Desk::new("columns");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for (month, qty) in [("04", 2), ("05", 3), ("07", 4)] {
+            run(&format!("invoice create --kind sale --party Asha --date 2026-{month}-10 --line \"Bolt; qty={qty}; rate=50\""));
+            run(&format!("voucher post --type payment --date 2026-{month}-11 --debit Rent={qty} --credit Bank={qty}"));
+        }
+        let find = |table: &Value, name: &str| {
+            table["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["particulars"] == name)
+                .unwrap_or_else(|| panic!("{name}: {table}"))
+                .clone()
+        };
+        let by_month = run("report profit-loss --from 2026-04-01 --to 2026-07-15 --by month");
+        let net = find(&by_month, "Net profit");
+        // Bolts cost 10 each.
+        assert_eq!(net["apr_2026"], "78.00", "{by_month}");
+        assert_eq!(net["may_2026"], "117.00");
+        assert_eq!(net["jun_2026"], "0.00");
+        assert_eq!(net["2026_07_01_to_2026_07_15"], "156.00");
+        assert_eq!(net["2026_04_01_to_2026_07_15"], "351.00");
+        assert_eq!(by_month["subtitle"], "2026-04-01 to 2026-07-15");
+        let sheet = run("report balance-sheet --as-of 2026-09-30 --by quarter");
+        let assets = find(&sheet, "Closing stock");
+        assert_eq!(assets["2026_06_30"], "950.00");
+        assert_eq!(assets["2026_09_30"], "910.00");
+        assert_eq!(sheet["subtitle"], "As at 2026-09-30");
+        let moved = run("report trial-balance --from 2026-04-01 --to 2026-09-30 --by quarter");
+        let rent = find(&moved, "Rent");
+        assert_eq!(rent["2026_04_01_to_2026_06_30"], "5.00", "{moved}");
+        assert_eq!(rent["total"], "9.00");
+        let stood = run("report trial-balance --from 2026-04-01 --to 2026-09-30 --by quarter --show closing --group \"Bank Accounts\"");
+        let bank = find(&stood, "Bank");
+        assert_eq!(bank["2026_06_30"], "995.00", "{stood}");
+        assert_eq!(bank["2026_09_30"], "991.00");
+        desk.refused(
+            &[
+                "report",
+                "trial-balance",
+                "--from",
+                "2020-04-01",
+                "--to",
+                "2026-09-30",
+                "--by",
+                "month",
+            ],
+            1,
+            "36 columns",
+        );
+    }
+
+    #[test]
+    fn mistaken_orders_and_stock_papers_can_be_deleted() {
+        let desk = Desk::new("papers-gone");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str, reason: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                reason,
+            );
+        };
+        let left = |name: &str| {
+            desk.row(&["item", "list"], "name", name)["quantity"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        run("quotation create --kind sale --party Asha --number Q1 --date 2026-04-02 --line \"Bolt; qty=5; rate=50\"");
+        run("quotation accept Q1 --number O1 --date 2026-04-03");
+        run("note create --kind sale --party Asha --number D1 --date 2026-04-05 --order O1 --line \"Bolt; qty=2\"");
+        assert_eq!(left("Bolt"), "98");
+        no("order delete O1", "Delete the note first");
+        run("note invoice D1 --number S1 --date 2026-04-06 --line \"Bolt; qty=2; rate=50\"");
+        no("note delete D1", "Delete the invoice first");
+        let id = desk.row(
+            &[
+                "voucher",
+                "list",
+                "--from",
+                "2026-04-01",
+                "--to",
+                "2026-04-30",
+            ],
+            "number",
+            "S1",
+        )["id"]
+            .to_string();
+        run(&format!("voucher delete {id}"));
+        run("note delete D1");
+        assert_eq!(left("Bolt"), "100");
+        run("order delete O1");
+        run("quotation accept Q1 --number O2 --date 2026-04-03");
+        run("quotation delete Q1");
+        run("order show O2");
+        run("order delete O2");
+        // Stock.
+        run("item create Nut --unit Nos");
+        run("godown create Yard");
+        run("stock journal --out \"Bolt; qty=10\" --in \"Nut; qty=10\" --number J1 --date 2026-04-07");
+        assert_eq!((left("Bolt"), left("Nut")), ("90".into(), "10".into()));
+        run("stock delete-journal J1");
+        assert_eq!((left("Bolt"), left("Nut")), ("100".into(), "0".into()));
+        run("recipe create Pack --item Nut --makes 1 --component Bolt=2 --reason New");
+        run("recipe make Pack --qty 5 --number M1 --date 2026-04-08");
+        run("stock count --line Bolt=80 --number C1 --date 2026-04-09");
+        run("item adjust Bolt --qty -3 --reason Lost --date 2026-04-10");
+        run("stock dispatch Bolt --qty 4 --from Main --to Yard --number T1 --date 2026-04-11 --reason Move");
+        no("recipe delete Pack", "production");
+        let entries = run("stock entries --from 2026-04-02 --to 2026-04-30");
+        let entries = entries["rows"].as_array().unwrap().clone();
+        let kinds: Vec<_> = entries
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["production", "count", "adjustment", "dispatch"]);
+        for row in entries.iter().rev() {
+            run(&format!(
+                "stock delete {} {}",
+                row["kind"].as_str().unwrap(),
+                row["id"]
+            ));
+        }
+        assert_eq!((left("Bolt"), left("Nut")), ("100".into(), "0".into()));
+        run("recipe delete Pack");
+        run("item delete Nut");
+        run("batch create Bolt --name B1");
+        run("batch delete --item Bolt B1");
+        no("stock delete count 99", "not found");
+        assert_eq!(
+            run("report stock --to 2026-04-30")["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn the_command_list_is_consistent() {
         let mut names: Vec<_> = commands().map(|c| c.name).collect();
         let total = names.len();

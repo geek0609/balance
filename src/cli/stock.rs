@@ -112,7 +112,11 @@ pub(super) const COMMANDS: &[Command] = &[
             let company = c.company()?;
             let item = c.item_named(company, c.text("item"))?;
             let godown = c.godown(company, c.optional("godown"))?;
-            let quantity = parse_quantity(c.text("qty"))?;
+            let text = c.text("qty");
+            let quantity = match text.strip_prefix('-') {
+                Some(lost) => -parse_quantity(lost)?,
+                None => parse_quantity(text)?,
+            };
             let date = c.date_or_today("date")?;
             let reason = c.text("reason").to_owned();
             let value = c.amount("value")?;

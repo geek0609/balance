@@ -16,6 +16,11 @@ const DETAIL: Arg = arg(
     Choice(&["groups", "tree", "ledgers"]),
     "How much to show. Defaults to ledgers",
 );
+const BY: Arg = arg(
+    "by",
+    Choice(&["month", "quarter", "half-year", "year"]),
+    "A column for each of these",
+);
 const COMPARE: Arg = arg("compare", Flag, "Add the same period of the year before");
 
 pub(super) const COMMANDS: &[Command] = &[
@@ -74,6 +79,12 @@ pub(super) const COMMANDS: &[Command] = &[
             TO,
             DETAIL,
             arg("group", Name, "One account group only"),
+            BY,
+            arg(
+                "show",
+                Choice(&["movement", "closing"]),
+                "What the columns of --by hold. Defaults to movement",
+            ),
         ],
         run: |c| {
             let company = c.company()?;
@@ -82,6 +93,16 @@ pub(super) const COMMANDS: &[Command] = &[
                 .optional("group")
                 .map(|_| c.group(company, "group"))
                 .transpose()?;
+            if let Some(pieces) = pieces(c, company, &period)? {
+                return Ok(Output::Table(c.store.balances_by_period_table(
+                    company,
+                    &period,
+                    &pieces,
+                    detail(c),
+                    group,
+                    c.text("show") == "closing",
+                )?));
+            }
             Ok(Output::Table(c.store.trial_balance_table(
                 company,
                 &period,
@@ -94,7 +115,7 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "report profit-loss",
         about: "Trading and profit and loss account",
         writes: false,
-        args: &[FROM, TO, DETAIL, COMPARE],
+        args: &[FROM, TO, DETAIL, COMPARE, BY],
         run: |c| {
             let company = c.company()?;
             let mut periods = vec![c.period(company)?];
@@ -103,6 +124,12 @@ pub(super) const COMMANDS: &[Command] = &[
                     &year_before(&periods[0].from)?,
                     &year_before(&periods[0].to)?,
                 )?);
+            } else if let Some(mut pieces) = pieces(c, company, &periods[0])? {
+                // The whole period comes last, as the total.
+                if pieces.len() > 1 {
+                    pieces.append(&mut periods);
+                }
+                periods = pieces;
             }
             Ok(Output::Table(c.store.profit_and_loss_table(
                 company,
@@ -119,12 +146,25 @@ pub(super) const COMMANDS: &[Command] = &[
             AS_OF,
             DETAIL,
             arg("compare", Flag, "Add the same day of the year before"),
+            arg("from", Date, "First day, with --by. Defaults to the start of the financial year"),
+            BY,
         ],
         run: |c| {
             let company = c.company()?;
             let mut dates = vec![c.date_or_today("as-of")?];
             if c.flag("compare") {
                 dates.push(year_before(&dates[0])?);
+            } else if c.optional("by").is_some() {
+                let from = match c.date("from")? {
+                    Some(from) => from,
+                    None => c.store.financial_year(company, &dates[0])?.from,
+                };
+                let whole = Period::new(&from, &dates[0])?;
+                dates = pieces(c, company, &whole)?
+                    .into_iter()
+                    .flatten()
+                    .map(|piece| piece.to)
+                    .collect();
             }
             Ok(Output::Table(c.store.balance_sheet_table(
                 company,
@@ -654,6 +694,20 @@ fn detail(c: &Context<'_>) -> Detail {
         "tree" => Detail::Tree,
         _ => Detail::Ledgers,
     }
+}
+
+/// A period in the pieces asked for with --by.
+fn pieces(c: &Context<'_>, company: i64, period: &Period) -> Result<Option<Vec<Period>>> {
+    let months = match c.optional("by") {
+        Some("month") => 1,
+        Some("quarter") => 3,
+        Some("half-year") => 6,
+        Some("year") => 12,
+        _ => return Ok(None),
+    };
+    let year = c.store.financial_year(company, &period.from)?;
+    let starts = crate::parse_date(&year.from)?.month();
+    period.split(months, starts).map(Some)
 }
 
 fn side(c: &Context<'_>) -> Option<crate::InvoiceKind> {

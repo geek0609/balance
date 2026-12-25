@@ -36,6 +36,42 @@ impl Period {
     pub fn label(&self) -> String {
         format!("{} to {}", self.from, self.to)
     }
+    /// "Apr 2026" for a month, both dates for anything else.
+    pub fn short(&self) -> String {
+        if let (Ok(from), Ok(to)) = (parse_date(&self.from), parse_date(&self.to)) {
+            let next = from.checked_add_months(chrono::Months::new(1));
+            if from.day() == 1 && next.and_then(|day| day.pred_opt()) == Some(to) {
+                return from.format("%b %Y").to_string();
+            }
+        }
+        self.label()
+    }
+    /// The period in pieces of so many months, counted from the month in which
+    /// the financial year starts.
+    pub fn split(&self, months: u32, year_starts: u32) -> Result<Vec<Self>> {
+        const MOST: usize = 36;
+        let (mut from, to) = (parse_date(&self.from)?, parse_date(&self.to)?);
+        let mut pieces = Vec::new();
+        while from <= to {
+            let into = (from.month() + 12 - year_starts) % 12 % months;
+            let next = from
+                .with_day(1)
+                .and_then(|day| day.checked_add_months(chrono::Months::new(months - into)))
+                .ok_or_else(|| Error::Validation("The date is too late".into()))?;
+            let end = next.pred_opt().map_or(to, |day| day.min(to));
+            pieces.push(Self {
+                from: from.to_string(),
+                to: end.to_string(),
+            });
+            if pieces.len() > MOST {
+                return Err(Error::Validation(format!(
+                    "That makes more than {MOST} columns. Choose a shorter period"
+                )));
+            }
+            from = next;
+        }
+        Ok(pieces)
+    }
     pub(crate) fn day_before(&self) -> Result<String> {
         day_before(&self.from)
     }
@@ -506,6 +542,95 @@ impl Store {
         Ok(table)
     }
 
+    /// What each ledger moved by, or stood at, in several periods side by side.
+    pub fn balances_by_period_table(
+        &self,
+        company: i64,
+        whole: &Period,
+        periods: &[Period],
+        detail: Detail,
+        group: Option<i64>,
+        closing: bool,
+    ) -> Result<ReportTable> {
+        let tree = Tree::load(self, company)?;
+        if group.is_some_and(|group| !tree.groups.contains_key(&group)) {
+            return Err(Error::Validation("Account group not found".into()));
+        }
+        // Movements add up to something. Balances do not.
+        let width = periods.len() + usize::from(!closing);
+        let mut figures = Figures::new();
+        for (index, period) in periods.iter().enumerate() {
+            let earlier = if closing {
+                self.earlier_income(company, &period.to)?
+            } else {
+                HashMap::new()
+            };
+            for (id, values) in self.movements(company, period)? {
+                let amount = if closing {
+                    values[3] - earlier.get(&id).copied().unwrap_or(0)
+                } else {
+                    values[1] + values[2]
+                };
+                let row = figures.entry(id).or_insert_with(|| vec![0; width]);
+                row[index] = amount;
+                if !closing {
+                    row[width - 1] += amount;
+                }
+            }
+        }
+        let labels: Vec<String> = periods
+            .iter()
+            .map(|period| {
+                if closing {
+                    period.to.clone()
+                } else {
+                    period.short()
+                }
+            })
+            .chain((!closing).then(|| "Total".to_owned()))
+            .collect();
+        let mut columns = vec![("Particulars", Text)];
+        columns.extend(labels.iter().map(|label| (label.as_str(), Money)));
+        let mut table = ReportTable::new(
+            if closing {
+                "Balances by period"
+            } else {
+                "Movement by period"
+            },
+            &self.company_name(company)?,
+            &whole.label(),
+            &columns,
+        );
+        let view = View {
+            figures: &figures,
+            width,
+            sign: 1,
+            ledgers: detail == Detail::Ledgers,
+            depth: detail.depth().max(u8::from(group.is_none())),
+        };
+        let roots: Vec<i64> = match group {
+            Some(group) => vec![group],
+            None => Category::ALL
+                .into_iter()
+                .filter_map(|category| tree.root(category))
+                .collect(),
+        };
+        for root in roots {
+            tree.print(&mut table, root, &view, 0);
+        }
+        if group.is_none() {
+            for (id, name) in tree.ledgers.get(&None).into_iter().flatten() {
+                if let Some(values) = figures.get(id) {
+                    view.row(&mut table, name, values, RowStyle::Normal, 0, Some(*id));
+                }
+            }
+        }
+        table
+            .notes
+            .push("Amounts are positive for debit and negative for credit.".into());
+        Ok(table)
+    }
+
     /// Value of stock entered as opening stock, which has no ledger posting.
     fn opening_stock_entered(&self, company: i64, through: &str) -> Result<i128> {
         let value: i64 = self.conn.read_row(
@@ -602,7 +727,7 @@ impl Store {
             }
             stock.push(self.trading(company, period)?);
         }
-        let labels: Vec<String> = periods.iter().map(Period::label).collect();
+        let labels: Vec<String> = periods.iter().map(Period::short).collect();
         let mut columns = vec![("Particulars", Text)];
         if width == 1 {
             columns.push(("Amount", Money));
@@ -612,7 +737,12 @@ impl Store {
         let mut table = ReportTable::new(
             "Profit and loss",
             &self.company_name(company)?,
-            &current.label(),
+            // Pieces of a period come with the whole at the end.
+            &periods
+                .last()
+                .filter(|last| last.from == current.from)
+                .unwrap_or(current)
+                .label(),
             &columns,
         );
         let direct: Vec<i64> = [
@@ -742,7 +872,7 @@ impl Store {
         let mut table = ReportTable::new(
             "Balance sheet",
             &self.company_name(company)?,
-            &format!("As at {}", dates[0]),
+            &format!("As at {}", dates.iter().max().unwrap_or(&dates[0])),
             &columns,
         );
         let difference = crate::opening::control_id(&self.conn, company)?;

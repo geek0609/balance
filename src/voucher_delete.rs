@@ -80,6 +80,95 @@ pub(crate) const OWNED: &[(&str, &str)] = &[
     ("invoice_revision_tax_calculations", "revision_id"),
 ];
 
+/// Orders and stock papers that can be deleted like a voucher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paper {
+    Order,
+    Quotation,
+    Note,
+    Job,
+    Batch,
+    StockJournal,
+    Adjustment,
+    Transfer,
+    Dispatch,
+    Count,
+    Production,
+}
+
+impl Paper {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Order => "orders",
+            Self::Quotation => "quotations",
+            Self::Note => "stock_notes",
+            Self::Job => "job_orders",
+            Self::Batch => "stock_batches",
+            Self::StockJournal => "stock_journals",
+            Self::Adjustment => "stock_adjustments",
+            Self::Transfer => "stock_transfers",
+            Self::Dispatch => "stock_transfer_dispatches",
+            Self::Count => "stock_counts",
+            Self::Production => "production_runs",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Order => "Order",
+            Self::Quotation => "Quotation",
+            Self::Note => "Note",
+            Self::Job => "Job work order",
+            Self::Batch => "Batch",
+            Self::StockJournal => "Stock journal",
+            Self::Adjustment => "Stock adjustment",
+            Self::Transfer => "Stock transfer",
+            Self::Dispatch => "Dispatch",
+            Self::Count => "Stock count",
+            Self::Production => "Production",
+        }
+    }
+}
+
+/// Links whose rows are part of a paper.
+const PARTS: &[(&str, &str)] = &[
+    ("order_lines", "order_id"),
+    ("order_revisions", "order_id"),
+    ("order_revision_lines", "revision_id"),
+    ("imported_order_numbers", "order_id"),
+    ("order_line_closures", "order_line_id"),
+    ("order_delivery_lots", "order_line_id"),
+    ("order_line_trade_defaults", "order_line_id"),
+    ("stock_reservations", "order_line_id"),
+    ("stock_reservation_releases", "reservation_id"),
+    ("stock_reservation_expiries", "reservation_id"),
+    ("quotation_lines", "quotation_id"),
+    ("quotation_revisions", "replacement_id"),
+    ("stock_note_lines", "note_id"),
+    ("imported_stock_note_tracking", "note_line_id"),
+    ("order_lot_assignments", "note_line_id"),
+    ("stock_note_order_allocations", "note_line_id"),
+    ("stock_note_trade_defaults", "note_line_id"),
+    ("job_components", "order_id"),
+    ("job_moves", "journal_id"),
+    ("migration_stock_links", "journal_id"),
+    ("stock_journal_entries", "journal_id"),
+    ("stock_journal_allocations", "entry_id"),
+    ("stock_count_lines", "stock_count_id"),
+    ("production_movements", "run_id"),
+    ("stock_receipt_costs", "adjustment_id"),
+];
+
+/// The columns of a paper's rows that name its stock movements.
+const MOVEMENTS: &[(&str, &[&str])] = &[
+    (
+        "stock_note_lines",
+        &["adjustment_id", "reversal_adjustment_id"],
+    ),
+    ("stock_journal_allocations", &["adjustment_id"]),
+    ("stock_count_lines", &["adjustment_id"]),
+    ("production_movements", &["adjustment_id"]),
+];
+
 /// Why a link stops the deletion, and what to do about it.
 fn obstacle(table: &str, column: &str) -> &'static str {
     match (table, column) {
@@ -107,6 +196,30 @@ fn obstacle(table: &str, column: &str) -> &'static str {
         ("payroll_payments", "accrual_id") => "The salary is paid. Delete the payment first",
         ("invoice_credit_refunds" | "invoice_credit_allocations", _) => {
             "The credit is refunded or used on another bill. Undo that first"
+        }
+        ("invoice_order_links" | "invoice_order_allocations" | "stock_note_invoices", _) => {
+            "It is invoiced. Delete the invoice first"
+        }
+        ("stock_notes" | "stock_note_order_allocations", _) => {
+            "Goods are delivered or received against it. Delete the note first"
+        }
+        ("stock_returns" | "stock_return_lines", _) => {
+            "Goods of it were returned. The return stays in the books"
+        }
+        ("quotation_revisions", _) => "A later quotation replaces it. Delete that one first",
+        ("job_moves", _) => {
+            "Goods are moved for it. Delete those stock journals first, or close the order"
+        }
+        ("stock_journal_reversals", _) => {
+            "It is reversed or reverses another one. The pair stays in the books"
+        }
+        ("stock_transfer_arrivals", _) => "Some of it has arrived. Send it back instead",
+        ("stock_note_lines", _) => "It belongs to a delivery or receipt note. Delete the note",
+        ("stock_count_lines", _) => "It belongs to a stock count. Delete the count",
+        ("stock_journal_allocations", _) => "It belongs to a stock journal. Delete the journal",
+        ("production_movements", _) => "It belongs to a production. Delete the production",
+        ("invoice_return_lines" | "invoice_reversal_stock", _) => {
+            "It belongs to a credit or debit note. Delete the note"
         }
         ("opening_balances" | "opening_balance_clears" | "opening_bills", _) => {
             "It holds an opening balance. Change the opening balance instead"
@@ -344,6 +457,155 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Take a mistaken order or stock paper out of the books, with the stock
+    /// it moved. What was built on it has to go first.
+    pub fn delete_paper(&mut self, company: i64, paper: Paper, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let table = paper.table();
+        let known: bool = tx.read_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1 AND company_id = ?2)"),
+            params![id, company],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Err(Error::Validation(format!(
+                "{} not found in this company",
+                paper.label()
+            )));
+        }
+        let mut orders = Vec::new();
+        match paper {
+            // The quotation is open again.
+            Paper::Order => {
+                tx.change(
+                    "UPDATE quotations SET order_id = NULL, converted_at = NULL WHERE order_id = ?1",
+                    [id],
+                )?;
+            }
+            Paper::Note => {
+                orders = tx
+                    .prepare_cached(
+                        "SELECT order_id FROM stock_notes WHERE id = ?1 AND order_id IS NOT NULL
+                         UNION SELECT a.order_id FROM stock_note_order_allocations a
+                            JOIN stock_note_lines l ON l.id = a.note_line_id WHERE l.note_id = ?1",
+                    )?
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+            }
+            _ => {}
+        }
+        let links = links(&tx)?;
+        let mut found = Vec::new();
+        collect(&tx, &links, PARTS, table, id, &mut found)?;
+        let mut movements = Vec::new();
+        for (table, row) in &found {
+            for (_, columns) in MOVEMENTS.iter().filter(|(name, _)| name == table) {
+                for column in *columns {
+                    movements.extend(tx.read_row(
+                        &format!("SELECT {column} FROM {table} WHERE rowid = ?1"),
+                        [row],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )?);
+                }
+            }
+        }
+        // The links are checked together at the end, so the order is free.
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        delete_rows(&tx, &found)?;
+        let mut moved = Vec::new();
+        for movement in &movements {
+            collect(
+                &tx,
+                &links,
+                PARTS,
+                "stock_adjustments",
+                *movement,
+                &mut moved,
+            )?;
+        }
+        delete_rows(&tx, &moved)?;
+        if !matches!(
+            paper,
+            Paper::Order | Paper::Quotation | Paper::Job | Paper::Batch
+        ) {
+            crate::stock_policy::check_import(&tx, company)?;
+        }
+        for order in orders {
+            crate::stock_reservations::check_order_coverage(&tx, order)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stock entries that have no other list: adjustments, transfers,
+    /// dispatches, counts and production, with what names them for deleting.
+    pub fn stock_entries_table(
+        &self,
+        company: i64,
+        period: &crate::reports::Period,
+    ) -> Result<crate::tables::ReportTable> {
+        use crate::tables::{ColumnKind as Column, ReportTable};
+        let mut table = ReportTable::new(
+            "Stock entries",
+            &self.company_name(company)?,
+            &period.label(),
+            &[
+                ("Kind", Column::Text),
+                ("Id", Column::Count),
+                ("Date", Column::Date),
+                ("Number", Column::Text),
+                ("Item", Column::Text),
+                ("Quantity", Column::Quantity),
+                ("Reason", Column::Text),
+            ],
+        );
+        let mut statement = self.conn.prepare_cached(
+            "SELECT 'adjustment', a.id, a.date AS day, '', i.name, a.quantity, a.reason
+             FROM stock_adjustments a JOIN stock_items i ON i.id = a.item_id
+             WHERE a.company_id = ?1 AND a.date BETWEEN ?2 AND ?3
+               AND a.id NOT IN (SELECT adjustment_id FROM stock_note_lines WHERE adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT reversal_adjustment_id FROM stock_note_lines WHERE reversal_adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT adjustment_id FROM stock_journal_allocations WHERE adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT adjustment_id FROM stock_count_lines WHERE adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT adjustment_id FROM production_movements WHERE adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT adjustment_id FROM stock_return_lines WHERE adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT reversal_adjustment_id FROM stock_return_lines WHERE reversal_adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT adjustment_id FROM invoice_return_lines WHERE adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT reversal_adjustment_id FROM invoice_return_lines WHERE reversal_adjustment_id IS NOT NULL)
+               AND a.id NOT IN (SELECT adjustment_id FROM invoice_reversal_stock WHERE adjustment_id IS NOT NULL)
+             UNION ALL
+             SELECT 'transfer', t.id, t.date, '', i.name, t.quantity, t.reason
+             FROM stock_transfers t JOIN stock_items i ON i.id = t.item_id
+             WHERE t.company_id = ?1 AND t.date BETWEEN ?2 AND ?3
+             UNION ALL
+             SELECT 'dispatch', t.id, t.date, t.reference, i.name, t.quantity, t.reason
+             FROM stock_transfer_dispatches t JOIN stock_items i ON i.id = t.item_id
+             WHERE t.company_id = ?1 AND t.date BETWEEN ?2 AND ?3
+             UNION ALL
+             SELECT 'count', id, date, reference, '', NULL, notes FROM stock_counts
+             WHERE company_id = ?1 AND date BETWEEN ?2 AND ?3
+             UNION ALL
+             SELECT 'production', r.id, r.date, r.reference, i.name, NULL, r.narration
+             FROM production_runs r JOIN material_revisions m ON m.id = r.revision_id
+             JOIN bills_of_materials b ON b.id = m.bill_id JOIN stock_items i ON i.id = b.item_id
+             WHERE r.company_id = ?1 AND r.date BETWEEN ?2 AND ?3
+             ORDER BY day, 1, 2",
+        )?;
+        let mut rows = statement.query(params![company, period.from, period.to])?;
+        while let Some(r) = rows.next()? {
+            table.push(vec![
+                r.get::<_, String>(0)?.into(),
+                r.get::<_, i64>(1)?.into(),
+                r.get::<_, String>(2)?.into(),
+                r.get::<_, String>(3)?.into(),
+                r.get::<_, String>(4)?.into(),
+                r.get::<_, Option<i64>>(5)?.into(),
+                r.get::<_, String>(6)?.into(),
+            ]);
+        }
+        Ok(table)
     }
 
     /// Numbers used up by cancelled vouchers of a type.

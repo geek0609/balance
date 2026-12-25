@@ -11,6 +11,7 @@ use crate::{
     },
     stock_transit::{StockArrivalDraft, StockDispatchDraft},
     tables::{Cell, ColumnKind as Column, ReportTable},
+    voucher_delete::Paper,
     Error, Result,
 };
 use serde_json::{json, Value};
@@ -69,6 +70,63 @@ pub(super) const COMMANDS: &[Command] = &[
                 .store
                 .reverse_stock_journal(company, id, &date, &number, &reason)?;
             done(undo, format!("Stock journal {number} saved"))
+        },
+    },
+    Command {
+        name: "stock delete-journal",
+        about: "Delete a mistaken stock journal, also one of a job work order",
+        writes: true,
+        args: &[JOURNAL],
+        run: |c| {
+            let company = c.company()?;
+            let list: Vec<_> = c
+                .store
+                .stock_journals(company)?
+                .into_iter()
+                .map(|j| (j.id, j.reference))
+                .collect();
+            let id = by_number("stock journal", c.text("journal"), &list)?;
+            super::documents::delete(c, company, Paper::StockJournal, id)
+        },
+    },
+    Command {
+        name: "stock entries",
+        about: "Adjustments, transfers, dispatches, counts and production with their ids",
+        writes: false,
+        args: &[FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(
+                c.store.stock_entries_table(company, &period)?,
+            ))
+        },
+    },
+    Command {
+        name: "stock delete",
+        about: "Delete a mistaken stock entry by its kind and id, as stock entries lists them",
+        writes: true,
+        args: &[
+            arg(
+                "kind",
+                Choice(&["adjustment", "transfer", "dispatch", "count", "production"]),
+                "Kind of entry",
+            )
+            .must()
+            .bare(),
+            arg("id", Number, "Id").must().bare(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let paper = match c.text("kind") {
+                "transfer" => Paper::Transfer,
+                "dispatch" => Paper::Dispatch,
+                "count" => Paper::Count,
+                "production" => Paper::Production,
+                _ => Paper::Adjustment,
+            };
+            let id = c.number("id")?.unwrap_or(0);
+            super::documents::delete(c, company, paper, id)
         },
     },
     Command {
@@ -221,6 +279,22 @@ pub(super) const COMMANDS: &[Command] = &[
                 c.date("expires")?.as_deref(),
             )?;
             done(id, format!("Batch {} created", c.text("name")))
+        },
+    },
+    Command {
+        name: "batch delete",
+        about: "Delete a batch that nothing uses",
+        writes: true,
+        args: &[
+            arg("item", Name, "Stock item").must(),
+            arg("batch", Name, "Batch").must().bare(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let id = batch(c, company, item, c.optional("batch"))?
+                .ok_or_else(|| Error::Validation("Name the batch".into()))?;
+            super::documents::delete(c, company, Paper::Batch, id)
         },
     },
     Command {

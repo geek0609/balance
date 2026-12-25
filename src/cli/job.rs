@@ -208,6 +208,17 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "job delete",
+        about: "Delete a mistaken job work order that nothing was moved for",
+        writes: true,
+        args: &[ORDER],
+        run: |c| {
+            let company = c.company()?;
+            let id = find(c, company)?.id;
+            super::documents::delete(c, company, crate::voucher_delete::Paper::Job, id)
+        },
+    },
+    Command {
         name: "job stock",
         about: "Material lying with workers, or customers' material here, by the day it was sent",
         writes: false,
