@@ -5,8 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
-import urllib.request
 import sys
+import time
+import urllib.error
+import urllib.request
 
 def command(*args):
     return subprocess.check_output(args, text=True, encoding='utf-8').strip()
@@ -65,8 +67,18 @@ SOFTWARE.
 
 def fetch_at_revision(repository, revision, filename):
     url = f'https://raw.githubusercontent.com/{repository}/{revision}/{filename}'
-    with urllib.request.urlopen(url, timeout=20) as response:
-        return response.read()
+    attempts = 5
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=20) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError) as error:
+            # A missing file stays missing; a busy server may answer later.
+            code = getattr(error, 'code', None)
+            lasting = code is not None and code < 500 and code != 429
+            if lasting or attempt == attempts:
+                raise
+            time.sleep(2 ** attempt)
 
 def collect(package):
     name, version = package['name'], package['version']
