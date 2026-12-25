@@ -125,8 +125,10 @@ impl App {
                 .hint_text("Voucher ID, reference or ledger"),
         );
         ui.small("Showing up to 100 income and expense postings.");
-        let postings = match self.store.cost_postings(company, &self.cost_screen.search) {
-            Ok(postings) => postings,
+        let search = self.cost_screen.search.clone();
+        let name = format!("cost postings {company} {search}");
+        let postings = match self.remember(name, |store| store.cost_postings(company, &search)) {
+            Ok(postings) => postings.to_vec(),
             Err(error) => {
                 self.failure(error);
                 return;

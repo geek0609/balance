@@ -55,6 +55,17 @@ impl App {
             store.invoices(company)
         })
     }
+
+    /// What can be settled, with captions.
+    pub(crate) fn open_bills(
+        &self,
+        company: i64,
+    ) -> Result<Rc<Vec<(balance::inventory::BillSettlementTarget, String)>>> {
+        let invoices = self.all_invoices(company)?;
+        self.remember(format!("open bills {company}"), |_| {
+            Ok(crate::outstanding_bill_choices(invoices.iter()))
+        })
+    }
 }
 
 pub(crate) fn more_rows(ui: &mut eframe::egui::Ui, all: usize) {

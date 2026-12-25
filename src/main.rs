@@ -3605,18 +3605,21 @@ impl App {
                 return;
             }
         };
-        let mut item_batches = std::collections::HashMap::new();
-        for item in &items {
-            match self.store.stock_batches(company, item.id) {
-                Ok(batches) => {
-                    item_batches.insert(item.id, batches);
-                }
-                Err(e) => {
-                    self.failure(e);
-                    return;
-                }
+        let item_batches = match self.remember(format!("batches {company}"), |store| {
+            let batches = |item: &balance::inventory::StockItem| {
+                Ok((item.id, store.stock_batches(company, item.id)?))
+            };
+            items
+                .iter()
+                .map(batches)
+                .collect::<balance::Result<std::collections::HashMap<_, _>>>()
+        }) {
+            Ok(batches) => batches,
+            Err(e) => {
+                self.failure(e);
+                return;
             }
-        }
+        };
         let locations = match self.store.stock_locations(company) {
             Ok(v) => v,
             Err(e) => {
@@ -4443,7 +4446,13 @@ impl App {
             Ok(invoices) => {
                 crate::theme::section(ui, "Record a receipt or payment");
                 ui.small("Choose outstanding bills of the same party and type.");
-                let bill_choices = outstanding_bill_choices(invoices.iter());
+                let bill_choices = match self.open_bills(company) {
+                    Ok(choices) => choices,
+                    Err(e) => {
+                        self.failure(e);
+                        return;
+                    }
+                };
                 pick_settlement_bill(
                     ui,
                     "settlement-bill",
