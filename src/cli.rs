@@ -4173,6 +4173,7 @@ mod tests {
             get(&all[4], &[8, 24, 28, 32, 33]),
             ["PANNOTAVBL", "3000.00", "5.0000", "A", "AB12345678"]
         );
+        assert_eq!(get(&all[1], &[49]), [""]);
         let sold = records("143");
         assert_eq!(get(&sold[0], &[3]), ["TC1"]);
         assert_eq!(
@@ -4214,6 +4215,7 @@ mod tests {
         run("payroll pay-tax 2026-05 --bank Bank --challan 41 --branch-code 0510001 --date 2026-06-06");
         let paid = records("138");
         assert_eq!(get(&paid[0], &[3]), ["SL1"]);
+        assert_eq!(get(&paid[1], &[49]), ["0"]);
         assert_eq!(
             get(&paid[4], &[8, 12, 17]),
             ["20000.00", "20000.00", "00041"]

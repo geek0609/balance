@@ -587,6 +587,10 @@ impl Store {
                 ),
             )
             .set(69, gstin.clone());
+        if form == Form::Salaries {
+            // Salary details only come with the last quarter.
+            record = record.set(49, "0");
+        }
         for (index, line) in address.into_iter().enumerate() {
             record = record.set(21 + index, line);
         }
