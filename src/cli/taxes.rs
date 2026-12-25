@@ -3,6 +3,7 @@ use super::{
     amount, arg, done, lookup::*, trade, Arg, Command, Context, Kind::*, Output, FROM, TO,
 };
 use crate::{
+    foreign_tax::{nature, ForeignPayment},
     format_amount,
     gst::{format_percent, parse_percent},
     inventory::InvoiceKind,
@@ -16,8 +17,8 @@ use serde_json::json;
 const LIMIT: &str = "Amount, or none";
 const FORM: Arg = arg(
     "form",
-    Choice(&["140", "143", "138"]),
-    "140 for payments, 143 for tax collected, 138 for salaries. Defaults to 140",
+    Choice(&["140", "144", "143", "138"]),
+    "140 for payments, 144 for payments abroad, 143 for tax collected, 138 for salaries. Defaults to 140",
 );
 const QUARTER: Arg = arg(
     "quarter",
@@ -99,6 +100,10 @@ pub(super) const COMMANDS: &[Command] = &[
             trade::DATE,
             arg("tax", Amount, "Use this tax instead, such as with a lower rate certificate"),
             arg("certificate", Text, "Number of the certificate for a lower rate, for the quarterly statement"),
+            arg("nature", Text, "What a payment abroad is: royalty, technical-fees, interest, dividend, investment-income, other or a code of Form 144"),
+            arg("treaty-rate", Text, "Percent under a tax treaty, for a payment abroad"),
+            arg("grossed-up", Flag, "You bear the tax of the party abroad, and the amount includes it"),
+            arg("remittance-form", Text, "Acknowledgement number of the remittance form (15CA)"),
             arg("reason", Text, "Letter of the quarterly statement for tax at another rate. A for a certificate and C for no PAN are filled in"),
             trade::NUMBER,
             trade::NARRATION,
@@ -186,6 +191,45 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("phone", Text, "Ten-digit phone number"),
         ],
         run: deductor,
+    },
+    Command {
+        name: "tds foreign-party",
+        about: "Mark a party as abroad, for Form 144. Its country, address, email and phone come from its ledger. Options left out stay as they are",
+        writes: true,
+        args: &[
+            arg("party", Name, "Party ledger").must().bare(),
+            arg(
+                "status",
+                Choice(&["company", "individual", "undivided-family", "association", "association-of-companies", "cooperative", "firm", "body-of-individuals", "artificial-person", "other"]),
+                "What the party is. Defaults to what its PAN says",
+            ),
+            arg("tax-id", Text, "Tax number in its own country"),
+            arg("opted-out", Choice(&["yes", "no"]), "Whether it opted out of the usual tax regime in India. Defaults to no"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "party")?;
+            let mut party = c.store.foreign_party(company, ledger)?.unwrap_or_default();
+            if let Some(status) = c.optional("status") {
+                status.clone_into(&mut party.status);
+            }
+            if let Some(tax_id) = c.optional("tax-id") {
+                tax_id.clone_into(&mut party.tax_id);
+            }
+            if let Some(answer) = c.optional("opted-out") {
+                party.opted_out = answer == "yes";
+            }
+            c.store.save_foreign_party(company, ledger, &party)?;
+            let profile = c.store.ledger_profile(company, ledger)?;
+            Ok(Output::Value(json!({
+                "message": "Party saved as abroad",
+                "status": party.status,
+                "tax_id": party.tax_id,
+                "opted_out": party.opted_out,
+                "country": profile.country,
+                "address": profile.address,
+            })))
+        },
     },
     Command {
         name: "tds return-check",
@@ -498,11 +542,18 @@ fn deduct(c: &mut Context<'_>) -> Result<Output> {
         },
         str::to_owned,
     );
+    let abroad = ForeignPayment {
+        nature: c.optional("nature").map(nature).transpose()?,
+        treaty_rate: c.optional("treaty-rate").map(parse_percent).transpose()?,
+        grossed_up: c.flag("grossed-up"),
+        remittance: c.text("remittance-form").to_owned(),
+    };
     let certificate = c.text("certificate").to_owned();
     let reason = c.text("reason").to_uppercase();
     let (working, voucher) = c.store.deduct_tds(
         company,
         &Deduction {
+            abroad,
             section: &section,
             party,
             base,

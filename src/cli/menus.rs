@@ -130,6 +130,7 @@ pub const GST: Menu = &[
             ("tds return-check", "Check a quarterly statement"),
             ("tds return-file", "Quarterly statement file"),
             ("tds deductor", "TAN and person responsible"),
+            ("tds foreign-party", "Party abroad"),
             ("tds sections", "Sections and rates"),
             ("tds section", "Change a section"),
             ("tds setup", "Add common sections"),

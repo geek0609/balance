@@ -1,9 +1,10 @@
 //! Quarterly statements of tax deducted and collected, as the text files that
 //! Protean's file validation utility takes. The layout is version 1.2 for tax
 //! years from 2026-27: Form 138 for salaries, 140 for other payments to
-//! residents and 143 for tax collected at source.
+//! residents, 144 for payments abroad and 143 for tax collected at source.
 use crate::sharing::Cached as _;
 use crate::{
+    foreign_tax::{self, STATUSES},
     gst::{state_code, valid_gstin},
     parse_date,
     payroll::PayHeadKind,
@@ -72,6 +73,7 @@ pub struct TaxDeductor {
 pub enum Form {
     Salaries,
     Payments,
+    Abroad,
     Collections,
 }
 
@@ -81,20 +83,22 @@ impl Form {
             "138" => Ok(Self::Salaries),
             "140" => Ok(Self::Payments),
             "143" => Ok(Self::Collections),
-            _ => Err(Error::Validation("Choose form 138, 140 or 143".into())),
+            "144" => Ok(Self::Abroad),
+            _ => Err(Error::Validation("Choose form 138, 140, 143 or 144".into())),
         }
     }
     fn number(self) -> &'static str {
         match self {
             Self::Salaries => "138",
             Self::Payments => "140",
+            Self::Abroad => "144",
             Self::Collections => "143",
         }
     }
     fn file_type(self) -> &'static str {
         match self {
             Self::Salaries => "SL1",
-            Self::Payments => "NS1",
+            Self::Payments | Self::Abroad => "NS1",
             Self::Collections => "TC1",
         }
     }
@@ -106,6 +110,7 @@ impl Form {
                 code,
                 1004..=1006 | 1008 | 1009 | 1011..=1024 | 1026..=1031 | 1033..=1035 | 1037 | 1038 | 1058..=1067
             ),
+            (Self::Abroad, Ok(code)) => matches!(code, 1004 | 1039..=1057),
             (Self::Collections, Ok(code)) => matches!(code, 1068..=1092),
             (_, Err(_)) => false,
         }
@@ -146,6 +151,30 @@ struct Party {
     rate: i64,
     reason: String,
     certificate: String,
+    abroad: Option<Abroad>,
+}
+
+/// The rest of a payment to someone abroad.
+struct Abroad {
+    status: String,
+    opted_out: bool,
+    nature: Option<i64>,
+    country: String,
+    grossed_up: bool,
+    treaty: bool,
+    remittance: String,
+    address: String,
+    email: String,
+    phone: String,
+    tax_id: String,
+}
+
+fn yes(value: bool) -> &'static str {
+    if value {
+        "Y"
+    } else {
+        "N"
+    }
 }
 
 fn valid_tan(text: &str) -> bool {
@@ -618,7 +647,8 @@ impl Store {
         let mut statement = self.conn.prepare(&format!(
             "SELECT d.id, d.challan, d.branch_code, dv.date, d.interest, d.fee,
                     (SELECT SUM(amount) FROM postings WHERE voucher_id = d.voucher_id AND amount > 0),
-                    l.name, e.pan, e.code, e.date, e.taxed_base, e.tax, e.rate, e.reason, e.certificate
+                    l.name, e.pan, e.code, e.date, e.taxed_base, e.tax, e.rate, e.reason, e.certificate,
+                    e.party_ledger_id, e.nature, e.treaty, e.grossed_up, e.remittance
              FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id
              JOIN ledgers l ON l.id = e.party_ledger_id {DEPOSIT}
              LEFT JOIN vouchers dv ON dv.id = d.voucher_id
@@ -634,6 +664,13 @@ impl Store {
         let mut challans: BTreeMap<(NaiveDate, i64), PaidChallan> = BTreeMap::new();
         while let Some(r) = rows.next()? {
             let name: String = r.get(7)?;
+            let code: String = r.get(9)?;
+            let ledger: i64 = r.get(16)?;
+            let foreign = self.foreign_party(company, ledger)?;
+            let is_abroad = foreign.is_some() || foreign_tax::abroad(&code);
+            if form != Form::Collections && is_abroad != (form == Form::Abroad) {
+                continue;
+            }
             let date = parse_date(&r.get::<_, String>(10)?)?;
             let (amount, tax, rate): (i64, i64, i64) = (r.get(11)?, r.get(12)?, r.get(13)?);
             let Some(deposit) = r.get::<_, Option<i64>>(0)? else {
@@ -657,6 +694,31 @@ impl Store {
             } else {
                 (i128::from(tax) * 1_000_000 + i128::from(amount) / 2) / i128::from(amount)
             };
+            let abroad = if form == Form::Abroad {
+                let details = Abroad {
+                    status: String::new(),
+                    opted_out: false,
+                    nature: r.get(17)?,
+                    country: String::new(),
+                    treaty: r.get(18)?,
+                    grossed_up: r.get(19)?,
+                    remittance: r.get(20)?,
+                    address: String::new(),
+                    email: String::new(),
+                    phone: String::new(),
+                    tax_id: String::new(),
+                };
+                Some(self.abroad(
+                    company,
+                    (ledger, &name),
+                    foreign.unwrap_or_default(),
+                    details,
+                    (&code, &pan, &reason, rate as i64),
+                    problems,
+                )?)
+            } else {
+                None
+            };
             let entry = PaidChallan {
                 serial: r.get::<_, String>(1)?.trim().to_owned(),
                 branch_code: r.get(2)?,
@@ -673,16 +735,81 @@ impl Store {
                 .push(Party {
                     name: clean(&name, 75),
                     pan,
-                    code: r.get(9)?,
+                    code,
                     date,
                     amount,
                     tax,
                     rate: rate as i64,
                     reason,
                     certificate: r.get(15)?,
+                    abroad,
                 });
         }
         Ok(challans.into_values().collect())
+    }
+
+    /// Fill in what is known about a party abroad, and note what is missing.
+    fn abroad(
+        &self,
+        company: i64,
+        (ledger, name): (i64, &str),
+        party: foreign_tax::ForeignParty,
+        mut details: Abroad,
+        (code, pan, reason, rate): (&str, &str, &str, i64),
+        problems: &mut Vec<String>,
+    ) -> Result<Abroad> {
+        let profile = self.ledger_profile(company, ledger)?;
+        details.status = match STATUSES.iter().find(|(known, _)| *known == party.status) {
+            Some((_, status)) => (*status).to_owned(),
+            None if !pan.is_empty() => buyer_kind(pan).to_owned(),
+            None => {
+                problems.push(format!("{name}: give its --status with tds foreign-party"));
+                String::new()
+            }
+        };
+        details.opted_out = party.opted_out;
+        details.tax_id = party.tax_id;
+        match foreign_tax::country(&profile.country) {
+            Some(country) if country != "113" => details.country = country.to_owned(),
+            _ => problems.push(format!(
+                "{name}: \"{}\" is not a country abroad that Form 144 knows. Correct it with ledger update --country",
+                profile.country
+            )),
+        }
+        if let Err(Error::Validation(problem)) = foreign_tax::check_nature(code, details.nature) {
+            problems.push(format!("{name}: {problem}"));
+        }
+        details.address = clean(&profile.address.replace(['\n', '\r'], " "), 150);
+        details.email = email(&profile.email).unwrap_or_default();
+        details.phone = [&profile.phone, &profile.mobile]
+            .into_iter()
+            .map(|text| {
+                text.chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .find(|digits| (5..=15).contains(&digits.len()))
+            .unwrap_or_default();
+        // Without a PAN these stand in for it, or the rate is at least 20%.
+        if pan.is_empty()
+            && reason == "C"
+            && rate < 200_000
+            && matches!(details.nature, Some(16 | 21 | 27 | 49))
+        {
+            for (value, what) in [
+                (&details.address, "address with ledger update"),
+                (&details.email, "email address with ledger update"),
+                (&details.phone, "phone number with ledger update"),
+                (&details.tax_id, "--tax-id with tds foreign-party"),
+            ] {
+                if value.is_empty() {
+                    problems.push(format!(
+                        "{name}: there is no PAN and less than 20% tax, so give its {what}"
+                    ));
+                }
+            }
+        }
+        Ok(details)
     }
 
     fn salary_challans(
@@ -741,6 +868,7 @@ impl Store {
                     rate: 0,
                     reason: if known { "" } else { "C" }.into(),
                     certificate: String::new(),
+                    abroad: None,
                 });
             party.amount += gross;
             party.tax += tax;
@@ -890,6 +1018,22 @@ impl Statement {
         match self.form {
             Form::Salaries => record.set(29, day(challan.date)),
             Form::Payments => record.set(28, rate),
+            Form::Abroad => match &party.abroad {
+                None => record.set(28, rate),
+                Some(abroad) => record
+                    .set(12, abroad.status.clone())
+                    .set(14, yes(abroad.opted_out))
+                    .set(16, abroad.nature.map(|n| n.to_string()).unwrap_or_default())
+                    .set(17, abroad.country.clone())
+                    .set(21, yes(abroad.grossed_up))
+                    .set(28, rate)
+                    .set(30, if abroad.treaty { "B" } else { "A" })
+                    .set(31, abroad.remittance.clone())
+                    .set(37, abroad.address.clone())
+                    .set(38, abroad.email.clone())
+                    .set(39, abroad.phone.clone())
+                    .set(41, abroad.tax_id.clone()),
+            },
             // Buyers are taken to be residents under the usual regime.
             Form::Collections => record
                 .set(11, "N")
@@ -955,7 +1099,8 @@ impl Statement {
         }
         table.notes.push(match self.form {
             Form::Salaries => "Employees without tax in the quarter are left out.",
-            Form::Payments => "Bills without tax are left out, and payments to people abroad belong on Form 144, which is not made here.",
+            Form::Payments => "Bills without tax are left out, and payments to people abroad are on Form 144.",
+            Form::Abroad => "Payments without tax are left out.",
             Form::Collections => "Sales without tax are left out. Buyers are entered as residents who did not opt out of the usual regime.",
         }.into());
         table

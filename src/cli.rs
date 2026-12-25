@@ -4026,6 +4026,134 @@ mod tests {
     }
 
     #[test]
+    fn payments_abroad_go_on_form_144() {
+        let desk = Desk::new("abroad");
+        desk.traders();
+        let call = |line: &str| {
+            let words = words(line);
+            desk.call(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let run = |line: &str| {
+            let (code, value) = call(line);
+            assert_eq!(code, 0, "{line}: {value}");
+            value
+        };
+        run(r#"ledger create "TDS Payable" --under "Duties & Taxes""#);
+        run(r#"ledger create Globex --under "Sundry Creditors""#);
+        run(r#"tds setup --ledger "TDS Payable""#);
+        run(
+            r#"tds section "Payments abroad" --rate 20.8 --no-pan-rate 20.8 --code 1057 --ledger "TDS Payable""#,
+        );
+        run(
+            r#"company update --address "12 Long Bazaar Street" --state Maharashtra --pincode 411005 --email office@traders.example --phone 2055501234"#,
+        );
+        run(
+            r#"tds deductor --tan pnet01234f --pan AABCT1234C --kind company --person "S. Rao" --designation Director --person-pan ABCPR1234K"#,
+        );
+        let deduct = r#"tds deduct --section "Payments abroad" --party Globex --amount 100000 --date 2026-05-02"#;
+        assert!(call(deduct).1.to_string().contains("--nature"));
+        assert!(call(&format!("{deduct} --nature 71"))
+            .1
+            .to_string()
+            .contains("royalty"));
+        assert!(call(&format!(
+            "{deduct} --nature royalty --treaty-rate 10 --tax 5"
+        ))
+        .1
+        .to_string()
+        .contains("not both"));
+        run(&format!(
+            "{deduct} --nature royalty --treaty-rate 10 --remittance-form 123456789012345"
+        ));
+        run(&format!("{deduct} --nature technical-fees --grossed-up"));
+        run("tds deduct --section Contracts --party Metro --amount 40000 --date 2026-05-02");
+        run(
+            r#"tds deposit --section "Payments abroad" --up-to 2026-06-30 --bank Bank --challan 34 --branch-code 0510001 --date 2026-07-06"#,
+        );
+        run(
+            r#"tds deposit --section Contracts --up-to 2026-06-30 --bank Bank --challan 35 --branch-code 0510001 --date 2026-07-06"#,
+        );
+        let file = |form: &str| {
+            call(&format!(
+                "tds return-file --form {form} --quarter Q1 --year 2026"
+            ))
+        };
+        let problems = file("144").1.to_string();
+        for part in ["--status", "--country", "--tax-id", "address", "phone"] {
+            assert!(problems.contains(part), "{part}: {problems}");
+        }
+        run(
+            r#"ledger update Globex --country Singapore --address "1 Harbour Road" --email pay@globex.example --phone "+65 5550 1234""#,
+        );
+        run("tds foreign-party Globex --status company --tax-id 201912345K");
+        let records = |form: &str| -> Vec<Vec<String>> {
+            let (code, value) = file(form);
+            assert_eq!(code, 0, "{value}");
+            value["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .map(|line| line.split('^').map(str::to_owned).collect())
+                .collect()
+        };
+        let get = |record: &[String], fields: &[usize]| -> Vec<String> {
+            fields.iter().map(|at| record[at - 1].clone()).collect()
+        };
+        let all = records("144");
+        assert_eq!(all.len(), 5);
+        assert_eq!(get(&all[0], &[3]), ["NS1"]);
+        assert_eq!(get(&all[1], &[5, 47]), ["144", "30800.00"]);
+        let fields = [8, 12, 14, 15, 16, 17, 21, 24, 28, 30, 31, 32];
+        assert_eq!(
+            get(&all[3], &fields),
+            [
+                "PANNOTAVBL",
+                "1",
+                "N",
+                "1057",
+                "49",
+                "221",
+                "N",
+                "10000.00",
+                "10.0000",
+                "B",
+                "123456789012345",
+                "C"
+            ]
+        );
+        assert_eq!(
+            get(&all[3], &[37, 38, 39, 41]),
+            [
+                "1 Harbour Road",
+                "pay@globex.example",
+                "6555501234",
+                "201912345K"
+            ]
+        );
+        assert_eq!(
+            get(&all[4], &fields),
+            [
+                "PANNOTAVBL",
+                "1",
+                "N",
+                "1057",
+                "21",
+                "221",
+                "Y",
+                "20800.00",
+                "20.8000",
+                "A",
+                "",
+                "C"
+            ]
+        );
+        // The form for residents leaves them out.
+        let home = records("140");
+        assert_eq!(home.len(), 4);
+        assert_eq!(get(&home[3], &[9]), ["Metro"]);
+    }
+
+    #[test]
     fn quarterly_tax_statements_follow_the_layout() {
         let desk = Desk::new("statements");
         desk.traders();

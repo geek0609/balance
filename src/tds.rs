@@ -2,6 +2,7 @@
 //! The rates, limits and codes are the company's own settings.
 use crate::sharing::Cached as _;
 use crate::{
+    foreign_tax::{check_nature, ForeignPayment},
     insert_voucher_draft,
     inventory::{
         insert_settlement_on_connection, ledger_category, BillSettlementAllocation,
@@ -203,6 +204,8 @@ pub struct Deduction<'a> {
     /// Letter and certificate of the return for tax at another rate.
     pub reason: &'a str,
     pub certificate: &'a str,
+    /// For a payment abroad.
+    pub abroad: ForeignPayment,
     pub number: &'a str,
     pub narration: &'a str,
 }
@@ -469,6 +472,31 @@ impl Store {
     ) -> Result<(Working, Option<i64>)> {
         let mut working = self.work_out_tds(company, d.section, d.party, d.base, d.date)?;
         let date = parse_date(d.date)?.to_string();
+        if d.abroad.nature.is_some() || crate::foreign_tax::abroad(&working.code) {
+            check_nature(&working.code, d.abroad.nature)?;
+        }
+        let remittance = d.abroad.remittance.trim().to_uppercase();
+        if remittance.len() > 26 || !remittance.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::Validation(
+                "The acknowledgement of the remittance form has up to 26 letters and digits".into(),
+            ));
+        }
+        if let Some(rate) = d.abroad.treaty_rate {
+            if d.tax.is_some() {
+                return Err(Error::Validation(
+                    "Give the treaty rate or the tax, not both".into(),
+                ));
+            }
+            if !(0..=100_000).contains(&rate) {
+                return Err(Error::Validation(
+                    "A rate is between 0 and 100 percent".into(),
+                ));
+            }
+            working.rate = rate;
+            let tax = (i128::from(working.taxed_base) * i128::from(rate) + 5_000_000) / 10_000_000;
+            working.tax = i64::try_from(tax * 100)
+                .map_err(|_| Error::Validation("The amount is too large".into()))?;
+        }
         if let Some(tax) = d.tax {
             if tax < 0 || tax > d.base {
                 return Err(Error::Validation(
@@ -558,9 +586,9 @@ impl Store {
             )?)
         };
         tx.change(
-            "INSERT INTO tds_entries(company_id, section_id, party_ledger_id, invoice_id, voucher_id, date, base, taxed_base, rate, tax, code, pan, reason, certificate)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![company, d.section.id, d.party, d.invoice.map(|i| i.id), voucher, date, d.base, working.taxed_base, working.rate, working.tax, working.code, working.pan, reason, certificate],
+            "INSERT INTO tds_entries(company_id, section_id, party_ledger_id, invoice_id, voucher_id, date, base, taxed_base, rate, tax, code, pan, reason, certificate, nature, treaty, grossed_up, remittance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![company, d.section.id, d.party, d.invoice.map(|i| i.id), voucher, date, d.base, working.taxed_base, working.rate, working.tax, working.code, working.pan, reason, certificate, d.abroad.nature, d.abroad.treaty_rate.is_some(), d.abroad.grossed_up, remittance],
         )?;
         tx.commit()?;
         Ok((working, voucher))
@@ -959,6 +987,7 @@ mod tests {
                 .deduct_tds(
                     company,
                     &Deduction {
+                        abroad: Default::default(),
                         section: &section,
                         party,
                         base: rupees * 100,
