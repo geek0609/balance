@@ -110,7 +110,7 @@ impl Form {
                 code,
                 1004..=1006 | 1008 | 1009 | 1011..=1024 | 1026..=1031 | 1033..=1035 | 1037 | 1038 | 1058..=1067
             ),
-            (Self::Abroad, Ok(code)) => matches!(code, 1004 | 1039..=1057),
+            (Self::Abroad, Ok(code)) => matches!(code, 1004 | 1039..=1067),
             (Self::Collections, Ok(code)) => matches!(code, 1068..=1092),
             (_, Err(_)) => false,
         }
@@ -156,24 +156,34 @@ struct Party {
     abroad: Option<Abroad>,
 }
 
-/// Whether a letter of the layout's annexure 6 explains a payment without tax.
+/// Whether a reason letter explains a payment without tax. These are the pairs
+/// that version 1.2 of the validation utility accepts. It refuses G, which the
+/// layout also lists.
 fn explains(form: Form, code: &str, reason: &str) -> bool {
     let Ok(code) = code.parse::<u16>() else {
         return false;
     };
+    if form == Form::Collections {
+        return match reason {
+            "A" | "C" => true,
+            "B" => matches!(code, 1068..=1074),
+            "Y" => matches!(code, 1086 | 1087),
+            "Z" => matches!(code, 1075..=1085),
+            _ => false,
+        };
+    }
     match reason {
-        "A" => true,
+        "A" | "C" => true,
         "B" => matches!(
             code,
             1004 | 1005 | 1008 | 1009 | 1013 | 1019..=1022 | 1029 | 1030
         ),
         "D" | "Q" => matches!(code, 1020..=1022),
         "E" => form == Form::Payments,
-        "G" => code == 1057,
         "H" => code == 1056,
         "I" => code == 1055,
         "N" => matches!(code, 1064 | 1065),
-        "O" => matches!(code, 1015 | 1046),
+        "O" => code == 1015,
         "P" => code == 1029,
         "S" => code == 1031,
         "T" => matches!(code, 1023 | 1024),
@@ -184,7 +194,7 @@ fn explains(form: Form, code: &str, reason: &str) -> bool {
         ),
         "Z" => matches!(
             code,
-            1005 | 1006 | 1008 | 1017 | 1019 | 1023 | 1024 | 1026..=1029 | 1045 | 1046 | 1057
+            1005 | 1006 | 1008 | 1017 | 1019 | 1023 | 1024 | 1026..=1029 | 1057
         ),
         _ => false,
     }
@@ -490,6 +500,11 @@ impl Store {
                 }
             }
         }
+        let parties = || challans.iter().flat_map(|challan| &challan.parties);
+        let known = parties().filter(|party| !party.pan.is_empty()).count();
+        if form == Form::Collections && known * 100 < parties().count() * 85 {
+            problems.push("Form 143 needs a PAN for at least 85% of its sales".into());
+        }
         problems.dedup();
         Ok(Statement {
             form,
@@ -691,7 +706,7 @@ impl Store {
              FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id
              JOIN ledgers l ON l.id = e.party_ledger_id {DEPOSIT}
              LEFT JOIN vouchers dv ON dv.id = d.voucher_id
-             WHERE e.company_id = ?1 AND s.collected = ?2 AND e.date BETWEEN ?3 AND ?4 AND (e.tax > 0 OR s.collected = 0) AND {LIVE}
+             WHERE e.company_id = ?1 AND s.collected = ?2 AND e.date BETWEEN ?3 AND ?4 AND {LIVE}
              ORDER BY dv.date, d.id, e.date, e.id"
         ))?;
         let mut rows = statement.query(params![
@@ -715,8 +730,8 @@ impl Store {
             let (amount, tax, rate): (i64, i64, i64) = (r.get(11)?, r.get(12)?, r.get(13)?);
             let pan: String = r.get(8)?;
             let mut reason: String = r.get(14)?;
-            // Bills below the limits stay out of Form 140 unless a reason is given.
-            if tax == 0 && form == Form::Payments && reason.is_empty() {
+            // Bills below the limits stay out unless a reason is given.
+            if tax == 0 && form != Form::Abroad && reason.is_empty() {
                 continue;
             }
             let deposit = r.get::<_, Option<i64>>(0)?;
@@ -727,7 +742,7 @@ impl Store {
                 ));
                 continue;
             }
-            if tax > 0 && reason.is_empty() && pan.is_empty() {
+            if reason.is_empty() && pan.is_empty() {
                 reason = "C".into();
             }
             if tax == 0 && !reason.is_empty() && !explains(form, &code, &reason) {
@@ -807,27 +822,7 @@ impl Store {
                 .push(party);
         }
         let mut challans: Vec<PaidChallan> = challans.into_values().collect();
-        // A nil challan only takes payments with one of these letters. Others,
-        // such as those free of tax under a treaty, go with a paid challan.
-        let letters = if form == Form::Abroad {
-            "ABGHINYZ"
-        } else {
-            "ABDENOPQSTYZ"
-        };
-        let (nil, others): (Vec<_>, Vec<_>) = untaxed
-            .into_iter()
-            .partition(|party| !party.reason.is_empty() && letters.contains(&party.reason));
-        if let Some(challan) = challans.first_mut() {
-            challan.parties.extend(others);
-        } else {
-            for party in others {
-                problems.push(format!(
-                    "{}: the payment of {} without tax needs a --reason, as no challan of this quarter can carry it. Take it out with tds remove and record it again",
-                    party.name, party.date
-                ));
-            }
-        }
-        if !nil.is_empty() {
+        if !untaxed.is_empty() {
             challans.push(PaidChallan {
                 nil: true,
                 serial: String::new(),
@@ -836,7 +831,7 @@ impl Store {
                 tax: 0,
                 interest: 0,
                 fee: 0,
-                parties: nil,
+                parties: untaxed,
             });
         }
         Ok(challans)
@@ -884,12 +879,9 @@ impl Store {
             })
             .find(|digits| (5..=15).contains(&digits.len()))
             .unwrap_or_default();
-        // Without a PAN these stand in for it, or the rate is at least 20%.
-        if pan.is_empty()
-            && reason == "C"
-            && rate < 200_000
-            && matches!(details.nature, Some(16 | 21 | 27 | 49))
-        {
+        // The utility wants these for a dividend taxed below 20% without a PAN and
+        // refuses them otherwise, also where the layout asks for them.
+        if pan.is_empty() && reason == "C" && rate < 200_000 && details.nature == Some(16) {
             for (value, what) in [
                 (&details.address, "address with ledger update"),
                 (&details.email, "email address with ledger update"),
@@ -902,6 +894,11 @@ impl Store {
                     ));
                 }
             }
+        } else {
+            details.address.clear();
+            details.email.clear();
+            details.phone.clear();
+            details.tax_id.clear();
         }
         Ok(details)
     }
@@ -1214,7 +1211,7 @@ impl Statement {
             Form::Salaries => "Employees without tax in the quarter are left out.",
             Form::Payments => "Bills without tax are left out unless a reason was given for them, and payments to people abroad are on Form 144.",
             Form::Abroad => "Payments without tax are included, with the reason if one was given.",
-            Form::Collections => "Sales without tax are left out. Buyers are entered as residents who did not opt out of the usual regime.",
+            Form::Collections => "Sales without tax are left out unless a reason was given for them. Buyers are entered as residents who did not opt out of the usual regime.",
         }.into());
         table
     }

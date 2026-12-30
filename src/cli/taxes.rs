@@ -603,6 +603,6 @@ fn deduct(c: &mut Context<'_>) -> Result<Output> {
         } else {
             "Recorded. No tax is due yet".into()
         },
-        "warning": working.pan.is_empty().then_some("The party has no valid PAN, so the higher rate applies"),
+        "warning": (working.pan.is_empty() && working.tax > 0).then_some("The party has no valid PAN, so the higher rate applies"),
     })))
 }

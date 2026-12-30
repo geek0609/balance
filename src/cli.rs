@@ -4066,19 +4066,9 @@ mod tests {
         };
         let abroad = r#"tds deduct --section "Payments abroad" --party Globex --nature other"#;
 
-        // Free of tax under a treaty, with no challan to go with.
+        // Free of tax under a treaty, on a nil challan. Without a PAN that is reason C.
         run(&format!(
             "{abroad} --amount 70000 --date 2026-05-03 --treaty-rate 0"
-        ));
-        assert!(file("144").1.to_string().contains("--reason"));
-        // With a reason it has a nil challan of its own.
-        run(r#"tds remove --section "Payments abroad" --party Globex --date 2026-05-03"#);
-        assert_ne!(
-            call(r#"tds remove --section "Payments abroad" --party Globex --date 2026-05-03"#).0,
-            0
-        );
-        run(&format!(
-            "{abroad} --amount 70000 --date 2026-05-03 --treaty-rate 0 --reason Z"
         ));
         let all = records("144");
         assert_eq!(all.len(), 4);
@@ -4088,11 +4078,16 @@ mod tests {
         assert_eq!(all[2][18], "30062026");
         assert_eq!([&all[3][19], &all[3][23]], ["70000.00", "0.00"]);
         assert_eq!([&all[3][26], &all[3][27]], ["", "0.0000"]);
-        assert_eq!(all[3][31], "Z");
+        assert_eq!(all[3][31], "C");
+        run(r#"tds remove --section "Payments abroad" --party Globex --date 2026-05-03"#);
+        assert_ne!(
+            call(r#"tds remove --section "Payments abroad" --party Globex --date 2026-05-03"#).0,
+            0
+        );
 
-        // One without a letter goes with the challan of the quarter.
+        // Beside one with tax, which has a challan of its own.
         run(&format!(
-            "{abroad} --amount 50000 --date 2026-05-04 --treaty-rate 0"
+            "{abroad} --amount 50000 --date 2026-05-04 --treaty-rate 0 --reason Z"
         ));
         run(&format!("{abroad} --amount 100000 --date 2026-05-05"));
         run(
@@ -4100,9 +4095,9 @@ mod tests {
         );
         let all = records("144");
         assert_eq!(all[1][3], "2");
-        assert_eq!([&all[2][4], &all[2][5]], ["2", "N"]);
-        assert_eq!([&all[4][19], &all[4][31]], ["50000.00", ""]);
-        assert_eq!(all[5][5], "Y");
+        assert_eq!([&all[2][4], &all[2][5]], ["1", "N"]);
+        assert_eq!([&all[4][4], &all[4][5]], ["1", "Y"]);
+        assert_eq!([&all[5][19], &all[5][31]], ["50000.00", "Z"]);
 
         // At home a bill below the limit is left out, and one with a reason is not.
         run("tds deduct --section Contracts --party Metro --amount 5000 --date 2026-05-02");
@@ -4156,7 +4151,7 @@ mod tests {
         .to_string()
         .contains("not both"));
         run(&format!(
-            "{deduct} --nature royalty --treaty-rate 10 --remittance-form 123456789012345"
+            "{deduct} --nature dividend --treaty-rate 10 --remittance-form 123456789012345"
         ));
         run(&format!("{deduct} --nature technical-fees --grossed-up"));
         run("tds deduct --section Contracts --party Metro --amount 40000 --date 2026-05-02");
@@ -4204,7 +4199,7 @@ mod tests {
                 "1",
                 "N",
                 "1057",
-                "49",
+                "16",
                 "221",
                 "N",
                 "10000.00",
@@ -4240,6 +4235,8 @@ mod tests {
                 "C"
             ]
         );
+        // The utility refuses the address where it does not need it.
+        assert_eq!(get(&all[4], &[37, 38, 39, 41]), ["", "", "", ""]);
         // The form for residents leaves them out.
         let home = records("140");
         assert_eq!(home.len(), 4);
