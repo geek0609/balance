@@ -243,17 +243,94 @@ pub(crate) fn copy_reversal_allocation(
     Ok(())
 }
 
-pub(crate) fn ensure_unallocated(conn: &Connection, voucher: i64) -> Result<()> {
-    let has_costs: bool = conn.read_row(
-        "SELECT EXISTS(SELECT 1 FROM postings p JOIN cost_allocations a ON a.posting_id = p.id
-                        WHERE p.voucher_id = ?1)",
-        [voucher],
-        |row| row.get(0),
+/// The cost shares of a voucher whose lines are about to be written again.
+pub(crate) fn take_allocations(
+    conn: &Connection,
+    company: i64,
+    voucher: i64,
+) -> Result<Vec<(i64, i64, Vec<CostShare>)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT p.id, p.ledger_id, p.amount FROM postings p
+         WHERE p.voucher_id = ?1 AND EXISTS(SELECT 1 FROM cost_allocations a WHERE a.posting_id = p.id) ORDER BY p.id",
     )?;
-    if has_costs {
-        return Err(Error::Validation(
-            "Clear this voucher's cost allocations before editing its postings".into(),
-        ));
+    let lines: Vec<(i64, i64, i64)> = statement
+        .query_map([voucher], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut taken = Vec::new();
+    for (id, ledger, amount) in lines {
+        let shares = allocation(conn, id)?;
+        write_allocation(
+            conn,
+            company,
+            &posting(conn, company, id)?,
+            &[],
+            "Voucher edited",
+        )?;
+        taken.push((ledger, amount, shares));
+    }
+    Ok(taken)
+}
+
+/// Share the new lines out as the old ones of the same ledger were.
+pub(crate) fn give_allocations(
+    conn: &Connection,
+    company: i64,
+    voucher: i64,
+    taken: &[(i64, i64, Vec<CostShare>)],
+) -> Result<()> {
+    let mut used = HashSet::new();
+    for (ledger, before, shares) in taken {
+        let mut statement = conn.prepare_cached(
+            "SELECT id, amount FROM postings WHERE voucher_id = ?1 AND ledger_id = ?2 ORDER BY amount <> ?3, id",
+        )?;
+        let lines: Vec<(i64, i64)> = statement
+            .query_map(params![voucher, ledger, before], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((id, now)) = lines
+            .into_iter()
+            .find(|(id, now)| now.signum() == before.signum() && !used.contains(id))
+        else {
+            continue;
+        };
+        used.insert(id);
+        let mut shares = shares.clone();
+        if now != *before {
+            // What rounding leaves goes to the largest share of each category.
+            let mut categories = BTreeMap::<String, Vec<usize>>::new();
+            for (at, share) in shares.iter().enumerate() {
+                let category = conn.read_row(
+                    "SELECT category FROM cost_centres WHERE id = ?1",
+                    [share.centre_id],
+                    |row| row.get(0),
+                )?;
+                categories.entry(category).or_default().push(at);
+            }
+            for places in categories.values() {
+                let scale = |amount: i64| {
+                    i64::try_from(i128::from(amount) * i128::from(now) / i128::from(*before))
+                        .unwrap_or(0)
+                };
+                let whole: i64 = places.iter().map(|at| shares[*at].amount).sum();
+                let wanted = scale(whole);
+                for at in places {
+                    shares[*at].amount = scale(shares[*at].amount);
+                }
+                let left = wanted - places.iter().map(|at| shares[*at].amount).sum::<i64>();
+                if let Some(at) = places.iter().max_by_key(|at| shares[**at].amount.abs()) {
+                    shares[*at].amount += left;
+                }
+            }
+            shares.retain(|share| share.amount != 0);
+        }
+        write_allocation(
+            conn,
+            company,
+            &posting(conn, company, id)?,
+            &shares,
+            "Kept when the voucher was edited",
+        )?;
     }
     Ok(())
 }

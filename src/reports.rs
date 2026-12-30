@@ -632,7 +632,7 @@ impl Store {
     }
 
     /// Value of stock entered as opening stock, which has no ledger posting.
-    fn opening_stock_entered(&self, company: i64, through: &str) -> Result<i128> {
+    pub(crate) fn opening_stock_entered(&self, company: i64, through: &str) -> Result<i128> {
         let value: i64 = self.conn.read_row(
             "SELECT COALESCE(SUM((SELECT c.amount FROM stock_receipt_costs c
                     WHERE c.adjustment_id = a.id ORDER BY c.id DESC LIMIT 1)), 0)
@@ -1708,6 +1708,19 @@ impl Store {
             0,
             None,
         );
+        for (class, totals) in &report.totals {
+            table.push_styled(
+                vec![
+                    format!("{} activities", class.label()).into(),
+                    totals.inflows.into(),
+                    totals.outflows.into(),
+                    (totals.inflows - totals.outflows).into(),
+                ],
+                RowStyle::Normal,
+                1,
+                None,
+            );
+        }
         Ok(table)
     }
 
@@ -1859,7 +1872,7 @@ impl Store {
              WHERE company_id = ?1 AND kind = ?2 AND date BETWEEN ?3 AND ?4
                AND reference GLOB '*[0-9]' AND reference NOT GLOB 'MJ-[0-9]*' AND {count} < 1000000000000000000
                AND NOT EXISTS (SELECT 1 FROM voucher_details d JOIN voucher_types t ON t.id = d.voucher_type_id
-                   WHERE d.voucher_id = vouchers.id AND t.prefix || t.suffix != '')
+                   WHERE d.voucher_id = vouchers.id AND (t.prefix || t.suffix != '' OR t.numbering = 'Manual'))
              ORDER BY {count} DESC, date LIMIT 1",
         ))?;
         let mut rows = statement

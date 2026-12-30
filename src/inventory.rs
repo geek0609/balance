@@ -3492,7 +3492,6 @@ impl Store {
                 "An invoice with credit or debit note history cannot be edited".into(),
             ));
         }
-        crate::costs::ensure_unallocated(&tx, voucher_id)?;
         crate::banking::ensure_no_bank_clearance(&tx, company_id, voucher_id)?;
         let prepared = prepare_invoice(&tx, company_id, draft, Some(invoice_id))?;
         let mut affected_buckets: HashSet<_> = invoice_stock_allocations(&tx, invoice_id)?
@@ -3558,6 +3557,7 @@ impl Store {
                 company_id
             ],
         )?;
+        let shared = crate::costs::take_allocations(&tx, company_id, voucher_id)?;
         tx.change("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
         // Saved tax lines describe the invoice before this change.
         tx.change("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
@@ -3576,6 +3576,7 @@ impl Store {
             [invoice_id],
         )?;
         write_invoice_postings(&tx, voucher_id, draft, &prepared.postings)?;
+        crate::costs::give_allocations(&tx, company_id, voucher_id, &shared)?;
         write_invoice_lines(
             &tx,
             invoice_id,

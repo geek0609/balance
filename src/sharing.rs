@@ -210,8 +210,14 @@ impl Store {
             self.stop_watching();
             return Err(wrap(error));
         }
+        let since = self.audit_position();
         let mut result = work(self);
         self.stop_watching();
+        if result.is_ok() {
+            if let Err(error) = since.and_then(|since| self.enforce(since)) {
+                result = Err(E::from(error));
+            }
+        }
         if let (Ok(_), Some(watch)) = (&result, &watch) {
             if let Err(error) = self.record_change(watch) {
                 result = Err(E::from(error));

@@ -474,6 +474,26 @@ impl Store {
         );
         table.indian_digits = sheet.indian_digits;
         table.notes = sheet.notes;
+        // Balances the books were opened with inside the period were there before it.
+        let mut brought = std::collections::HashMap::<String, i128>::new();
+        let mut statement = self.conn.prepare(
+            "WITH RECURSIVE up(ledger, id, parent_id, name) AS (
+                SELECT l.id, g.id, g.parent_id, g.name FROM ledgers l JOIN account_groups g ON g.id = l.group_id WHERE l.company_id = ?1
+                UNION ALL SELECT up.ledger, g.id, g.parent_id, g.name FROM account_groups g JOIN up ON g.id = up.parent_id)
+             SELECT up.name, p.amount, v.id FROM postings p JOIN vouchers v ON v.id = p.voucher_id JOIN up ON up.ledger = p.ledger_id
+             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 ",
+        )?;
+        let openings = self.all_openings(company)?;
+        let mut rows = statement.query(rusqlite::params![company, period.from, period.to])?;
+        while let Some(row) = rows.next()? {
+            if openings.contains(&row.get(2)?) {
+                *brought.entry(row.get(0)?).or_default() += i128::from(row.get::<_, i64>(1)?);
+            }
+        }
+        let before = (parse_date(&period.from)? - Days::new(1)).to_string();
+        let entered = self.opening_stock_entered(company, &period.to)?
+            - self.opening_stock_entered(company, &before)?;
+        *brought.entry("Closing stock".into()).or_default() += entered;
         let mut liabilities = true;
         let mut totals = (0_i128, 0_i128);
         for row in &sheet.rows {
@@ -486,6 +506,8 @@ impl Store {
                 liabilities = name == "Liabilities";
                 continue;
             }
+            let brought = brought.get(name).copied().unwrap_or(0);
+            let opening = &(opening + if liabilities { -brought } else { brought });
             let change = closing - opening;
             // The details below a main group are already part of it.
             if row.indent > 0 || change == 0 {

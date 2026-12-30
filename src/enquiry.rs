@@ -73,7 +73,29 @@ pub struct BillInterest {
     pub interest: i128,
 }
 
+/// Where the ledgers that hold money are.
+pub(crate) const MONEY_GROUPS: &[&str] = &[
+    "Bank Accounts",
+    "Cash-in-Hand",
+    "Bank OD A/c",
+    "Bank OCC A/c",
+];
+
 impl Store {
+    /// Vouchers that only carry the opening balances.
+    pub(crate) fn all_openings(&self, company: i64) -> Result<std::collections::HashSet<i64>> {
+        Ok(rows(
+            &self.conn,
+            "SELECT voucher_id FROM opening_balances WHERE company_id = ?1
+             UNION SELECT original_voucher_id FROM opening_balance_clears WHERE company_id = ?1
+             UNION SELECT clearing_voucher_id FROM opening_balance_clears WHERE company_id = ?1",
+            params![company],
+            |r| r.get(0),
+        )?
+        .into_iter()
+        .collect())
+    }
+
     /// Interest on overdue bills that has not been charged yet, and whether
     /// some parties have no rate.
     pub fn bill_interest(
@@ -1117,15 +1139,7 @@ impl Store {
     /// Receipts and payments by group and ledger, from the cash and bank at
     /// the start to that at the end.
     pub fn receipts_payments_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
-        let money = self.ledgers_under(
-            company,
-            &[
-                "Bank Accounts",
-                "Cash-in-Hand",
-                "Bank OD A/c",
-                "Bank OCC A/c",
-            ],
-        )?;
+        let money = self.ledgers_under(company, MONEY_GROUPS)?;
         let at = |from: Option<&str>, to: Option<&str>| -> Result<i128> {
             Ok(self
                 .balances_in_period(company, from, to)?
@@ -1148,24 +1162,57 @@ impl Store {
         );
         table.indian_digits = true;
         // Between two of the company's own accounts no money comes or goes.
-        let lines = rows(
+        let openings = self.all_openings(company)?;
+        let postings = rows(
             &self.conn,
-            "SELECT COALESCE(g.name, l.category), l.name, SUM(MAX(-p.amount, 0)), SUM(MAX(p.amount, 0)), l.id FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+            "SELECT v.id, COALESCE(g.name, l.category), l.name, p.amount, l.id, p.ledger_id IN (SELECT value FROM json_each(?4))
+             FROM postings p JOIN vouchers v ON v.id = p.voucher_id
              JOIN ledgers l ON l.id = p.ledger_id LEFT JOIN account_groups g ON g.id = l.group_id
-             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 AND p.ledger_id NOT IN (SELECT value FROM json_each(?4))
+             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
              AND EXISTS(SELECT 1 FROM postings m WHERE m.voucher_id = v.id AND m.ledger_id IN (SELECT value FROM json_each(?4)))
-             GROUP BY l.id ORDER BY 1, l.name",
+             ORDER BY v.id, p.id",
             params![company, period.from, period.to, ids],
             |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    i128::from(r.get::<_, i64>(2)?),
+                    r.get::<_, String>(2)?,
                     i128::from(r.get::<_, i64>(3)?),
                     r.get::<_, i64>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             },
         )?;
+        let mut sums = std::collections::BTreeMap::<(String, String, i64), (i128, i128)>::new();
+        for voucher in postings.chunk_by(|a, b| a.0 == b.0) {
+            if openings.contains(&voucher[0].0) {
+                continue;
+            }
+            let others: Vec<_> = voucher.iter().filter(|line| !line.5).collect();
+            let net: i128 = others.iter().map(|line| -line.3).sum();
+            // Tax set off or withheld in the same voucher moves no money, so
+            // only what does is shared out over the side it went to.
+            let side: Vec<_> = others
+                .into_iter()
+                .filter(|line| -line.3.signum() == net.signum())
+                .collect();
+            let whole: i128 = side.iter().map(|line| -line.3).sum();
+            let (mut so_far, mut given) = (0, 0);
+            for line in side {
+                so_far -= line.3;
+                let share = net * so_far / whole - given;
+                given += share;
+                let sum = sums
+                    .entry((line.1.clone(), line.2.clone(), line.4))
+                    .or_default();
+                sum.0 += share.max(0);
+                sum.1 += (-share).max(0);
+            }
+        }
+        let lines: Vec<(String, String, i128, i128, i64)> = sums
+            .into_iter()
+            .map(|((group, ledger, id), (received, paid))| (group, ledger, received, paid, id))
+            .collect();
         let received: i128 = lines.iter().map(|line| line.2).sum();
         let paid: i128 = lines.iter().map(|line| line.3).sum();
         let opening = closing - received + paid;

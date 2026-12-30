@@ -140,6 +140,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("proposals", "Proposal"),
     ("period_lock_events", "Period lock"),
     ("users", "User"),
+    ("user_limits", "Limits of a user"),
+    ("type_locks", "Lock of a voucher type"),
     ("settings", "Setting"),
     ("print_setups", "Print setup"),
 ];
@@ -412,12 +414,17 @@ fn allowed(role: Option<Role>, context: &AuthContext<'_>) -> bool {
     match role {
         None | Some(Role::Viewer) => false,
         Some(Role::Owner) => true,
-        Some(Role::Accountant) => !matches!(table, "users" | "period_lock_events"),
+        Some(Role::Accountant) => !matches!(
+            table,
+            "users" | "period_lock_events" | "user_limits" | "type_locks"
+        ),
         Some(Role::Entry) => match action {
             'i' => {
                 !matches!(
                     table,
                     "users"
+                        | "user_limits"
+                        | "type_locks"
                         | "period_lock_events"
                         | "companies"
                         | "company_profiles"
@@ -426,7 +433,10 @@ fn allowed(role: Option<Role>, context: &AuthContext<'_>) -> bool {
                         | "opening_balances"
                 ) && !table.contains("revers")
             }
-            _ => table != "users" && !SETTLED.contains(&table),
+            _ => {
+                !matches!(table, "users" | "user_limits" | "type_locks")
+                    && !SETTLED.contains(&table)
+            }
         },
     }
 }

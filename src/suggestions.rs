@@ -118,8 +118,17 @@ impl Store {
                 Some((words(&text), money_in, ledger?, date))
             })
             .collect();
-        let names: BTreeMap<i64, String> = self
-            .ledgers(company)?
+        let ledgers = self.ledgers(company)?;
+        // Money that comes in is no expense, and money that goes out no income.
+        let of = |category| -> HashSet<i64> {
+            ledgers
+                .iter()
+                .filter(|ledger| ledger.category == category)
+                .map(|ledger| ledger.id)
+                .collect()
+        };
+        let (incomes, expenses) = (of(crate::Category::Income), of(crate::Category::Expense));
+        let names: BTreeMap<i64, String> = ledgers
             .into_iter()
             .filter(|ledger| ledger.id != bank)
             .map(|ledger| (ledger.id, ledger.name))
@@ -143,7 +152,12 @@ impl Store {
             let low = line.description.to_lowercase();
             let money_in = line.amount > 0;
             let mut fits: BTreeMap<i64, (usize, String)> = BTreeMap::new();
+            let wrong_way = if money_in { &expenses } else { &incomes };
             let mut fit = |ledger: i64, score: usize, why: String| {
+                // Unless an earlier line went there too.
+                if wrong_way.contains(&ledger) && !why.starts_with("Like") {
+                    return;
+                }
                 if score > fits.get(&ledger).map_or(0, |(best, _)| *best) {
                     fits.insert(ledger, (score, why));
                 }
@@ -166,7 +180,8 @@ impl Store {
                         .any(|word| telling.contains(&word));
                     let mut fitting = names.iter().filter(|(id, name)| {
                         let name = name.to_lowercase();
-                        ids.is_none_or(|ids| ids.contains(id))
+                        !wrong_way.contains(id)
+                            && ids.is_none_or(|ids| ids.contains(id))
                             && needs.iter().all(|need| name.contains(need))
                     });
                     if let (true, Some((id, _)), None) = (spoken, fitting.next(), fitting.next()) {

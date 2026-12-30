@@ -1539,6 +1539,35 @@ fn bank_reconcile(c: &mut Context<'_>) -> Result<Output> {
         );
     }
     total(&mut table, "Balance at the bank", report.cleared_balance);
+    let missing: Vec<_> = c
+        .store
+        .bank_statement_entries(company, bank, &as_of)?
+        .into_iter()
+        .filter(|line| line.matched_posting.is_none())
+        .collect();
+    let mut expected = report.cleared_balance;
+    for line in &missing {
+        expected += i128::from(line.amount);
+        table.push_styled(
+            vec![
+                line.date.clone().into(),
+                format!("{}, not in the books", line.description).into(),
+                Cell::Empty,
+                line.amount.into(),
+                Cell::Empty,
+            ],
+            RowStyle::Normal,
+            1,
+            None,
+        );
+    }
+    if !missing.is_empty() {
+        total(&mut table, "Balance with those", expected);
+        table.notes.push(format!(
+            "{} statement lines have no voucher yet. bank suggest names likely ledgers.",
+            missing.len()
+        ));
+    }
     if let Some(balance) = c.store.statement_balance(company, bank, &as_of)? {
         total(
             &mut table,

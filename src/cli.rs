@@ -677,7 +677,20 @@ fn run_command(
     if !globals.shape.is_empty() && command.writes {
         return Err(usage("where, sort and columns are for reports and lists"));
     }
+    let since = command
+        .writes
+        .then(|| context.store.audit_position())
+        .transpose()?;
     let mut output = (command.run)(&mut context)?;
+    if let (Some(since), Output::Value(Value::Object(object))) = (since, &mut output) {
+        let cautions = context.store.cautions(since)?;
+        if !cautions.is_empty() {
+            let check = object.entry("check").or_insert_with(|| json!([]));
+            if let Value::Array(list) = check {
+                list.extend(cautions.into_iter().map(Value::from));
+            }
+        }
+    }
     if !globals.shape.is_empty() {
         let Output::Table(table) = &mut output else {
             return Err(usage("where, sort and columns are for reports and lists"));
@@ -5248,6 +5261,207 @@ mod tests {
         let check = run("database check");
         assert!(!check.to_string().contains("rong"), "{check}");
         run("audit verify");
+    }
+
+    #[test]
+    fn unusual_entries_are_pointed_out_and_edits_keep_cost_shares() {
+        let desk = Desk::new("cautions");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let check = |answer: &Value| answer["check"].to_string();
+        run("ledger terms Asha --credit-limit 100");
+        run("centre create North");
+        run("centre create South");
+        let sale = run(
+            r#"voucher post --type sales --date 2026-05-01 --debit Asha=150 --credit Sales=150"#,
+        );
+        assert!(
+            check(&sale).contains("over the credit limit of 100.00"),
+            "{sale}"
+        );
+        let pay = run(
+            "voucher post --type payment --date 2026-05-02 --debit Rent=5000 --credit Bank=5000",
+        );
+        assert!(
+            check(&pay).contains("Bank is overdrawn by 4,000.00"),
+            "{pay}"
+        );
+        let again = run(
+            "voucher post --type payment --date 2026-05-02 --debit Rent=5000 --credit Bank=5000",
+        );
+        assert!(
+            check(&again).contains("has the same payment of 5,000.00 for Rent"),
+            "{again}"
+        );
+        let short = run(
+            r#"invoice create --kind sale --party Asha --date 2026-05-03 --over-limit --line "Bolt;qty=500;rate=1""#,
+        );
+        assert!(check(&short).contains("Bolt is short by 400"), "{short}");
+        run(
+            r#"invoice create --kind purchase --party Metro --date 2026-05-03 --supplier-number A1 --line "Bolt;qty=1;rate=1""#,
+        );
+        let twice = run(
+            r#"invoice create --kind purchase --party Metro --date 2026-05-04 --supplier-number a1 --line "Bolt;qty=1;rate=1""#,
+        );
+        assert!(check(&twice).contains("entered already"), "{twice}");
+
+        // The shares stay when the voucher is edited, and follow the amount.
+        let id = pay["id"].to_string();
+        run(&format!(
+            "centre allocate --voucher {id} --ledger Rent --share North=3000 --share South=2000"
+        ));
+        run(&format!("voucher update {id} --narration Shop"));
+        run(&format!(
+            "voucher update {id} --debit Rent=1000 --credit Bank=1000"
+        ));
+        let report = run("centre report --to 2026-06-30").to_string();
+        assert!(
+            report.contains("600.00") && report.contains("400.00"),
+            "{report}"
+        );
+
+        // Money statements know the usual groups and what was there before.
+        let flow = run("report cash-flow --to 2026-06-30");
+        assert_eq!(flow["rows"][0]["balance"], "1000.00", "{flow}");
+        let paid = run("report receipts-payments --to 2026-06-30");
+        assert_eq!(paid["rows"][0]["receipts"], "1000.00", "{paid}");
+        assert!(!paid.to_string().contains("Opening"), "{paid}");
+        run("ledger cash-flow Rent --as investing");
+        assert!(run("report cash-flow --to 2026-06-30")
+            .to_string()
+            .contains("Investing activities"));
+        let funds = run("report funds-flow --to 2026-06-30");
+        let total = funds["rows"].as_array().unwrap().last().unwrap();
+        assert_eq!(total["source"], total["use"], "{funds}");
+        assert!(!funds.to_string().contains("Capital"), "{funds}");
+
+        // One type can be locked on its own.
+        run(r#"company lock --type sales --through 2026-05-31 --reason Filed"#);
+        desk.refused(
+            &[
+                "voucher",
+                "post",
+                "--type",
+                "sales",
+                "--date",
+                "2026-05-20",
+                "--debit",
+                "Asha=1",
+                "--credit",
+                "Sales=1",
+            ],
+            1,
+            "locked through 2026-05-31",
+        );
+        run("voucher post --type sales --date 2026-06-01 --debit Asha=1 --credit Sales=1");
+        run("company lock --type sales --reason Reopened");
+        run("voucher post --type sales --date 2026-05-20 --debit Asha=1 --credit Sales=1");
+
+        // Numbers given by hand do not lead another series on.
+        run("voucher-type save MJ --base journal --numbering manual");
+        run("voucher post --type MJ --number X1 --date 2026-06-01 --debit Rent=1 --credit Sales=1");
+        let next =
+            run("voucher post --type journal --date 2026-06-01 --debit Rent=1 --credit Sales=1");
+        assert_eq!(next["number"], "1", "{next}");
+        desk.refused(
+            &[
+                "ledger",
+                "create",
+                "X",
+                "--under",
+                "Sundry Debtors",
+                "--gstin",
+                "29AAFCK4521L1Z0",
+            ],
+            1,
+            "not a valid GSTIN",
+        );
+    }
+
+    #[test]
+    fn a_company_starts_ready_and_users_have_limits() {
+        let desk = Desk::new("limits");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("company create Kaveri --gstin 29AAGCB7383J1Z4 --ledgers");
+        assert_eq!(run("company show")["state"], "Karnataka");
+        run("ledger create HDFC --under \"Bank Accounts\" --opening 50000");
+        run("ledger create Rent --under \"Indirect Expenses\"");
+        let stray = run(
+            r#"voucher post --type payment --debit "Bank Charges=500" --debit "Input CGST=45" --debit "Input SGST=45" --credit HDFC=590"#,
+        );
+        assert!(
+            stray["check"].to_string().contains("in no return"),
+            "{stray}"
+        );
+        assert!(
+            run(&format!("gst check --from 2026-04-01 --to {}", today()))
+                .to_string()
+                .contains("in no return")
+        );
+
+        let mut store = Store::open(&desk.0).unwrap();
+        let company = store.companies().unwrap()[0].id;
+        store
+            .create_user("Asha", "long enough", crate::access::Role::Owner)
+            .unwrap();
+        let dev = store
+            .create_user("Dev", "long enough", crate::access::Role::Entry)
+            .unwrap();
+        let limits = crate::controls::UserLimits {
+            types: vec!["Payment".into()],
+            days_back: Some(3),
+            amount: Some(100_000),
+        };
+        store.set_user_limits(dev, &limits).unwrap();
+        assert_eq!(store.user_limits(dev).unwrap(), limits);
+        store.sign_in("Dev", "long enough").unwrap();
+        assert!(store.set_user_limits(dev, &Default::default()).is_err());
+        let ledger = |store: &Store, name: &str| {
+            store
+                .ledgers(company)
+                .unwrap()
+                .into_iter()
+                .find(|l| l.name == name)
+                .unwrap()
+                .id
+        };
+        let (rent, bank) = (ledger(&store, "Rent"), ledger(&store, "HDFC"));
+        let mut post = |kind: crate::VoucherKind, date: &str, amount: i64| -> Result<i64> {
+            store.as_one(true, |store| {
+                store.post_voucher_draft(
+                    company,
+                    crate::VoucherDraft {
+                        kind,
+                        reference: "",
+                        date,
+                        narration: "",
+                        party_lines: &[],
+                        postings: &[
+                            crate::Posting {
+                                ledger_id: rent,
+                                amount,
+                            },
+                            crate::Posting {
+                                ledger_id: bank,
+                                amount: -amount,
+                            },
+                        ],
+                    },
+                )
+            })
+        };
+        let now = today();
+        post(crate::VoucherKind::Payment, &now, 100_000).unwrap();
+        let says = |result: Result<i64>| result.unwrap_err().to_string();
+        assert!(says(post(crate::VoucherKind::Payment, &now, 100_001)).contains("over your limit"));
+        assert!(says(post(crate::VoucherKind::Journal, &now, 1)).contains("only enter Payment"));
+        assert!(says(post(crate::VoucherKind::Payment, "2026-04-01", 1)).contains("days back"));
     }
 
     #[test]

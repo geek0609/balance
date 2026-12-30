@@ -31,10 +31,29 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "company create",
         about: "Create a company with the usual account groups",
         writes: true,
-        args: &[NAME],
+        args: &[
+            NAME,
+            arg("gstin", Text, "GSTIN. The state is taken from it"),
+            arg("state", Text, "State or region"),
+            arg("address", Text, "Postal address"),
+            arg("pincode", Text, "Postal code"),
+            arg("country", Text, "Country"),
+            arg("email", Text, "Email address"),
+            arg("phone", Text, "Phone number"),
+            arg("registration", Text, "Registration type, such as Regular or Composition"),
+            arg("year-start", Date, "First day of a financial year"),
+            arg("books-start", Date, "Day the books begin"),
+            arg("ledgers", Flag, "Also create the usual ledgers: Cash, Sales, Purchases, Round Off, Bank Charges, and with a GSTIN the input and output tax ledgers"),
+        ],
         run: |c| {
-            let id = c.store.create_company(c.text("name"))?;
-            done(id, format!("Company {} created", c.text("name")))
+            let name = c.text("name").to_owned();
+            let id = c.store.create_company(&name)?;
+            c.company = Some(format!("#{id}"));
+            company_update(c)?;
+            if c.flag("ledgers") {
+                usual_ledgers(c, id)?;
+            }
+            done(id, format!("Company {name} created"))
         },
     },
     Command {
@@ -111,16 +130,38 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             arg("through", Date, "Last locked day. Leave out to remove the lock"),
             REASON,
+            arg("type", Name, "Only vouchers of this type, such as Sales"),
         ],
         run: |c| {
             let company = c.company()?;
             let through = c.date("through")?;
+            if let Some(name) = c.optional("type") {
+                let (kind, own) = super::vouchers::entry_type(c, company, name)?;
+                let name = own.map_or_else(|| crate::voucher_types::base_name(kind).to_owned(), |own| own.name);
+                c.store.set_type_lock(company, &name, through.as_deref(), &c.values_text("reason"))?;
+                return done(company, through.map_or(format!("The lock of {name} is removed"), |d| format!("{name} vouchers locked through {d}")));
+            }
             c.store
                 .set_period_lock(company, through.as_deref(), &c.values_text("reason"))?;
             done(
                 company,
                 through.map_or("The lock is removed".into(), |d| format!("Locked through {d}")),
             )
+        },
+    },
+    Command {
+        name: "company negative-stock",
+        about: "Refuse entries that take the stock of a godown below zero from a day on, or allow them again",
+        writes: true,
+        args: &[
+            arg("from", Date, "First day this is refused. Leave out to allow it again"),
+            REASON,
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let from = c.date("from")?;
+            c.store.set_negative_stock_policy(company, from.as_deref(), &c.values_text("reason"))?;
+            done(company, from.map_or("Stock may go below zero".into(), |d| format!("Stock may not go below zero from {d}")))
         },
     },
     Command {
@@ -490,6 +531,49 @@ fn company_show(c: &mut Context<'_>) -> Result<Output> {
     })))
 }
 
+/// The ledgers nearly every business starts with.
+fn usual_ledgers(c: &mut Context<'_>, company: i64) -> Result<()> {
+    let groups = c.store.account_groups(company)?;
+    let create = |name: &str, group: &str, head: Option<&str>| -> Result<()> {
+        if c.store
+            .ledgers(company)?
+            .iter()
+            .any(|ledger| ledger.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(());
+        }
+        let group = groups
+            .iter()
+            .find(|one| one.name == group)
+            .ok_or_else(|| Error::Validation(format!("There is no group {group}")))?;
+        let id = c.store.create_ledger_in_group(company, name, group.id)?;
+        if let Some(head) = head {
+            let mut details = c.store.ledger_details(company, id)?;
+            details.duty_head = head.into();
+            details.tax_type = "GST".into();
+            c.store.save_ledger_details(company, id, &details)?;
+        }
+        Ok(())
+    };
+    for (name, group) in [
+        ("Cash", "Cash-in-Hand"),
+        ("Sales", "Sales Accounts"),
+        ("Purchases", "Purchase Accounts"),
+        ("Round Off", "Indirect Expenses"),
+        ("Bank Charges", "Indirect Expenses"),
+    ] {
+        create(name, group, None)?;
+    }
+    if c.optional("gstin").is_some() {
+        for (tax, head) in [("CGST", "CGST"), ("SGST", "SGST/UTGST"), ("IGST", "IGST")] {
+            for side in ["Input", "Output"] {
+                create(&format!("{side} {tax}"), "Duties & Taxes", Some(head))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn company_update(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let mut p = c.store.company_profile(company)?;
@@ -509,8 +593,44 @@ fn company_update(c: &mut Context<'_>) -> Result<Output> {
             text.clone_into(value);
         }
     }
+    tax_number(&p.tax_id, &mut p.region, &p.country, &p.registration_type)?;
     c.store.save_company_profile(company, &p)?;
     done(company, "Company details saved")
+}
+
+/// Refuse a GSTIN with a slip in it, and take the state from it.
+fn tax_number(number: &str, region: &mut String, country: &str, registration: &str) -> Result<()> {
+    let number = number.trim().to_uppercase();
+    let kind = registration.to_lowercase();
+    let elsewhere = !country.trim().is_empty() && !country.trim().eq_ignore_ascii_case("india");
+    // Embassies, online services from abroad and other countries number apart.
+    if number.is_empty()
+        || elsewhere
+        || !number.bytes().any(|b| b.is_ascii_uppercase())
+        || ["uin", "embassy", "oidar", "overseas"]
+            .iter()
+            .any(|word| kind.contains(word))
+    {
+        return Ok(());
+    }
+    if !crate::gst::valid_gstin(&number) {
+        return Err(Error::Validation(format!(
+            "{number} is not a valid GSTIN. A letter or digit is wrong or missing"
+        )));
+    }
+    let code = &number[..2];
+    match crate::gst::state_code(region) {
+        None => *region = crate::gst::state_name(code).to_owned(),
+        // 97 and 99 are not states.
+        Some(state) if state != code && !matches!(code, "97" | "99") => {
+            return Err(Error::Validation(format!(
+                "The GSTIN is of {}, but the state is {region}",
+                crate::gst::state_name(code)
+            )))
+        }
+        Some(_) => {}
+    }
+    Ok(())
 }
 
 fn group_list(c: &mut Context<'_>) -> Result<Output> {
@@ -650,6 +770,12 @@ fn save_ledger_facts(c: &mut Context<'_>, company: i64, ledger: i64) -> Result<(
             text.clone_into(value);
         }
     }
+    tax_number(
+        &profile.tax_id,
+        &mut profile.region,
+        &profile.country,
+        &profile.tax_registration_type,
+    )?;
     if profile != before {
         c.store.save_ledger_profile(company, ledger, &profile)?;
     }

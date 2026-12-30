@@ -2,10 +2,11 @@
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output};
 use crate::{
     access::Role,
+    controls::UserLimits,
     tables::{ColumnKind as Column, ReportTable},
     Error, Result,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 const ROLES: &[&str] = &["owner", "accountant", "entry", "viewer"];
 const USER: Arg = arg("user", Text, "User name").must().bare();
@@ -30,13 +31,20 @@ pub(super) const COMMANDS: &[Command] = &[
                     ("Name", Column::Text),
                     ("Role", Column::Text),
                     ("Can sign in", Column::Text),
+                    ("May enter", Column::Text),
+                    ("Days back", Column::Count),
+                    ("Largest voucher", Column::Money),
                 ],
             );
             for user in c.store.users()? {
+                let limits = c.store.user_limits(user.id)?;
                 table.push(vec![
                     user.name.into(),
                     user.role.as_str().into(),
                     if user.active { "Yes" } else { "No" }.into(),
+                    limits.types.join(", ").into(),
+                    limits.days_back.into(),
+                    limits.amount.into(),
                 ]);
             }
             table.notes.push(
@@ -85,6 +93,30 @@ pub(super) const COMMANDS: &[Command] = &[
                 .map_or(user.active, |text| text == "yes");
             c.store.update_user(id, role, active)?;
             done(id, format!("User {} updated", user.name))
+        },
+    },
+    Command {
+        name: "user limit",
+        about: "Say which vouchers a user may enter, how far back and up to what amount. What is left out is not limited. Without options it lifts all limits",
+        writes: true,
+        args: &[
+            USER,
+            arg("type", Text, "Voucher type the user may enter, such as Sales").many(),
+            arg("days-back", Number, "How many days back a voucher may be dated. 0 is today only"),
+            arg("amount", Amount, "Largest voucher"),
+        ],
+        run: |c| {
+            let id = find(c)?;
+            let limits = UserLimits {
+                types: c.list("type").iter().filter_map(Value::as_str).map(|name| name.trim().to_owned()).collect(),
+                days_back: c.number("days-back")?,
+                amount: c.amount("amount")?,
+            };
+            if limits.days_back.is_some_and(|days| days < 0) || limits.amount.is_some_and(|amount| amount <= 0) {
+                return Err(Error::Validation("A limit must not be negative".into()));
+            }
+            c.store.set_user_limits(id, &limits)?;
+            done(id, if limits == UserLimits::default() { "The limits are lifted" } else { "Limits saved" })
         },
     },
     Command {

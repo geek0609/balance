@@ -607,8 +607,12 @@ impl Store {
             let left = day(&employee.details.end_date)?.unwrap_or(last).min(last);
             let done: bool = self.conn.read_row(
                 "SELECT EXISTS(SELECT 1 FROM payroll_accruals WHERE company_id = ?1 AND employee_id = ?2
-                    AND reversal_voucher_id IS NULL AND period_start <= ?4 AND period_end >= ?3)",
-                params![company, employee.id, first.to_string(), last.to_string()],
+                    AND reversal_voucher_id IS NULL AND period_start <= ?4 AND period_end >= ?3
+                    AND EXISTS(SELECT 1 FROM payroll_lines l WHERE l.accrual_id = payroll_accruals.id
+                        AND l.head_id IN (SELECT value FROM json_each(?5))))",
+                params![company, employee.id, first.to_string(), last.to_string(),
+                    // A bonus paid apart does not stand for the salary.
+                    serde_json::json!(lines.iter().map(|line| line.head_id).collect::<Vec<_>>()).to_string()],
                 |r| r.get(0),
             )?;
             if done || joined > left {

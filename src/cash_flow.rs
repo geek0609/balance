@@ -272,14 +272,37 @@ impl Store {
             ));
         }
         let tx = crate::sharing::snapshot(&self.conn)?;
-        let rules = self
-            .cash_ledger_rules(company, None)?
-            .into_iter()
-            .map(|row| (row.ledger_id, row.role))
-            .collect::<HashMap<_, _>>();
+        // What the groups say, unless a ledger was given a role of its own.
+        let mut rules = HashMap::new();
+        for ledger in self.ledgers(company)? {
+            if ledger.group_id.is_some() {
+                rules.insert(ledger.id, CashRole::Counterpart(CashClass::Operating));
+            }
+        }
+        for (role, groups) in [
+            (
+                CashRole::Counterpart(CashClass::Investing),
+                &["Fixed Assets", "Investments"][..],
+            ),
+            (
+                CashRole::Counterpart(CashClass::Financing),
+                &["Capital Account", "Loans (Liability)"][..],
+            ),
+            (CashRole::Cash, crate::enquiry::MONEY_GROUPS),
+        ] {
+            for ledger in self.ledgers_under(company, groups)? {
+                rules.insert(ledger, role);
+            }
+        }
+        rules.extend(
+            self.cash_ledger_rules(company, None)?
+                .into_iter()
+                .map(|row| (row.ledger_id, row.role)),
+        );
+        let openings = self.all_openings(company)?;
         if !rules.values().any(|role| *role == CashRole::Cash) {
             return Err(Error::Validation(
-                "Mark at least one cash or bank ledger first".into(),
+                "There is no ledger under Bank Accounts or Cash-in-Hand".into(),
             ));
         }
         let ledgers = self
@@ -360,7 +383,7 @@ impl Store {
                 continue;
             }
             report.closing += cash;
-            if start.is_some_and(|start| date < start) {
+            if start.is_some_and(|start| date < start) || openings.contains(&voucher.id) {
                 report.opening += cash;
                 continue;
             }

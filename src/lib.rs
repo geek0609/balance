@@ -31,6 +31,7 @@ pub mod company;
 pub mod company_delete;
 pub mod compliance;
 pub mod contacts;
+pub mod controls;
 pub mod cost_classes;
 pub mod costs;
 pub mod currencies;
@@ -123,7 +124,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 153;
+const SCHEMA_VERSION: i64 = 154;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -625,6 +626,7 @@ impl Store {
         .chain(gst::IMS_TABLES)
         .chain(migration::TABLES)
         .chain(access::TABLES)
+        .chain(controls::TABLES)
         .chain(salaries::TABLES)
         .chain(held::TABLES)
         .chain(tds::TABLES)
@@ -1319,6 +1321,7 @@ impl Store {
                 (151, undo::migrate),
                 (152, proposals::migrate),
                 (153, manufacturing::add_by_products),
+                (154, controls::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1625,7 +1628,6 @@ impl Store {
                 "Linked postings cannot be edited from the voucher screen".into(),
             ));
         }
-        costs::ensure_unallocated(&tx, voucher_id)?;
         banking::ensure_no_bank_clearance(&tx, company_id, voucher_id)?;
         if !edit_party_lines
             && tx.read_row(
@@ -1662,9 +1664,11 @@ impl Store {
                 "Voucher not found in the selected company".into(),
             ));
         }
+        let shared = costs::take_allocations(&tx, company_id, voucher_id)?;
         tx.change("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
         tx.change("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;
         write_voucher_postings(&tx, voucher_id, draft.postings, draft.party_lines)?;
+        costs::give_allocations(&tx, company_id, voucher_id, &shared)?;
         tx.commit()?;
         Ok(())
     }

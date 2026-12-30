@@ -476,6 +476,19 @@ impl Store {
                 params![voucher, posting.ledger_id, posting.amount],
             )?;
         }
+        let paid: bool = tx.read_row(
+            "SELECT EXISTS(SELECT 1 FROM payroll_accruals a JOIN payroll_lines l ON l.accrual_id = a.id
+             WHERE a.company_id = ?1 AND a.employee_id = ?2 AND a.period_start = ?3 AND a.period_end = ?4
+               AND a.reversal_voucher_id IS NULL AND l.head_id IN (SELECT value FROM json_each(?5)))",
+            params![company, draft.employee_id, from, to,
+                serde_json::json!(draft.amounts.iter().map(|row| row.head_id).collect::<Vec<_>>()).to_string()],
+            |row| row.get(0),
+        )?;
+        if paid {
+            return Err(Error::Validation(
+                "One of these pay heads is entered already for this employee and period".into(),
+            ));
+        }
         let inserted = tx.change(
             "INSERT INTO payroll_accruals(company_id, employee_id, voucher_id, period_start, period_end,
                 reference_key, gross, deductions, net, employer_contributions, payable_ledger_id)
@@ -487,7 +500,7 @@ impl Store {
         )?;
         if inserted != 1 {
             return Err(Error::Validation(
-                "A payroll entry already uses this reference or employee and period".into(),
+                "A payroll entry already uses this reference".into(),
             ));
         }
         let accrual = tx.last_insert_rowid();

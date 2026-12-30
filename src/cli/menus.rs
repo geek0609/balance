@@ -208,6 +208,7 @@ pub const ACCESS: Menu = &[
         &[
             ("user list", "Users and roles"),
             ("user create", "Add a user"),
+            ("user limit", "Limits of a user"),
             ("user update", "Change a role"),
             ("user password", "Set a password"),
         ],

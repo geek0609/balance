@@ -1376,6 +1376,10 @@ impl Gstr3b {
     }
 }
 
+/// Said of a voucher whose GST no return has.
+pub(crate) const STRAY: &str =
+    "This GST is in no return. Enter it as an invoice, with --charge for what is no item";
+
 impl Store {
     pub fn gstr1(&self, company: i64, period: &Period) -> Result<Gstr1> {
         let mut supplies = self.gst_supplies(company, &period.from, &period.to)?;
@@ -1536,6 +1540,41 @@ impl Store {
         Ok(total)
     }
 
+    /// Vouchers that use a GST ledger but are no invoice, note or journal of a
+    /// return: id, date, number and the other ledger.
+    pub(crate) fn stray_tax(
+        &self,
+        company: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(i64, String, String, String)>> {
+        let ledgers: Vec<i64> = TaxBook::load(&self.conn, company)?
+            .tax_ledgers()
+            .map(|(id, _)| id)
+            .collect();
+        let mut statement = self.conn.prepare_cached(
+            "SELECT v.id, v.date, v.reference, COALESCE((SELECT l.name FROM postings o JOIN ledgers l ON l.id = o.ledger_id
+                    WHERE o.voucher_id = v.id AND o.ledger_id NOT IN (SELECT value FROM json_each(?4)) ORDER BY abs(o.amount), o.id LIMIT 1), '')
+             FROM vouchers v WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
+             AND EXISTS(SELECT 1 FROM postings p WHERE p.voucher_id = v.id AND p.ledger_id IN (SELECT value FROM json_each(?4)))
+             AND EXISTS(SELECT 1 FROM postings p JOIN ledgers l ON l.id = p.ledger_id WHERE p.voucher_id = v.id AND l.category IN ('Income', 'Expense'))
+             AND v.id NOT IN (SELECT voucher_id FROM invoices WHERE company_id = ?1
+                UNION SELECT voucher_id FROM gst_lines WHERE company_id = ?1
+                UNION SELECT voucher_id FROM gst_payments WHERE company_id = ?1
+                UNION SELECT voucher_id FROM gst_credit_changes WHERE company_id = ?1
+                UNION SELECT voucher_id FROM gst_advance_postings WHERE company_id = ?1
+                UNION SELECT journal_voucher_id FROM reverse_charge_postings WHERE company_id = ?1
+                UNION SELECT voucher_id FROM opening_balances WHERE company_id = ?1
+                UNION SELECT original_voucher_id FROM voucher_reversals WHERE company_id = ?1
+                UNION SELECT reversal_voucher_id FROM voucher_reversals WHERE company_id = ?1) ORDER BY v.date, v.id",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![company, from, to, serde_json::json!(ledgers).to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Documents that need attention before a return is filed.
     pub fn gst_problems_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
         let mut table = ReportTable::new(
@@ -1568,7 +1607,9 @@ impl Store {
             general(&mut table, "The company's state is missing");
         }
         let mut seen = BTreeSet::new();
+        let mut supplies = BTreeSet::new();
         for s in self.gst_supplies(company, &period.from, &period.to)? {
+            supplies.insert(s.voucher);
             let mut problems = Vec::new();
             let registration = s.registration.to_lowercase();
             if s.gstin.is_empty() {
@@ -1670,6 +1711,22 @@ impl Store {
                     RowStyle::Normal,
                     0,
                     Some(s.voucher),
+                );
+            }
+        }
+        for (voucher, date, number, name) in self.stray_tax(company, &period.from, &period.to)? {
+            if !supplies.contains(&voucher) {
+                table.push_styled(
+                    vec![
+                        date.into(),
+                        number.into(),
+                        name.into(),
+                        STRAY.into(),
+                        voucher.into(),
+                    ],
+                    RowStyle::Normal,
+                    0,
+                    Some(voucher),
                 );
             }
         }

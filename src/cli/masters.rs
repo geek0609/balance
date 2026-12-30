@@ -26,6 +26,30 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "ledger cash-flow",
+        about: "Say how the cash flow statement treats a ledger, when its group does not tell it right",
+        writes: true,
+        args: &[
+            arg("ledger", Name, "Ledger").must().bare(),
+            arg("as", Choice(&["cash", "operating", "investing", "financing"]), "Money itself, or the kind of flow").must(),
+            arg("reason", Text, "Why, for the record"),
+        ],
+        run: |c| {
+            use crate::cash_flow::{CashClass, CashRole};
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let role = match c.text("as") {
+                "cash" => CashRole::Cash,
+                "investing" => CashRole::Counterpart(CashClass::Investing),
+                "financing" => CashRole::Counterpart(CashClass::Financing),
+                _ => CashRole::Counterpart(CashClass::Operating),
+            };
+            let reason = c.optional("reason").unwrap_or("Set by hand").to_owned();
+            c.store.save_cash_ledger_rule(company, ledger, role, &reason)?;
+            done(ledger, "Saved")
+        },
+    },
+    Command {
         name: "ledger merge",
         about: "Put all entries of a ledger on another one of the same group and delete it, such as a party entered twice. Its name still finds the other",
         writes: true,

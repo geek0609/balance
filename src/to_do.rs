@@ -176,6 +176,7 @@ impl Store {
                     EXISTS(SELECT 1 FROM bank_statement_entries WHERE company_id = ?1 AND ledger_id = ?2)
                     OR EXISTS(SELECT 1 FROM bank_clearances c JOIN postings q ON q.id = c.posting_id WHERE q.ledger_id = ?2)
                  FROM postings p JOIN vouchers v ON v.id = p.voucher_id WHERE v.company_id = ?1 AND p.ledger_id = ?2 AND v.date < ?3
+                 AND NOT EXISTS(SELECT 1 FROM opening_balances o WHERE o.voucher_id = v.id)
                  AND NOT EXISTS(SELECT 1 FROM bank_clearances c WHERE c.posting_id = p.id)
                  AND NOT EXISTS(SELECT 1 FROM bank_matches m WHERE m.posting_id = p.id)
                  AND NOT EXISTS(SELECT 1 FROM voucher_reversals r WHERE r.original_voucher_id = v.id OR r.reversal_voucher_id = v.id)",
