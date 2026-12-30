@@ -31,6 +31,7 @@ pub const REPORTS: Menu = &[
             ("report register", "Registers by month"),
             ("report statistics", "Statistics"),
             ("find", "Find anything"),
+            ("todo", "To do"),
             ("ledger list", "Ledger balances"),
             ("report exceptions", "Exceptions"),
             ("held list", "Held vouchers"),

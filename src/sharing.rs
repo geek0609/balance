@@ -229,6 +229,13 @@ impl Store {
         saved.and(result)
     }
 
+    /// While this is held, everything is read from one moment. It also saves
+    /// a file lock for each small query.
+    pub fn steady(&self) -> Result<impl Sized + '_> {
+        let free = self.conn.is_autocommit();
+        free.then(|| snapshot(&self.conn)).transpose()
+    }
+
     /// Read everything from one moment, however long it takes.
     pub(crate) fn at_once<T, E: From<Error>>(
         &mut self,

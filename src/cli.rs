@@ -817,6 +817,14 @@ fn gather(command: &Command, words: &[String]) -> std::result::Result<Map<String
                 .iter()
                 .filter(|a| a.bare)
                 .find(|a| a.many || !given.iter().any(|(name, _)| name == a.name))
+                // A file may be given without its option too.
+                .or_else(|| {
+                    command.args.iter().find(|a| {
+                        a.required
+                            && a.kind == Kind::File
+                            && !given.iter().any(|(name, _)| name == a.name)
+                    })
+                })
                 .ok_or_else(|| {
                     usage(format!(
                         "\"{word}\" was not expected. Run balance-cli {} --help",
@@ -4859,6 +4867,68 @@ mod tests {
         assert_eq!(of("Rent")["payments"], "321.50");
         assert_eq!(of("Total")["receipts"], of("Total")["payments"]);
         assert_eq!(of("Cash and bank at the end")["payments"], "828.50");
+    }
+
+    #[test]
+    fn the_books_say_what_is_left_to_do() {
+        let desk = Desk::new("to-do");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-01 --due 2026-05-20 --line "Bolt;qty=5;rate=20""#,
+            r#"recurring create Rent --first 2026-05-05 --debit Rent=100 --credit Bank=100"#,
+            r#"held create --hold post-dated --type payment --debit Metro=10 --credit Bank=10 --date 2026-05-10"#,
+        ] {
+            run(line);
+        }
+        desk.ok(&[
+            "proposal",
+            "add",
+            "voucher post",
+            "--args",
+            r#"{"type": "payment", "debit": ["Rent=5"], "credit": ["Bank=5"]}"#,
+        ]);
+        let list = run("todo --as-of 2026-05-31");
+        let rows = list["rows"].as_array().unwrap();
+        let waits = desk.ok(&["proposal", "list"]);
+        assert_eq!(
+            waits["rows"][0]["options"],
+            "type: payment; debit: Rent=5; credit: Bank=5"
+        );
+        let of = |command: &str| {
+            rows.iter()
+                .find(|row| row["command"] == command)
+                .unwrap_or_else(|| panic!("{command} in {list}"))
+        };
+        assert_eq!(of("proposal list")["number"], 1);
+        assert_eq!(of("recurring post")["number"], 1);
+        assert_eq!(of("held post-due")["number"], 1);
+        assert_eq!(
+            (&of("report ageing")["amount"], &of("report ageing")["with"]),
+            (&json!("100.00"), &json!("side=receivable"))
+        );
+        // Every line names a command that takes the options it gives.
+        for row in rows {
+            let mut line: Vec<String> = row["command"]
+                .as_str()
+                .unwrap()
+                .split(' ')
+                .map(str::to_owned)
+                .collect();
+            for option in row["with"]
+                .as_str()
+                .into_iter()
+                .flat_map(|with| with.split(", "))
+            {
+                line.push(format!("--{option}"));
+            }
+            if !commands().any(|c| c.name == row["command"] && c.writes) {
+                desk.ok(&line.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]

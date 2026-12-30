@@ -388,6 +388,8 @@ enum Action {
     ToggleTheme,
     /// Save the entry typed as a sentence.
     Say,
+    /// Open what a line of the to-do list names.
+    ToDo(usize),
     Undo,
     Redo,
 }
@@ -475,6 +477,8 @@ struct DashboardData {
     low_stock: usize,
     voucher_count: usize,
     recent: Vec<DayBookEntry>,
+    /// Read once the figures are on the screen, as it takes longer.
+    to_do: Option<Result<Vec<balance::to_do::ToDo>, String>>,
 }
 
 pub(crate) fn today() -> String {
@@ -755,6 +759,24 @@ impl App {
                 ctx.set_theme(next);
             }
             Action::Say => {}
+            Action::ToDo(index) => {
+                let entry = match &self.shell.dashboard {
+                    Some(Dashboard { data: Ok(data), .. }) => match &data.to_do {
+                        Some(Ok(list)) => list.get(index).cloned(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(entry) = entry {
+                    let page = match entry.command.split(' ').next() {
+                        Some("report") => Page::Reports,
+                        Some("gst") => Page::Gst,
+                        Some("bank") => Page::BankStatements,
+                        _ => Page::Actions,
+                    };
+                    self.open_desk_with(page, &entry.command, &entry.values);
+                }
+            }
             Action::Undo => self.do_at_once("undo", ""),
             Action::Redo => self.do_at_once("redo", ""),
         }
@@ -1685,9 +1707,19 @@ impl App {
                 data: self.load_dashboard(company),
             });
         }
-        let Some(dashboard) = self.shell.dashboard.take() else {
+        let Some(mut dashboard) = self.shell.dashboard.take() else {
             return;
         };
+        if let Ok(data) = &mut dashboard.data {
+            if data.to_do.is_none() {
+                if stale {
+                    ui.ctx().request_repaint();
+                } else {
+                    let list = self.store.to_do(company, &data.today);
+                    data.to_do = Some(list.map_err(|e| e.to_string()));
+                }
+            }
+        }
         let mut action = None;
         let mut refresh = false;
         match &dashboard.data {
@@ -1711,6 +1743,7 @@ impl App {
     }
 
     fn load_dashboard(&self, company: i64) -> Result<DashboardData, String> {
+        let _steady = self.store.steady().map_err(|e| e.to_string())?;
         let today = today();
         let report = self
             .store
@@ -1747,6 +1780,7 @@ impl App {
             low_stock,
             voucher_count,
             recent,
+            to_do: None,
         };
         for invoice in outstanding.iter().filter(|i| i.outstanding != 0) {
             match invoice.kind {
@@ -1926,6 +1960,55 @@ impl App {
             available
         };
         let picked = std::cell::Cell::new(None);
+        if let Some(Err(error)) = &d.to_do {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Could not read what is left to do: {error}"),
+            );
+        }
+        let to_do = match &d.to_do {
+            Some(Ok(list)) => list.as_slice(),
+            _ => &[],
+        };
+        if !to_do.is_empty() {
+            theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                theme::card_title(ui, "To do", None);
+                let height = if to_do.len() > 7 {
+                    7.0 * 28.0
+                } else {
+                    f32::INFINITY
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("dashboard-to-do")
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        for (index, entry) in to_do.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .link(RichText::new(&entry.what).color(p.accent))
+                                    .clicked()
+                                {
+                                    picked.set(Some(Action::ToDo(index)));
+                                }
+                                if entry.count > 1 {
+                                    ui.label(
+                                        RichText::new(entry.count.to_string())
+                                            .font(theme::semibold(13.5))
+                                            .color(p.text),
+                                    );
+                                }
+                                if let Some(amount) = entry.amount {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(money(amount)).color(p.text));
+                                    });
+                                }
+                            });
+                        }
+                    });
+            });
+            ui.add_space(gap);
+        }
         let mut recent = |ui: &mut egui::Ui| {
             ui.set_width(left_width);
             theme::card(ui, |ui| {

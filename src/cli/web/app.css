@@ -140,3 +140,7 @@ dialog li[aria-selected=true] small { color: inherit; }
   main { padding: 16px 14px 50px; }
 }
 @media print { nav, .tools, .crumb, form { display: none; } .sheet { max-height: none; overflow: visible; } }
+.todo { border-collapse: collapse; width: 100%; }
+.todo td { padding: 7px 0; border-top: 1px solid var(--line); }
+.todo tr:first-child td { border-top: 0; }
+.todo .number { text-align: right; padding-left: 20px; font-variant-numeric: tabular-nums; white-space: nowrap; }

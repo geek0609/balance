@@ -482,6 +482,7 @@ impl Store {
         filter: &str,
         values: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<Supply>> {
+        let _steady = self.steady()?;
         let book = TaxBook::load(&self.conn, company)?;
         let marked = self.voucher_registrations(company)?;
         let mut homes = HashMap::from([(MAIN, self.state_of(&self.company_profile(company)?))]);

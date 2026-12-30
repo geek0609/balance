@@ -116,7 +116,7 @@ pub(super) const COMMANDS: &[Command] = &[
                         one.user.into(),
                         one.command.into(),
                         if one.answer.is_empty() { one.expected } else { one.answer }.into(),
-                        one.args.into(),
+                        in_words(&one.args).into(),
                         one.note.into(),
                         state.into(),
                     ],
@@ -428,4 +428,23 @@ fn approve(c: &mut Context<'_>) -> Result<Output> {
         },
         "results": results,
     })))
+}
+
+/// Options as people write them, such as "debit: Rent=500; credit: Bank=500".
+fn in_words(args: &str) -> String {
+    fn plain(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Array(list) => list.iter().map(plain).collect::<Vec<_>>().join(", "),
+            other => other.to_string(),
+        }
+    }
+    match serde_json::from_str::<Value>(args) {
+        Ok(Value::Object(map)) => map
+            .iter()
+            .map(|(name, value)| format!("{}: {}", name.replace('-', " "), plain(value)))
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ => args.to_owned(),
+    }
 }

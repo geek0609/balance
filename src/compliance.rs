@@ -142,6 +142,7 @@ impl Store {
         period: &Period,
         with_done: bool,
     ) -> Result<ReportTable> {
+        let _steady = self.steady()?;
         let as_of = parse_date(&period.to)?;
         let start = parse_date(&period.from)?;
         let start = start.with_day(1).unwrap_or(start);

@@ -347,7 +347,11 @@ pub(crate) fn name_box(
 impl App {
     /// Show a screen with one of its commands chosen.
     pub(crate) fn open_desk(&mut self, page: Page, name: &str) {
-        if let Some(desk) = Desk::open(name, &Map::new()) {
+        self.open_desk_with(page, name, &Map::new());
+    }
+
+    pub(crate) fn open_desk_with(&mut self, page: Page, name: &str, values: &Map<String, Value>) {
+        if let Some(desk) = Desk::open(name, values) {
             self.desks.insert(page, desk);
             self.navigate(page);
         }

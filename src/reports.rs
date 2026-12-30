@@ -690,6 +690,7 @@ impl Store {
 
     /// The year so far and how things stand, as the statements have them.
     pub fn key_figures(&self, company: i64, date: &str) -> Result<KeyFigures> {
+        let _steady = self.steady()?;
         let year = Period::new(&self.financial_year(company, date)?.from, date)?;
         let tree = Tree::load(self, company)?;
         let trading = self.trading(company, &year)?;

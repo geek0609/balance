@@ -292,9 +292,9 @@ async function dashboard(main) {
   main.replaceChildren(el("h1", {}, state.company.name), el("p", { class: "about" }, "Loading…"));
   const at = location.hash;
   try {
-    const [summary, dues, book] = await Promise.all([
+    const [summary, todo, book] = await Promise.all([
       run("report summary", {}),
-      run("report due-dates", {}).catch(() => null),
+      run("todo", {}).catch(() => null),
       run("report day-book", { from: daysAgo(14) }),
     ]);
     if (location.hash !== at) return;
@@ -314,7 +314,11 @@ async function dashboard(main) {
         owed("Customers owe", s.receivable, { kind: "sale" }),
         owed("Owed to suppliers", s.payable, { kind: "purchase" }),
         figure("Items to reorder", String(s.low_stock_items), "At their reorder level or below", "report reorder")),
-      dues && dues.table.rows.length > 1 ? el("section", { class: "panel" }, el("h2", {}, "Due dates"), sheet(dues.table)) : null,
+      todo?.table.rows.length ? el("section", { class: "panel" }, el("h2", {}, "To do"), el("table", { class: "todo" }, el("tbody", {}, todo.table.rows.map(({ cells: [what, number, amount, command, options] }) => {
+        const values = Object.fromEntries(options ? options.split(/, (?=[a-z-]+=)/).map((pair) => pair.split(/=(.*)/).slice(0, 2)) : []);
+        return el("tr", {}, el("td", {}, el("button", { class: "link", onclick: () => open(command, values) }, what)),
+          el("td", { class: "number" }, number === "1" ? "" : number), el("td", { class: "number" }, amount));
+      })))) : null,
       el("section", { class: "panel" }, el("h2", {}, "Last two weeks"),
         book.table.rows.length > 1 ? sheet(book.table) : el("p", { class: "about" }, "No vouchers yet. Start one from Entry.")));
   } catch (error) {

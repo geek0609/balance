@@ -36,6 +36,17 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "todo",
+        about: "What is left to do: statement lines without vouchers, post-dated and monthly entries due, overdue bills, taxes to pay and file, mistakes and approvals. Each line names the command for it",
+        writes: false,
+        args: &[AS_OF],
+        run: |c| {
+            let company = c.company()?;
+            let day = c.date_or_today("as-of")?;
+            Ok(Output::Table(c.store.to_do_table(company, &day)?))
+        },
+    },
+    Command {
         name: "find",
         about: "Find a text or an amount anywhere: ledgers with their GSTIN, phone and account, items, barcodes, vouchers, bills, cheques, statement lines, orders and notes",
         writes: false,
