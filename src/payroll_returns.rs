@@ -103,16 +103,18 @@ pub enum HeadUse {
     StateInsurance,
     EmployerStateInsurance,
     IncomeTax,
+    ProfessionalTax,
 }
 
 impl HeadUse {
-    pub const ALL: [(&'static str, Self); 6] = [
+    pub const ALL: [(&'static str, Self); 7] = [
         ("pf", Self::ProvidentFund),
         ("employer-pf", Self::EmployerProvidentFund),
         ("employer-pension", Self::EmployerPension),
         ("esi", Self::StateInsurance),
         ("employer-esi", Self::EmployerStateInsurance),
         ("income-tax", Self::IncomeTax),
+        ("professional-tax", Self::ProfessionalTax),
     ];
     pub fn parse(text: &str) -> Result<Self> {
         Self::ALL
@@ -129,7 +131,10 @@ impl HeadUse {
     }
     fn kind(self) -> PayHeadKind {
         match self {
-            Self::ProvidentFund | Self::StateInsurance | Self::IncomeTax => PayHeadKind::Deduction,
+            Self::ProvidentFund
+            | Self::StateInsurance
+            | Self::IncomeTax
+            | Self::ProfessionalTax => PayHeadKind::Deduction,
             _ => PayHeadKind::EmployerContribution,
         }
     }
@@ -368,6 +373,79 @@ impl Store {
         rows.into_iter()
             .map(|(id, name)| Ok((id, HeadUse::parse(&name)?)))
             .collect()
+    }
+
+    /// Pays over what salaries up to the end of a month still owe under some
+    /// pay heads. Returns the voucher and what was paid for each ledger.
+    pub fn deposit_contributions(
+        &mut self,
+        company: i64,
+        month: &str,
+        group: &[HeadUse],
+        bank: i64,
+        date: &str,
+        number: &str,
+        narration: &str,
+    ) -> Result<(i64, i64)> {
+        let (_, last) = month_days(month)?;
+        parse_date(date)?;
+        let uses = self.head_uses(company)?;
+        let mut ledgers: Vec<i64> = self
+            .pay_heads(company)?
+            .iter()
+            .filter(|head| uses.get(&head.id).is_some_and(|used| group.contains(used)))
+            .map(|head| {
+                head.details
+                    .liability_ledger_id
+                    .unwrap_or(head.details.ledger_id)
+            })
+            .collect();
+        ledgers.sort_unstable();
+        ledgers.dedup();
+        if ledgers.is_empty() {
+            return Err(Error::Validation(
+                "No pay head is marked for this. Say what each is for with pay-head use".into(),
+            ));
+        }
+        let mut postings = Vec::new();
+        let mut total = 0_i64;
+        for ledger in ledgers {
+            // Salaries of later months wait; whatever was paid counts.
+            let owed: i64 = self.conn.read_row(
+                "SELECT -COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+                 LEFT JOIN payroll_accruals a ON a.voucher_id = v.id
+                 WHERE p.ledger_id = ?1 AND (p.amount > 0 OR COALESCE(a.period_end, v.date) <= ?2)
+                 AND NOT EXISTS(SELECT 1 FROM payroll_accruals x WHERE x.reversal_voucher_id = v.id
+                                OR (x.voucher_id = v.id AND x.reversal_voucher_id IS NOT NULL))",
+                params![ledger, last.to_string()],
+                |r| r.get(0),
+            )?;
+            if owed > 0 {
+                postings.push(crate::Posting {
+                    ledger_id: ledger,
+                    amount: owed,
+                });
+                total += owed;
+            }
+        }
+        if total == 0 {
+            return Err(Error::Validation(format!(
+                "Nothing is left to pay for {month}"
+            )));
+        }
+        postings.push(crate::Posting {
+            ledger_id: bank,
+            amount: -total,
+        });
+        let voucher = self.post_voucher_with_reference(
+            company,
+            crate::VoucherKind::Payment,
+            number,
+            date,
+            narration,
+            &postings,
+        )?;
+        Ok((voucher, total))
     }
 
     /// The pay head that income tax is deducted under.

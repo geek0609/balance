@@ -139,7 +139,9 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             BANK,
             arg("statement", Number, "Statement line id").must(),
-            arg("ledger", Name, "The other ledger").must(),
+            arg("ledger", Name, "The other ledger. Money of a customer or supplier that no bill takes stays on account").must(),
+            arg("bill", Text, "Bill number=amount that the money settles").many(),
+            arg("oldest", Flag, "Settle the oldest bills of the party"),
             NUMBER,
             arg("narration", Text, "Defaults to the statement's description"),
         ],
@@ -150,6 +152,9 @@ pub(super) const COMMANDS: &[Command] = &[
             let line = c.number("statement")?.unwrap_or(0);
             let number = c.optional("number").map(str::to_owned);
             let narration = c.text("narration").to_owned();
+            if let Some(id) = super::assist::enter_for_party(c, company, bank, line, other)? {
+                return done(id, "Voucher posted and matched");
+            }
             let id = c.store.enter_statement_line(
                 company, bank, line, other, number.as_deref(), &narration,
             )?;
@@ -738,7 +743,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("pay-head", Name, "Pay head").must().bare(),
             arg(
                 "for",
-                Choice(&["pf", "employer-pf", "employer-pension", "esi", "employer-esi", "income-tax", "nothing"]),
+                Choice(&["pf", "employer-pf", "employer-pension", "esi", "employer-esi", "income-tax", "professional-tax", "nothing"]),
                 "What it is",
             )
             .must(),
@@ -808,6 +813,38 @@ pub(super) const COMMANDS: &[Command] = &[
             };
             let (voucher, total) = c.store.deposit_salary_tax(company, &month, &challan)?;
             done(voucher, format!("{} deposited", format_amount(total)))
+        },
+    },
+    Command {
+        name: "payroll deposit",
+        about: "Pay provident fund, ESI or professional tax of a month to the government",
+        writes: true,
+        args: &[
+            MONTH,
+            arg("what", Choice(&["pf", "esi", "professional-tax"]), "What is paid").must(),
+            arg("bank", Name, "Bank ledger").must(),
+            DATE,
+            NUMBER,
+            arg("narration", Text, "Such as the challan number"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let date = c.date_or_today("date")?;
+            let number = number(c, company, VoucherKind::Payment, &date)?;
+            let month = c.text("month").to_owned();
+            let bank = c.ledger(company, "bank")?;
+            let (what, group) = match c.text("what") {
+                "pf" => ("Provident fund", &[HeadUse::ProvidentFund, HeadUse::EmployerProvidentFund, HeadUse::EmployerPension][..]),
+                "esi" => ("ESI", &[HeadUse::StateInsurance, HeadUse::EmployerStateInsurance][..]),
+                _ => ("Professional tax", &[HeadUse::ProfessionalTax][..]),
+            };
+            let narration = match c.optional("narration") {
+                Some(text) => text.to_owned(),
+                None => format!("{what} of {month}"),
+            };
+            let (voucher, total) =
+                c.store.deposit_contributions(company, &month, group, bank, &date, &number, &narration)?;
+            done(voucher, format!("{what} of {month}: {} paid", format_amount(total)))
         },
     },
     Command {
@@ -906,10 +943,11 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "payroll pay",
-        about: "Pay a posted salary",
+        about: "Pay a posted salary, or everything owed for a month",
         writes: true,
         args: &[
-            arg("salary", Number, "Id from payroll list").must().bare(),
+            arg("salary", Number, "Id from payroll list").bare(),
+            arg("month", Text, "Pay all salaries still owed for this month, such as 2026-04"),
             arg("bank", Name, "Cash or bank ledger").must(),
             arg("amount", Amount, "Defaults to everything still owed"),
             DATE,
@@ -917,8 +955,10 @@ pub(super) const COMMANDS: &[Command] = &[
         ],
         run: |c| {
             let company = c.company()?;
-            let salary = c.number("salary")?.unwrap_or(0);
             let date = c.date_or_today("date")?;
+            let Some(salary) = c.number("salary")? else {
+                return pay_month(c, company, &date);
+            };
             let value = match c.amount("amount")? {
                 Some(value) => value,
                 None => {
@@ -1912,4 +1952,56 @@ pub(super) fn cost_class(c: &Context<'_>, company: i64, name: &str) -> Result<i6
         .map(|class| (class.id, class.name))
         .collect();
     pick("cost centre class", name, &list)
+}
+
+/// Pays every salary that is still owed for a month, each with its own voucher.
+fn pay_month(c: &mut Context<'_>, company: i64, date: &str) -> Result<Output> {
+    let month = c.text("month").to_owned();
+    if month.is_empty() {
+        return Err(Error::Validation(
+            "Give a salary id, or a month with --month".into(),
+        ));
+    }
+    if c.optional("amount").is_some() || c.optional("number").is_some() {
+        return Err(Error::Validation(
+            "An amount or number goes with one salary, not with a month".into(),
+        ));
+    }
+    let bank = c.ledger(company, "bank")?;
+    let owed: Vec<_> = c
+        .store
+        .payroll_register(company, None, None, None)?
+        .into_iter()
+        .filter(|a| {
+            a.period_end.starts_with(&format!("{month}-"))
+                && a.reversal.is_none()
+                && a.outstanding > 0
+        })
+        .collect();
+    if owed.is_empty() {
+        return Err(Error::Validation(format!(
+            "No salary is owed for {month}. See payroll list"
+        )));
+    }
+    let (mut paid, mut total) = (Vec::new(), 0_i64);
+    for salary in owed {
+        let value = i64::try_from(salary.outstanding)
+            .map_err(|_| Error::Validation("The amount is too large".into()))?;
+        let draft = PayrollPaymentDraft {
+            bank_ledger_id: bank,
+            amount: value,
+            reference: c
+                .store
+                .next_voucher_number(company, VoucherKind::Payment, date)?,
+            date: date.to_owned(),
+            narration: format!("Salary of {month}"),
+        };
+        let id = c.store.pay_payroll_accrual(company, salary.id, &draft)?;
+        total += value;
+        paid.push(json!({ "id": id, "employee": salary.employee, "amount": format_amount(value) }));
+    }
+    Ok(Output::Value(json!({
+        "message": format!("{} salaries of {month} paid, {} in all", paid.len(), format_amount(total)),
+        "paid": paid,
+    })))
 }

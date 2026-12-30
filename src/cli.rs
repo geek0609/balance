@@ -5816,7 +5816,7 @@ mod tests {
         let again = desk
             .ok(&[&buy[..], &["--number", "8"]].concat())
             .to_string();
-        assert!(again.contains("already entered as purchase 7"), "{again}");
+        assert!(again.contains("entered already, as 7"), "{again}");
         desk.refused(
             &[
                 "party",
@@ -5873,6 +5873,143 @@ mod tests {
             [json!("Rent=5.50")]
         );
         assert_eq!(list(json!("Rent=5")), [json!("Rent=5")]);
+    }
+
+    #[test]
+    fn a_month_of_salaries_and_dues_is_paid_in_one_go() {
+        let desk = Desk::new("month-dues");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "ledger create Salaries --under \"Indirect Expenses\"",
+            "ledger create \"Salary payable\" --under \"Current Liabilities\"",
+            "ledger create \"PF payable\" --under \"Duties & Taxes\"",
+            "ledger create \"PT payable\" --under \"Duties & Taxes\"",
+            "employee create Ravi --code E1 --payable \"Salary payable\"",
+            "employee create Mina --code E2 --payable \"Salary payable\"",
+            "pay-head create Basic --kind earning --ledger Salaries",
+            "pay-head create PF --kind deduction --ledger \"PF payable\"",
+            "pay-head create PT --kind deduction --ledger \"PT payable\"",
+            "pay-head use PF --for pf",
+            "pay-head use PT --for professional-tax",
+            "payroll post --employee E1 --from 2026-04-01 --to 2026-04-30 --date 2026-04-30 --pay Basic=300 --pay PF=36 --pay PT=2",
+            "payroll post --employee E2 --from 2026-04-01 --to 2026-04-30 --date 2026-04-30 --pay Basic=200 --pay PF=24 --pay PT=2",
+            "payroll post --employee E1 --from 2026-05-01 --to 2026-05-31 --date 2026-05-31 --pay Basic=300 --pay PF=36",
+        ] {
+            run(line);
+        }
+        let ahead = run("report cash-projection --as-of 2026-05-01 --by month --periods 2");
+        let first = &ahead["rows"][0];
+        assert_eq!(first["salaries"], "-436.00", "{ahead}");
+        assert_eq!(first["taxes_and_dues"], "-64.00", "{ahead}");
+
+        let paid = run("payroll pay --month 2026-04 --bank Bank --date 2026-05-02");
+        assert_eq!(paid["paid"].as_array().unwrap().len(), 2, "{paid}");
+        assert!(
+            paid["message"].as_str().unwrap().contains("436.00"),
+            "{paid}"
+        );
+        desk.refused(
+            &[
+                "payroll",
+                "pay",
+                "--month",
+                "2026-04",
+                "--bank",
+                "Bank",
+                "--date",
+                "2026-05-02",
+            ],
+            1,
+            "No salary is owed",
+        );
+
+        // Only April is paid over, though May is already posted.
+        let pf = run("payroll deposit 2026-04 --what pf --bank Bank --date 2026-05-12").to_string();
+        assert!(pf.contains("60.00 paid"), "{pf}");
+        desk.refused(
+            &[
+                "payroll",
+                "deposit",
+                "2026-04",
+                "--what",
+                "pf",
+                "--bank",
+                "Bank",
+                "--date",
+                "2026-05-12",
+            ],
+            1,
+            "Nothing is left",
+        );
+        let may =
+            run("payroll deposit 2026-05 --what pf --bank Bank --date 2026-06-12").to_string();
+        assert!(may.contains("36.00 paid"), "{may}");
+        let tax =
+            run("payroll deposit 2026-04 --what professional-tax --bank Bank --date 2026-05-09")
+                .to_string();
+        assert!(tax.contains("4.00 paid"), "{tax}");
+    }
+
+    #[test]
+    fn a_bank_line_settles_the_bills_it_pays() {
+        let desk = Desk::new("line-bills");
+        desk.traders();
+        desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "sale",
+            "--party",
+            "Asha",
+            "--date",
+            "2026-05-02",
+            "--number",
+            "S1",
+            "--line",
+            "Bolt; qty=2; rate=50",
+        ]);
+        let path = desk.0.with_extension("lines.csv");
+        std::fs::write(
+            &path,
+            "Date,Description,Amount\n2026-05-05,NEFT ASHA,70\n2026-05-06,NEFT ASHA AGAIN,45\n",
+        )
+        .unwrap();
+        desk.ok(&["bank", "import", "Bank", "--file", path.to_str().unwrap()]);
+        std::fs::remove_file(&path).unwrap();
+        let lines = desk.ok(&["bank", "lines", "Bank", "--open", "--as-of", "2026-05-31"]);
+        let id = |at: usize| lines["rows"][at]["id"].to_string();
+        desk.ok(&[
+            "bank",
+            "enter",
+            "Bank",
+            "--statement",
+            &id(0),
+            "--ledger",
+            "Asha",
+            "--bill",
+            "S1=70",
+        ]);
+        assert_eq!(desk.ok(&["invoice", "show", "S1"])["outstanding"], "30.00");
+        // What no bill takes stays on account and can be used later.
+        desk.ok(&[
+            "bank",
+            "enter",
+            "Bank",
+            "--statement",
+            &id(1),
+            "--ledger",
+            "Asha",
+            "--oldest",
+        ]);
+        assert_eq!(desk.ok(&["invoice", "show", "S1"])["outstanding"], "0.00");
+        let left = desk.ok(&["advance", "list", "--as-of", "2026-05-31"]);
+        assert_eq!(left["rows"][0]["left"], "15.00", "{left}");
+        let open = desk.ok(&["bank", "lines", "Bank", "--open", "--as-of", "2026-05-31"]);
+        assert!(open["rows"].as_array().unwrap().is_empty(), "{open}");
     }
 
     #[test]

@@ -189,6 +189,57 @@ fn ids(c: &Context<'_>) -> Result<Vec<i64>> {
         .collect()
 }
 
+/// Money of a customer or supplier goes through their receipts and payments, so
+/// that it can settle bills now or later. None for any other ledger.
+pub(super) fn enter_for_party(
+    c: &mut Context<'_>,
+    company: i64,
+    bank: i64,
+    line: i64,
+    ledger: i64,
+) -> Result<Option<i64>> {
+    let entry = c
+        .store
+        .bank_statement_entries(company, bank, "9999-12-31")?
+        .into_iter()
+        .find(|entry| entry.id == line && entry.matched_posting.is_none());
+    let bills = !c.list("bill").is_empty() || c.flag("oldest");
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    let (group, command) = if entry.amount > 0 {
+        ("Sundry Debtors", "party receive")
+    } else {
+        ("Sundry Creditors", "party pay")
+    };
+    if !c.store.ledgers_under(company, &[group])?.contains(&ledger) {
+        if bills {
+            return Err(Error::Validation(format!(
+                "Bills go with a ledger under {group}"
+            )));
+        }
+        return Ok(None);
+    }
+    let mut args = json!({
+        "party": format!("#{ledger}"),
+        "bank": format!("#{bank}"),
+        "date": entry.date,
+        "amount": format_amount(entry.amount.abs()),
+        "bill": c.list("bill"),
+        "oldest": c.flag("oldest"),
+        "narration": c.optional("narration").unwrap_or(&entry.description),
+    });
+    if let Some(number) = c.optional("number") {
+        args["number"] = json!(number);
+    }
+    let made = play_all(c, &[json!({ "command": command, "args": args })]).map_err(|error| {
+        Error::Validation(error.to_string().trim_start_matches("Entry 1: ").to_owned())
+    })?;
+    let voucher = made[0]["id"].as_i64().unwrap_or(0);
+    c.store.match_voucher(company, bank, line, voucher)?;
+    Ok(Some(voucher))
+}
+
 fn enter_suggested(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let bank = c.ledger(company, "bank")?;

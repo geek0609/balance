@@ -667,7 +667,7 @@ impl Store {
         // Bills already late are expected in the first period.
         let slot = |date: NaiveDate| limits.iter().skip(1).position(|limit| date < *limit);
         let count = limits.len() - 1;
-        let mut flows = vec![[0_i128; 4]; count];
+        let mut flows = vec![[0_i128; 6]; count];
         let mut later = 0_i128;
         for bill in self.open_bills(company, as_of)? {
             if bill.on_account {
@@ -702,6 +702,17 @@ impl Store {
                 }
             }
         }
+        for (due, amount) in self.unpaid_duties(company, today)? {
+            match slot(due) {
+                Some(at) => flows[at][4] -= i128::from(amount),
+                None => later -= i128::from(amount),
+            }
+        }
+        for salary in self.payroll_register(company, None, Some(as_of), None)? {
+            if salary.reversal.is_none() {
+                flows[0][5] -= salary.outstanding;
+            }
+        }
         for journal in self.monthly_journals(company)? {
             let Some(mut next) = journal.next_date() else {
                 continue;
@@ -732,6 +743,8 @@ impl Store {
                 ("To suppliers", Column::Money),
                 ("Post-dated", Column::Money),
                 ("Monthly journals", Column::Money),
+                ("Taxes and dues", Column::Money),
+                ("Salaries", Column::Money),
                 ("At the end", Column::Money),
             ],
         );
@@ -757,10 +770,10 @@ impl Store {
                 .notes
                 .push(format!("Money runs out in the period from {date}."));
         }
-        table.notes.push("Late bills are expected in the first period. Advances and money on account are not set off.".into());
+        table.notes.push("Late bills and salaries owed are expected in the first period. Taxes and dues are those of months already worked out. Advances and money on account are not set off.".into());
         if later != 0 {
             table.notes.push(format!(
-                "Bills due after {last} come to {} more.",
+                "Bills and taxes due after {last} come to {} more.",
                 crate::format_amount(i64::try_from(later).unwrap_or(i64::MAX))
             ));
         }

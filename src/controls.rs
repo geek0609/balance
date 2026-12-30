@@ -391,21 +391,30 @@ impl Store {
         if let Some((_, _, _, date, ..)) = lines.first().filter(|line| line.3 < begins) {
             found.push(format!("{date} is before the books begin on {begins}"));
         }
-        let again: Option<(String, String)> = self
+        let filed: Option<(String, String)> = self
             .conn
             .prepare_cached(
-                "SELECT i.external_reference, w.reference || ' of ' || w.date FROM invoices i
-                 JOIN invoices o ON o.company_id = i.company_id AND o.party_ledger_id = i.party_ledger_id AND o.id <> i.id
-                      AND o.kind = i.kind AND o.external_reference = i.external_reference COLLATE NOCASE
-                 JOIN vouchers w ON w.id = o.voucher_id
-                 WHERE i.voucher_id = ?1 AND i.kind = 'Purchase' AND TRIM(i.external_reference) <> ''
-                       AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = o.id) LIMIT 1",
+                "SELECT f.kind, f.from_date FROM invoices i JOIN vouchers v ON v.id = i.voucher_id JOIN gst_filings f ON f.company_id = i.company_id
+                 WHERE i.voucher_id = ?1 AND v.date BETWEEN f.from_date AND f.to_date
+                       AND (f.kind = 'gstr3b' OR i.kind = 'Sale') ORDER BY f.kind LIMIT 1",
             )?
             .query_row([voucher], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        if let Some((number, other)) = again {
+        let mut bare = self.conn.prepare_cached(
+            "SELECT DISTINCT g.description FROM gst_lines g JOIN invoices i ON i.voucher_id = g.voucher_id JOIN company_profiles c ON c.company_id = g.company_id
+             WHERE g.voucher_id = ?1 AND g.taxability IN ('Taxable', '') AND g.rate = 0 AND g.taxable <> 0 AND trim(c.tax_id) <> '' LIMIT 5",
+        )?;
+        for item in bare.query_map([voucher], |r| r.get::<_, String>(0))? {
             found.push(format!(
-                "The supplier's bill {number} is already entered as purchase {other}"
+                "{} has no GST rate, so no tax is worked out on it. Set one with gst set-rate, also if it is exempt",
+                item?
+            ));
+        }
+        if let Some((kind, from)) = filed {
+            let name = if kind == "gstr1" { "GSTR-1" } else { "GSTR-3B" };
+            found.push(format!(
+                "{name} of {} is already filed, so this goes into a later return",
+                from.get(..7).unwrap_or(&from)
             ));
         }
         for (ledger, name, amount, date, balance, limit) in lines {

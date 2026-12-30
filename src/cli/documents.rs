@@ -67,6 +67,20 @@ pub(super) const COMMANDS: &[Command] = &[
             let company = c.company()?;
             let draft = order_draft(c, company, Papers::Orders)?;
             let id = c.store.create_order(company, &draft)?;
+            let limit = c.store.ledger_terms(company, draft.party_ledger_id)?.credit_limit;
+            if let Some(limit) = limit.filter(|_| draft.kind == InvoiceKind::Sale) {
+                let owed = c.store.ledger_facts(company, draft.party_ledger_id, "9999-12-31")?.balance;
+                let mut after = i128::from(owed);
+                for line in &draft.lines {
+                    after += i128::from(crate::inventory::discounted_line_amount(line.quantity, line.unit_price, &crate::inventory::InvoiceDiscount::None)?.0);
+                }
+                if after > i128::from(limit) {
+                    return done(id, format!(
+                        "Order {} created. With it the customer owes {} before tax, over the credit limit of {}",
+                        draft.reference, crate::tables::grouped(after, 2, true), crate::format_amount(limit)
+                    ));
+                }
+            }
             done(id, format!("Order {} created", draft.reference))
         },
     },

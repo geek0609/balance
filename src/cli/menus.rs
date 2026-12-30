@@ -141,6 +141,10 @@ pub const GST: Menu = &[
             ("tds deduct", "Record a bill"),
             ("tds deposit", "Deposit with a challan"),
             ("payroll pay-tax", "Deposit tax on salaries"),
+            (
+                "payroll deposit",
+                "Pay provident fund, ESI or professional tax",
+            ),
             ("tds return-check", "Check a quarterly statement"),
             ("tds return-file", "Quarterly statement file"),
             ("tds deductor", "TAN and person responsible"),

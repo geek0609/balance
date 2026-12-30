@@ -157,6 +157,37 @@ impl Store {
         Ok(())
     }
 
+    /// Taxes and contributions worked out and not yet paid, with the day they are due.
+    pub(crate) fn unpaid_duties(
+        &self,
+        company: i64,
+        as_of: NaiveDate,
+    ) -> Result<Vec<(NaiveDate, i64)>> {
+        let year = self.financial_year(company, &as_of.to_string())?.from;
+        let books = self.company_profile(company)?.books_start;
+        let start = parse_date(&year)?.max(parse_date(&books)?);
+        let mut duties = Vec::new();
+        self.under_registration(crate::gst::MAIN, |store| {
+            store.gst_duties(company, "", start, as_of, &mut duties)
+        })?;
+        for r in &self.gst_registrations(company)? {
+            self.under_registration(r.id, |store| {
+                store.gst_duties(company, &r.name, start, as_of, &mut duties)
+            })?;
+        }
+        self.tds_duties(company, start, as_of, &mut duties)?;
+        self.payroll_duties(company, start, as_of, &mut duties)?;
+        Ok(duties
+            .into_iter()
+            .filter(|duty| duty.paid.is_none())
+            .filter_map(|duty| {
+                duty.amount
+                    .filter(|amount| *amount > 0)
+                    .map(|amount| (duty.due, amount))
+            })
+            .collect())
+    }
+
     /// Duties of the months from a day on, as they stand on another day.
     pub fn due_dates_table(
         &self,
@@ -346,6 +377,10 @@ impl Store {
                 "Pay ESI",
                 &[HeadUse::StateInsurance, HeadUse::EmployerStateInsurance],
             ),
+            (
+                "Pay professional tax (your state sets the day)",
+                &[HeadUse::ProfessionalTax],
+            ),
             ("Pay TDS on salaries", &[HeadUse::IncomeTax]),
         ] {
             let mut ledgers: Vec<i64> = heads
@@ -409,7 +444,15 @@ impl Store {
                 let due = if tax {
                     tds_due(*month)
                 } else {
-                    next_month(*month, 15)
+                    // The earliest day a state commonly asks for.
+                    next_month(
+                        *month,
+                        if group == [HeadUse::ProfessionalTax] {
+                            10
+                        } else {
+                            15
+                        },
+                    )
                 };
                 let paid = last.filter(|_| missing == 0);
                 duties.push(Duty {
