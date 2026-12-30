@@ -594,6 +594,43 @@ impl Store {
         Ok((working, voucher))
     }
 
+    /// Take out a bill that was recorded without tax. One with tax goes with
+    /// its voucher. Returns the amount of the bill.
+    pub fn remove_untaxed(
+        &mut self,
+        company: i64,
+        section: i64,
+        party: i64,
+        date: &str,
+        amount: Option<i64>,
+    ) -> Result<i64> {
+        let date = parse_date(date)?.to_string();
+        let tx = self.conn.transaction()?;
+        let found: Vec<(i64, i64)> = tx
+            .prepare(
+                "SELECT id, base FROM tds_entries
+                 WHERE company_id = ?1 AND section_id = ?2 AND party_ledger_id = ?3 AND date = ?4
+                   AND voucher_id IS NULL AND (?5 IS NULL OR base = ?5) ORDER BY id DESC",
+            )?
+            .query_map(params![company, section, party, date, amount], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((entry, base)) = found.first().copied() else {
+            return Err(Error::Validation(format!(
+                "No bill without tax is recorded for this on {date}. Delete the voucher of one with tax"
+            )));
+        };
+        if found.iter().any(|(_, other)| *other != base) {
+            return Err(Error::Validation(
+                "Several bills without tax are recorded for this. Give the --amount too".into(),
+            ));
+        }
+        tx.change("DELETE FROM tds_entries WHERE id = ?1", [entry])?;
+        tx.commit()?;
+        Ok(base)
+    }
+
     /// Pay the tax recorded up to a day to the government. Returns the voucher
     /// and the amount.
     pub fn deposit_tds(

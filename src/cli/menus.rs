@@ -131,6 +131,7 @@ pub const GST: Menu = &[
             ("tds return-file", "Quarterly statement file"),
             ("tds deductor", "TAN and person responsible"),
             ("tds foreign-party", "Party abroad"),
+            ("tds remove", "Remove a bill without tax"),
             ("tds sections", "Sections and rates"),
             ("tds section", "Change a section"),
             ("tds setup", "Add common sections"),
@@ -223,8 +224,16 @@ pub fn label(name: &str) -> String {
 
 /// The name of a command on screen.
 pub fn title(command: &str) -> String {
-    if command == "voucher show" {
-        return "Voucher".into();
+    for (name, title) in [
+        ("voucher show", "Voucher"),
+        ("voucher-class save", "Voucher class"),
+        ("voucher-class list", "Voucher classes"),
+        ("centre class", "Cost centre class"),
+        ("centre classes", "Cost centre classes"),
+    ] {
+        if command == name {
+            return title.into();
+        }
     }
     [REPORTS, GST, BANK, ACCESS]
         .into_iter()

@@ -104,11 +104,34 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("treaty-rate", Text, "Percent under a tax treaty, for a payment abroad"),
             arg("grossed-up", Flag, "You bear the tax of the party abroad, and the amount includes it"),
             arg("remittance-form", Text, "Acknowledgement number of the remittance form (15CA)"),
-            arg("reason", Text, "Letter of the quarterly statement for tax at another rate. A for a certificate and C for no PAN are filled in"),
+            arg("reason", Text, "Letter of the quarterly statement for no tax or another rate, such as B for a declaration, T for a transporter or Y for below the limit. A for a certificate and C for no PAN are filled in"),
             trade::NUMBER,
             trade::NARRATION,
         ],
         run: deduct,
+    },
+    Command {
+        name: "tds remove",
+        about: "Take out a bill that was recorded without tax. For one with tax, delete its voucher",
+        writes: true,
+        args: &[
+            arg("section", Text, "Section name").must(),
+            arg("party", Name, "Party of the bill").must(),
+            arg("date", Date, "Date of the bill").must(),
+            arg("amount", Amount, "Amount of the bill, if there are several that day"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let section = section(c, company, c.text("section"))?;
+            let party = c.ledger(company, "party")?;
+            let (date, amount) = (c.date_or_today("date")?, c.amount("amount")?);
+            let base = c
+                .store
+                .remove_untaxed(company, section.id, party, &date, amount)?;
+            Ok(Output::Value(json!({
+                "message": format!("Bill of {} removed", format_amount(base)),
+            })))
+        },
     },
     Command {
         name: "tds deposit",

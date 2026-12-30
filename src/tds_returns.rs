@@ -131,6 +131,8 @@ pub struct Statement {
 }
 
 struct PaidChallan {
+    /// Stands for payments on which no tax was due.
+    nil: bool,
     serial: String,
     branch_code: String,
     date: NaiveDate,
@@ -152,6 +154,40 @@ struct Party {
     reason: String,
     certificate: String,
     abroad: Option<Abroad>,
+}
+
+/// Whether a letter of the layout's annexure 6 explains a payment without tax.
+fn explains(form: Form, code: &str, reason: &str) -> bool {
+    let Ok(code) = code.parse::<u16>() else {
+        return false;
+    };
+    match reason {
+        "A" => true,
+        "B" => matches!(
+            code,
+            1004 | 1005 | 1008 | 1009 | 1013 | 1019..=1022 | 1029 | 1030
+        ),
+        "D" | "Q" => matches!(code, 1020..=1022),
+        "E" => form == Form::Payments,
+        "G" => code == 1057,
+        "H" => code == 1056,
+        "I" => code == 1055,
+        "N" => matches!(code, 1064 | 1065),
+        "O" => matches!(code, 1015 | 1046),
+        "P" => code == 1029,
+        "S" => code == 1031,
+        "T" => matches!(code, 1023 | 1024),
+        "Y" => matches!(
+            code,
+            1004..=1006 | 1012 | 1013 | 1019..=1024 | 1026 | 1027 | 1029..=1031 | 1033..=1035
+                | 1037 | 1038 | 1058 | 1059 | 1062 | 1063 | 1066 | 1067
+        ),
+        "Z" => matches!(
+            code,
+            1005 | 1006 | 1008 | 1017 | 1019 | 1023 | 1024 | 1026..=1029 | 1045 | 1046 | 1057
+        ),
+        _ => false,
+    }
 }
 
 /// The rest of a payment to someone abroad.
@@ -422,13 +458,16 @@ impl Store {
             } else {
                 &challan.serial
             };
-            if challan.serial.len() > 5 || !challan.serial.bytes().all(|b| b.is_ascii_digit()) {
+            if !challan.nil
+                && (challan.serial.len() > 5 || !challan.serial.bytes().all(|b| b.is_ascii_digit()))
+            {
                 problems.push(format!(
                     "Challan {name}: the serial number has up to five digits"
                 ));
             }
-            if challan.branch_code.len() != 7
-                || !challan.branch_code.bytes().all(|b| b.is_ascii_digit())
+            if !challan.nil
+                && (challan.branch_code.len() != 7
+                    || !challan.branch_code.bytes().all(|b| b.is_ascii_digit()))
             {
                 problems.push(format!("Challan {name}: the BSR code has seven digits"));
             }
@@ -647,12 +686,12 @@ impl Store {
         let mut statement = self.conn.prepare(&format!(
             "SELECT d.id, d.challan, d.branch_code, dv.date, d.interest, d.fee,
                     (SELECT SUM(amount) FROM postings WHERE voucher_id = d.voucher_id AND amount > 0),
-                    l.name, e.pan, e.code, e.date, e.taxed_base, e.tax, e.rate, e.reason, e.certificate,
+                    l.name, e.pan, e.code, e.date, CASE WHEN e.tax > 0 THEN e.taxed_base ELSE e.base END, e.tax, e.rate, e.reason, e.certificate,
                     e.party_ledger_id, e.nature, e.treaty, e.grossed_up, e.remittance
              FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id
              JOIN ledgers l ON l.id = e.party_ledger_id {DEPOSIT}
              LEFT JOIN vouchers dv ON dv.id = d.voucher_id
-             WHERE e.company_id = ?1 AND s.collected = ?2 AND e.date BETWEEN ?3 AND ?4 AND e.tax > 0 AND {LIVE}
+             WHERE e.company_id = ?1 AND s.collected = ?2 AND e.date BETWEEN ?3 AND ?4 AND (e.tax > 0 OR s.collected = 0) AND {LIVE}
              ORDER BY dv.date, d.id, e.date, e.id"
         ))?;
         let mut rows = statement.query(params![
@@ -662,6 +701,7 @@ impl Store {
             last.to_string()
         ])?;
         let mut challans: BTreeMap<(NaiveDate, i64), PaidChallan> = BTreeMap::new();
+        let mut untaxed: Vec<Party> = Vec::new();
         while let Some(r) = rows.next()? {
             let name: String = r.get(7)?;
             let code: String = r.get(9)?;
@@ -673,23 +713,36 @@ impl Store {
             }
             let date = parse_date(&r.get::<_, String>(10)?)?;
             let (amount, tax, rate): (i64, i64, i64) = (r.get(11)?, r.get(12)?, r.get(13)?);
-            let Some(deposit) = r.get::<_, Option<i64>>(0)? else {
+            let pan: String = r.get(8)?;
+            let mut reason: String = r.get(14)?;
+            // Bills below the limits stay out of Form 140 unless a reason is given.
+            if tax == 0 && form == Form::Payments && reason.is_empty() {
+                continue;
+            }
+            let deposit = r.get::<_, Option<i64>>(0)?;
+            if deposit.is_none() && tax > 0 {
                 problems.push(format!(
                     "{name}: tax of {} from {date} is not deposited yet",
                     crate::format_amount(tax)
                 ));
                 continue;
-            };
-            let pan: String = r.get(8)?;
-            let mut reason: String = r.get(14)?;
-            if reason.is_empty() && pan.is_empty() {
+            }
+            if tax > 0 && reason.is_empty() && pan.is_empty() {
                 reason = "C".into();
             }
-            let paid = parse_date(&r.get::<_, String>(3)?)?;
-            let (interest, fee): (i64, i64) = (r.get(4)?, r.get(5)?);
+            if tax == 0 && !reason.is_empty() && !explains(form, &code, &reason) {
+                problems.push(format!(
+                    "{name}: reason {reason} does not explain a payment without tax under section code {code} on {date}. Take it out with tds remove and record it again"
+                ));
+            }
+            if tax == 0 && reason == "T" && pan.is_empty() {
+                problems.push(format!("{name}: a transporter without tax needs a PAN"));
+            }
             // A tax entered by hand has a rate of its own.
             let usual = (i128::from(amount) * i128::from(rate) + 5_000_000) / 10_000_000 * 100;
-            let rate = if usual == i128::from(tax) || amount == 0 {
+            let rate = if tax == 0 {
+                0
+            } else if usual == i128::from(tax) || amount == 0 {
                 i128::from(rate) * 10
             } else {
                 (i128::from(tax) * 1_000_000 + i128::from(amount) / 2) / i128::from(amount)
@@ -719,7 +772,26 @@ impl Store {
             } else {
                 None
             };
+            let party = Party {
+                name: clean(&name, 75),
+                pan,
+                code,
+                date,
+                amount,
+                tax,
+                rate: rate as i64,
+                reason,
+                certificate: r.get(15)?,
+                abroad,
+            };
+            let (Some(deposit), true) = (deposit, tax > 0) else {
+                untaxed.push(party);
+                continue;
+            };
+            let paid = parse_date(&r.get::<_, String>(3)?)?;
+            let (interest, fee): (i64, i64) = (r.get(4)?, r.get(5)?);
             let entry = PaidChallan {
+                nil: false,
                 serial: r.get::<_, String>(1)?.trim().to_owned(),
                 branch_code: r.get(2)?,
                 date: paid,
@@ -732,20 +804,42 @@ impl Store {
                 .entry((paid, deposit))
                 .or_insert(entry)
                 .parties
-                .push(Party {
-                    name: clean(&name, 75),
-                    pan,
-                    code,
-                    date,
-                    amount,
-                    tax,
-                    rate: rate as i64,
-                    reason,
-                    certificate: r.get(15)?,
-                    abroad,
-                });
+                .push(party);
         }
-        Ok(challans.into_values().collect())
+        let mut challans: Vec<PaidChallan> = challans.into_values().collect();
+        // A nil challan only takes payments with one of these letters. Others,
+        // such as those free of tax under a treaty, go with a paid challan.
+        let letters = if form == Form::Abroad {
+            "ABGHINYZ"
+        } else {
+            "ABDENOPQSTYZ"
+        };
+        let (nil, others): (Vec<_>, Vec<_>) = untaxed
+            .into_iter()
+            .partition(|party| !party.reason.is_empty() && letters.contains(&party.reason));
+        if let Some(challan) = challans.first_mut() {
+            challan.parties.extend(others);
+        } else {
+            for party in others {
+                problems.push(format!(
+                    "{}: the payment of {} without tax needs a --reason, as no challan of this quarter can carry it. Take it out with tds remove and record it again",
+                    party.name, party.date
+                ));
+            }
+        }
+        if !nil.is_empty() {
+            challans.push(PaidChallan {
+                nil: true,
+                serial: String::new(),
+                branch_code: String::new(),
+                date: last,
+                tax: 0,
+                interest: 0,
+                fee: 0,
+                parties: nil,
+            });
+        }
+        Ok(challans)
     }
 
     /// Fill in what is known about a party abroad, and note what is missing.
@@ -912,6 +1006,7 @@ impl Store {
                 ));
             }
             challans.push(PaidChallan {
+                nil: false,
                 serial,
                 branch_code,
                 date: parse_date(&date)?,
@@ -956,23 +1051,24 @@ impl Statement {
         for (index, challan) in self.challans.iter().enumerate() {
             line += 1;
             let tax: i64 = challan.parties.iter().map(|party| party.tax).sum();
+            let paid = |value: String| if challan.nil { String::new() } else { value };
             Record::new(30, line, "CD")
                 .set(3, "1")
                 .set(4, (index + 1).to_string())
                 .set(5, challan.parties.len().to_string())
-                .set(6, "N")
+                .set(6, yes(challan.nil))
                 .set(8, money(challan.tax))
                 .set(9, money(challan.interest))
                 .set(10, money(challan.fee))
                 .set(11, money(0))
                 .set(12, money(challan.tax + challan.interest + challan.fee))
-                .set(13, "C")
-                .set(15, challan.branch_code.clone())
-                .set(17, format!("{:0>5}", challan.serial))
+                .set(13, paid("C".into()))
+                .set(15, paid(challan.branch_code.clone()))
+                .set(17, paid(format!("{:0>5}", challan.serial)))
                 .set(19, day(challan.date))
                 .set(21, money(tax))
                 .set(22, money(tax))
-                .set(23, "200")
+                .set(23, paid("200".into()))
                 .set(24, money(challan.interest))
                 .set(25, money(0))
                 .write(&mut out);
@@ -1011,7 +1107,14 @@ impl Statement {
             .set(20, money(party.amount))
             .set(24, money(party.tax))
             .set(25, money(party.tax))
-            .set(27, day(party.date))
+            .set(
+                27,
+                if party.tax > 0 {
+                    day(party.date)
+                } else {
+                    String::new()
+                },
+            )
             .set(32, party.reason.clone())
             .set(33, party.certificate.clone());
         let rate = format!("{}.{:04}", party.rate / 10_000, party.rate % 10_000);
@@ -1073,8 +1176,18 @@ impl Statement {
                 amount += i128::from(party.amount);
                 tax += i128::from(party.tax);
                 table.push(vec![
-                    challan.serial.as_str().into(),
-                    challan.date.to_string().into(),
+                    if party.tax > 0 {
+                        challan.serial.as_str()
+                    } else {
+                        "None"
+                    }
+                    .into(),
+                    if party.tax > 0 {
+                        challan.date.to_string()
+                    } else {
+                        String::new()
+                    }
+                    .into(),
                     party.name.as_str().into(),
                     party.pan.as_str().into(),
                     party.code.as_str().into(),
@@ -1099,8 +1212,8 @@ impl Statement {
         }
         table.notes.push(match self.form {
             Form::Salaries => "Employees without tax in the quarter are left out.",
-            Form::Payments => "Bills without tax are left out, and payments to people abroad are on Form 144.",
-            Form::Abroad => "Payments without tax are left out.",
+            Form::Payments => "Bills without tax are left out unless a reason was given for them, and payments to people abroad are on Form 144.",
+            Form::Abroad => "Payments without tax are included, with the reason if one was given.",
             Form::Collections => "Sales without tax are left out. Buyers are entered as residents who did not opt out of the usual regime.",
         }.into());
         table

@@ -4026,6 +4026,99 @@ mod tests {
     }
 
     #[test]
+    fn payments_without_tax_go_on_the_statements() {
+        let desk = Desk::new("untaxed");
+        desk.traders();
+        let call = |line: &str| {
+            let words = words(line);
+            desk.call(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let run = |line: &str| {
+            let (code, value) = call(line);
+            assert_eq!(code, 0, "{line}: {value}");
+            value
+        };
+        for line in [
+            r#"ledger create "TDS Payable" --under "Duties & Taxes""#,
+            r#"ledger create Globex --under "Sundry Creditors" --country Singapore"#,
+            r#"tds setup --ledger "TDS Payable""#,
+            r#"tds section "Payments abroad" --rate 20.8 --no-pan-rate 20.8 --code 1057 --ledger "TDS Payable""#,
+            r#"company update --address "12 Long Bazaar Street" --state Maharashtra --pincode 411005 --email office@traders.example --phone 2055501234"#,
+            r#"tds deductor --tan pnet01234f --pan AABCT1234C --kind company --person "S. Rao" --designation Director --person-pan ABCPR1234K"#,
+            "tds foreign-party Globex --status company",
+        ] {
+            run(line);
+        }
+        let file = |form: &str| {
+            call(&format!(
+                "tds return-file --form {form} --quarter Q1 --year 2026"
+            ))
+        };
+        let records = |form: &str| -> Vec<Vec<String>> {
+            let (code, value) = file(form);
+            assert_eq!(code, 0, "{value}");
+            value["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .map(|line| line.split('^').map(str::to_owned).collect())
+                .collect()
+        };
+        let abroad = r#"tds deduct --section "Payments abroad" --party Globex --nature other"#;
+
+        // Free of tax under a treaty, with no challan to go with.
+        run(&format!(
+            "{abroad} --amount 70000 --date 2026-05-03 --treaty-rate 0"
+        ));
+        assert!(file("144").1.to_string().contains("--reason"));
+        // With a reason it has a nil challan of its own.
+        run(r#"tds remove --section "Payments abroad" --party Globex --date 2026-05-03"#);
+        assert_ne!(
+            call(r#"tds remove --section "Payments abroad" --party Globex --date 2026-05-03"#).0,
+            0
+        );
+        run(&format!(
+            "{abroad} --amount 70000 --date 2026-05-03 --treaty-rate 0 --reason Z"
+        ));
+        let all = records("144");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[2][5], "Y");
+        assert_eq!(all[2][11], "0.00");
+        assert_eq!([&all[2][12], &all[2][14], &all[2][16]], ["", "", ""]);
+        assert_eq!(all[2][18], "30062026");
+        assert_eq!([&all[3][19], &all[3][23]], ["70000.00", "0.00"]);
+        assert_eq!([&all[3][26], &all[3][27]], ["", "0.0000"]);
+        assert_eq!(all[3][31], "Z");
+
+        // One without a letter goes with the challan of the quarter.
+        run(&format!(
+            "{abroad} --amount 50000 --date 2026-05-04 --treaty-rate 0"
+        ));
+        run(&format!("{abroad} --amount 100000 --date 2026-05-05"));
+        run(
+            r#"tds deposit --section "Payments abroad" --up-to 2026-06-30 --bank Bank --challan 34 --branch-code 0510001 --date 2026-07-06"#,
+        );
+        let all = records("144");
+        assert_eq!(all[1][3], "2");
+        assert_eq!([&all[2][4], &all[2][5]], ["2", "N"]);
+        assert_eq!([&all[4][19], &all[4][31]], ["50000.00", ""]);
+        assert_eq!(all[5][5], "Y");
+
+        // At home a bill below the limit is left out, and one with a reason is not.
+        run("tds deduct --section Contracts --party Metro --amount 5000 --date 2026-05-02");
+        assert!(file("140").1.to_string().contains("No tax"));
+        run("tds deduct --section Contracts --party Metro --amount 6000 --date 2026-05-02 --reason G");
+        assert!(file("140").1.to_string().contains("does not explain"));
+        let several = call("tds remove --section Contracts --party Metro --date 2026-05-02");
+        assert!(several.1.to_string().contains("--amount"));
+        run("tds remove --section Contracts --party Metro --date 2026-05-02 --amount 6000");
+        run("tds deduct --section Contracts --party Metro --amount 6000 --date 2026-05-02 --reason Y");
+        let all = records("140");
+        assert_eq!(all.len(), 4);
+        assert_eq!([&all[3][19], &all[3][31]], ["6000.00", "Y"]);
+    }
+
+    #[test]
     fn payments_abroad_go_on_form_144() {
         let desk = Desk::new("abroad");
         desk.traders();
