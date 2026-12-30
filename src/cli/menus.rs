@@ -211,7 +211,7 @@ pub const ACCESS: Menu = &[
 
 pub fn label(name: &str) -> String {
     match name {
-        "hsn" | "gstin" | "pan" | "irn" | "sql" => name.to_uppercase(),
+        "hsn" | "gstin" | "pan" | "irn" | "sql" | "ifsc" => name.to_uppercase(),
         "qty" => "Quantity".into(),
         "as-of" => "As at".into(),
         "gst-rate" => "GST rate %".into(),
