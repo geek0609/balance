@@ -29,6 +29,7 @@ pub const REPORTS: Menu = &[
             ("report day-book", "Day book"),
             ("report ledger", "Ledger statement"),
             ("report register", "Registers by month"),
+            ("report columnar", "Columnar register"),
             ("report statistics", "Statistics"),
             ("find", "Find anything"),
             ("todo", "To do"),
@@ -50,6 +51,7 @@ pub const REPORTS: Menu = &[
             ("letter reminder", "Payment reminders"),
             ("letter confirmation", "Balance confirmations"),
             ("email reminder", "Email a reminder"),
+            ("message reminder", "WhatsApp a reminder"),
             ("email statement", "Email a statement"),
         ],
     ),
@@ -309,9 +311,8 @@ pub fn follow(command: &str) -> Option<(&'static str, &'static str)> {
         | "ledger list" => Some(("report ledger", "ledger")),
         "report msme" | "report msme-form" => Some(("report ledger", "ledger")),
         "report stock" | "report reorder" | "item list" => Some(("item movements", "item")),
-        "report day-book" | "report ledger" | "voucher list" | "bank reconcile" => {
-            Some(("voucher show", "voucher"))
-        }
+        "report columnar" | "report day-book" | "report ledger" | "voucher list"
+        | "bank reconcile" => Some(("voucher show", "voucher")),
         "proposal list" => Some(("proposal approve", "proposal")),
         _ => None,
     }

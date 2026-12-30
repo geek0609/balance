@@ -530,7 +530,7 @@ function screen(main, form, given, shown = []) {
   else fields.querySelector("input, select")?.focus();
 }
 
-const VOUCHER = [["Print", "voucher print"], ["Change", "voucher update"], ["Reverse", "voucher reverse"], ["Delete", "voucher delete"], ["Attach a file", "attachment add"]];
+const VOUCHER = [["Print", "voucher print"], ["Change", "voucher update"], ["Reverse", "voucher reverse"], ["Delete", "voucher delete"], ["Copy", "voucher copy"], ["Attach a file", "attachment add"]];
 
 function show(form, answer, asked) {
   if (answer.table) return [toolbar(form, answer.table, asked), ...tableParts(answer.table)];
@@ -549,7 +549,7 @@ function show(form, answer, asked) {
   }
   const tables = [];
   for (const [key, value] of Object.entries(answer.value || {})) {
-    if (value === null || value === "" || (key === "message" && form.writes)) continue;
+    if (value === null || value === "" || key === "link" || (key === "message" && form.writes)) continue;
     if (Array.isArray(value) && value.length && typeof value[0] === "object") {
       const keys = [...new Set(value.flatMap(Object.keys))];
       const money = keys.map((name) => value.every((row) => /^(-?\d+\.\d\d)?$/.test(words(row[name]))));
@@ -560,6 +560,9 @@ function show(form, answer, asked) {
     } else if (!Array.isArray(value) || value.length) {
       facts.append(el("dt", {}, capital(key)), el("dd", {}, words(value)));
     }
+  }
+  if (/^https:\/\/wa\.me\//.test(answer.value?.link)) {
+    more.push(el("div", { class: "tools" }, el("a", { href: answer.value.link, target: "_blank", rel: "noreferrer" }, "Open in WhatsApp")));
   }
   if (facts.childElementCount) more.push(el("div", { class: "panel" }, facts));
   return [...more, ...tables];

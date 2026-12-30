@@ -147,7 +147,7 @@ impl PrintSetup {
     }
 }
 
-fn encoded(text: &str) -> String {
+pub(crate) fn encoded(text: &str) -> String {
     text.bytes().fold(String::new(), |mut out, byte| {
         if byte.is_ascii_alphanumeric() || b"-._~@".contains(&byte) {
             out.push(byte.into());

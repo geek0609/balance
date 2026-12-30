@@ -26,6 +26,35 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "ledger merge",
+        about: "Put all entries of a ledger on another one of the same group and delete it, such as a party entered twice. Its name still finds the other",
+        writes: true,
+        args: &[
+            arg("ledger", Name, "Ledger to give up").must().bare(),
+            arg("into", Name, "Ledger to keep").must().bare(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let (from, into) = (c.ledger(company, "ledger")?, c.ledger(company, "into")?);
+            merge(c, company, Master::Ledger, from, into)
+        },
+    },
+    Command {
+        name: "item merge",
+        about: "Put all movements of a stock item on another one with the same unit and delete it. Its name still finds the other",
+        writes: true,
+        args: &[
+            arg("item", Name, "Stock item to give up").must().bare(),
+            arg("into", Name, "Stock item to keep").must().bare(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let from = c.item_named(company, c.text("item"))?;
+            let into = c.item_named(company, c.text("into"))?;
+            merge(c, company, Master::StockItem, from, into)
+        },
+    },
+    Command {
         name: "group update",
         about: "Rename an account group or put it under another one",
         writes: true,
@@ -268,6 +297,17 @@ fn remove(c: &mut Context<'_>, master: Master) -> Result<Output> {
     let company = c.company()?;
     let id = find(c, company, master)?;
     delete(c, company, master, id)
+}
+
+fn merge(
+    c: &mut Context<'_>,
+    company: i64,
+    master: Master,
+    from: i64,
+    into: i64,
+) -> Result<Output> {
+    let moved = c.store.merge_masters(company, master, from, into)?;
+    done(into, format!("Merged. {moved} entries moved"))
 }
 
 fn delete(c: &mut Context<'_>, company: i64, master: Master, id: i64) -> Result<Output> {

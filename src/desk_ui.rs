@@ -850,6 +850,13 @@ impl App {
                         tables,
                         json,
                     } => {
+                        if let Some(link) = json["link"]
+                            .as_str()
+                            .filter(|link| link.starts_with("https://wa.me/"))
+                        {
+                            ui.hyperlink_to("Open in WhatsApp", link);
+                            ui.add_space(6.0);
+                        }
                         if desk.form.name == "voucher show" {
                             ui.horizontal(|ui| {
                                 if ui.button("Change").clicked() {

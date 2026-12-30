@@ -1333,6 +1333,133 @@ impl Store {
         );
         Ok(table)
     }
+
+    /// One line for each voucher, with a column for every ledger or group it
+    /// was posted to.
+    pub fn columnar_table(
+        &self,
+        company: i64,
+        period: &Period,
+        kind: &str,
+        by_group: bool,
+    ) -> Result<ReportTable> {
+        const MOST: usize = 30;
+        struct Line {
+            id: i64,
+            date: String,
+            number: String,
+            party: String,
+            gstin: String,
+            total: i128,
+            parts: std::collections::HashMap<String, i128>,
+        }
+        let mut lines: Vec<Line> = Vec::new();
+        let mut sizes: std::collections::HashMap<String, (i64, i128)> = Default::default();
+        for (id, date, number, party, gstin, own, name, amount, category) in rows(
+            &self.conn,
+            "WITH listed AS (
+                SELECT v.id, v.date, v.reference, COALESCE(i.party_ledger_id,
+                    (SELECT p.ledger_id FROM postings p JOIN ledgers l ON l.id = p.ledger_id JOIN ledger_profiles f ON f.ledger_id = l.id
+                     WHERE p.voucher_id = v.id AND f.tax_id != '' ORDER BY ABS(p.amount) DESC LIMIT 1),
+                    (SELECT p.ledger_id FROM postings p WHERE p.voucher_id = v.id ORDER BY ABS(p.amount) DESC, p.id LIMIT 1)) AS party
+                FROM vouchers v LEFT JOIN invoices i ON i.voucher_id = v.id
+                LEFT JOIN voucher_details d ON d.voucher_id = v.id LEFT JOIN voucher_types t ON t.id = d.voucher_type_id
+                WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
+                AND (t.name = ?4 COLLATE NOCASE OR CASE v.kind WHEN 'Transfer' THEN 'Contra' ELSE v.kind END = ?4 COLLATE NOCASE))
+             SELECT x.id, x.date, x.reference, w.name, COALESCE(f.tax_id, ''), p.ledger_id = x.party,
+                CASE WHEN ?5 THEN COALESCE(g.name, l.category) ELSE l.name END, p.amount, l.category
+             FROM listed x JOIN postings p ON p.voucher_id = x.id JOIN ledgers l ON l.id = p.ledger_id JOIN ledgers w ON w.id = x.party
+             LEFT JOIN ledger_profiles f ON f.ledger_id = x.party LEFT JOIN account_groups g ON g.id = l.group_id
+             ORDER BY x.date, x.id, p.id",
+            params![company, period.from, period.to, kind.trim(), by_group],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, String>(6)?,
+                    i128::from(r.get::<_, i64>(7)?),
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )? {
+            if lines.last().is_none_or(|line| line.id != id) {
+                lines.push(Line { id, date, number, party, gstin, total: 0, parts: Default::default() });
+            }
+            let Some(line) = lines.last_mut() else { continue };
+            if own {
+                line.total += amount;
+            } else {
+                *line.parts.entry(name.clone()).or_default() += amount;
+                // Goods and services come before taxes and the rest.
+                let place = i64::from(!matches!(category.as_str(), "Income" | "Expense"));
+                let size = sizes.entry(name).or_insert((place, 0));
+                size.1 += amount.abs();
+            }
+        }
+        let mut names: Vec<(String, (i64, i128))> = sizes.into_iter().collect();
+        names.sort_by(|(a, x), (b, y)| (x.0, -x.1, a).cmp(&(y.0, -y.1, b)));
+        let names: Vec<String> = names.into_iter().map(|(name, _)| name).collect();
+        let shown = &names[..names.len().min(MOST)];
+        let others = names.len() > MOST;
+        let mut columns = vec![
+            ("Date", Column::Date),
+            ("Number", Column::Text),
+            ("Party", Column::Text),
+            ("GSTIN", Column::Text),
+            ("Total", Column::Money),
+        ];
+        columns.extend(shown.iter().map(|name| (name.as_str(), Column::Money)));
+        if others {
+            columns.push(("Others", Column::Money));
+        }
+        let mut table = ReportTable::new(
+            &format!("Columnar register, {}", kind.trim()),
+            &self.company_name(company)?,
+            &period.label(),
+            &columns,
+        );
+        table.indian_digits = true;
+        let mut sums = vec![0_i128; columns.len() - 4];
+        for line in lines {
+            // The side of the party is taken away, so sales and purchases are
+            // both above zero.
+            let side = if line.total < 0 { -1 } else { 1 };
+            let mut amounts = vec![line.total * side];
+            amounts.extend(
+                shown
+                    .iter()
+                    .map(|name| -side * line.parts.get(name).copied().unwrap_or(0)),
+            );
+            if others {
+                let known: i128 = amounts[1..].iter().sum();
+                let rest = amounts[0] - known;
+                amounts.push(rest);
+            }
+            for (sum, amount) in sums.iter_mut().zip(&amounts) {
+                *sum += amount;
+            }
+            let mut cells = vec![
+                line.date.into(),
+                line.number.into(),
+                line.party.into(),
+                line.gstin.into(),
+            ];
+            cells.extend(
+                amounts
+                    .into_iter()
+                    .map(|amount| Cell::from((amount != 0).then_some(amount))),
+            );
+            table.push_styled(cells, RowStyle::Normal, 0, Some(line.id));
+        }
+        let mut cells = vec!["Total".into(), Cell::Empty, Cell::Empty, Cell::Empty];
+        cells.extend(sums.into_iter().map(Cell::from));
+        table.push_styled(cells, RowStyle::Total, 0, None);
+        Ok(table)
+    }
 }
 
 fn average(sum: i128, parts: i128) -> i64 {

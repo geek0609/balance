@@ -75,6 +75,23 @@ pub(super) const COMMANDS: &[Command] = &[
         run: copy,
     },
     Command {
+        name: "report columnar",
+        about: "A sales, purchase or other register with one line for each voucher and a column for every ledger, such as goods, freight and each tax",
+        writes: false,
+        args: &[
+            arg("type", Text, "Voucher type. Defaults to Sales").bare(),
+            FROM,
+            TO,
+            arg("groups", Flag, "A column for each account group instead"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let kind = c.optional("type").unwrap_or("Sales");
+            Ok(Output::Table(c.store.columnar_table(company, &period, kind, c.flag("groups"))?))
+        },
+    },
+    Command {
         name: "report receipts-payments",
         about: "Receipts and payments by group and ledger, from the cash and bank at the start to that at the end",
         writes: false,

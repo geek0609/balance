@@ -572,6 +572,132 @@ impl Store {
         Ok(())
     }
 
+    /// Put everything a ledger or item is used for on another one, and delete
+    /// it. Its name stays as an alias, so that it is still found.
+    pub fn merge_masters(
+        &mut self,
+        company: i64,
+        master: Master,
+        from: i64,
+        into: i64,
+    ) -> Result<usize> {
+        self.as_one(true, |store| store.merge(company, master, from, into))
+    }
+
+    fn merge(&mut self, company: i64, master: Master, from: i64, into: i64) -> Result<usize> {
+        if from == into {
+            return Err(Error::Validation("Name two different ones".into()));
+        }
+        let old = changeable(&self.conn, company, master, from)?;
+        let new = changeable(&self.conn, company, master, into)?;
+        // Moving between groups would change statements that are out already.
+        let (column, same) = match master {
+            Master::Ledger => ("group_id", "account group"),
+            Master::StockItem => ("unit_id", "unit"),
+            _ => {
+                return Err(Error::Validation(
+                    "Only ledgers and items can be merged".into(),
+                ))
+            }
+        };
+        let equal: bool = self.conn.read_row(
+            &format!(
+                "SELECT (SELECT {column} FROM {0} WHERE id = ?1) IS (SELECT {column} FROM {0} WHERE id = ?2)",
+                master.table()
+            ),
+            [from, into],
+            |r| r.get(0),
+        )?;
+        if !equal {
+            return Err(Error::Validation(format!(
+                "{old} and {new} have another {same}. Give them the same one first"
+            )));
+        }
+        if master == Master::Ledger {
+            if let (Some(a), Some(b)) = (
+                self.opening_balance(company, from)?,
+                self.opening_balance(company, into)?,
+            ) {
+                if a.date != b.date || a.on_account != b.on_account {
+                    return Err(Error::Validation(format!(
+                        "The opening balances of {old} and {new} are of different days or kinds. Put them together with ledger opening first"
+                    )));
+                }
+                let sum = a
+                    .amount
+                    .checked_add(b.amount)
+                    .ok_or_else(|| Error::Validation("The opening balance is too large".into()))?;
+                self.remove_opening_balance(company, from)?;
+                if sum == 0 {
+                    self.remove_opening_balance(company, into)?;
+                } else if a.on_account {
+                    self.set_opening_on_account_balance(company, into, &a.date, sum)?;
+                } else {
+                    self.set_opening_balance(company, into, &a.date, sum)?;
+                }
+            }
+        }
+        let mut moved = 0;
+        for link in links(&self.conn)?.get(master.table()).into_iter().flatten() {
+            let Some((column, _)) = link
+                .columns
+                .iter()
+                .find(|(_, to)| to == "id" || to == "rowid")
+            else {
+                continue;
+            };
+            let table = &link.child;
+            // Settings that each has once stay as those of the one that is kept.
+            let once: bool = self.conn.query_row(
+                "SELECT COUNT(*) = 1 AND MAX(name) = ?2 FROM pragma_table_info(?1) WHERE pk > 0",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            if once {
+                self.conn.execute(
+                    &format!(
+                        "DELETE FROM \"{table}\" WHERE \"{column}\" = ?1 AND EXISTS(SELECT 1 FROM \"{table}\" WHERE \"{column}\" = ?2)"
+                    ),
+                    [from, into],
+                )?;
+            }
+            let changed = self
+                .conn
+                .execute(
+                    &format!("UPDATE \"{table}\" SET \"{column}\" = ?2 WHERE \"{column}\" = ?1"),
+                    [from, into],
+                )
+                .map_err(|error| match error.sqlite_error_code() {
+                    Some(rusqlite::ErrorCode::ConstraintViolation) => Error::Validation(format!(
+                        "{old} and {new} are used together in {}, so they cannot be merged",
+                        used_in(table)
+                    )),
+                    _ => error.into(),
+                })?;
+            if !once && !table.contains("revision") {
+                moved += changed;
+            }
+        }
+        self.delete_master(company, master, from)?;
+        let (table, id) = if master == Master::Ledger {
+            ("ledger_details", "ledger_id")
+        } else {
+            ("stock_item_details", "item_id")
+        };
+        let alias: Option<String> = self
+            .conn
+            .read_row(
+                &format!("SELECT alias FROM {table} WHERE {id} = ?1"),
+                [into],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if alias.is_none_or(|alias| alias.is_empty()) {
+            self.set_alias(company, master, into, &old)?;
+        }
+        Ok(moved)
+    }
+
     /// Take away a ledger's opening balance as if it had never been entered.
     pub fn remove_opening_balance(&mut self, company: i64, ledger: i64) -> Result<()> {
         let tx = self.conn.transaction()?;

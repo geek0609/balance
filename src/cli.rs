@@ -812,7 +812,7 @@ fn gather(command: &Command, words: &[String]) -> std::result::Result<Map<String
                     .or_else(|| words.next().cloned())
                     .ok_or_else(|| usage(format!("--{name} needs a value")))?)
             };
-            given.push((name.to_owned(), value));
+            given.push((spec.name.to_owned(), value));
         } else {
             let spec = command
                 .args
@@ -846,7 +846,8 @@ fn gather(command: &Command, words: &[String]) -> std::result::Result<Map<String
                 values.insert(name, json!([value]));
             }
             None => {
-                values.insert(name, value);
+                let spec = spec(command, &name)?;
+                values.insert(name, settled(spec, value));
             }
         }
     }
@@ -870,19 +871,63 @@ fn parse_json(
             (false, _, Value::String(_) | Value::Number(_)) => scalar(value),
             _ => return Err(usage(format!("\"{name}\" has the wrong type of value"))),
         };
-        values.insert(name, value);
+        values.insert(spec.name.to_owned(), settled(spec, value));
     }
     check(command, &values)?;
     Ok(values)
 }
 
 fn spec(command: &Command, name: &str) -> std::result::Result<&'static Arg, Failure> {
-    command.args.iter().find(|a| a.name == name).ok_or_else(|| {
-        usage(format!(
-            "\"{}\" has no option --{name}. Run balance-cli {} --help",
-            command.name, command.name
-        ))
-    })
+    // Names that mean the same are taken as long as only one of them fits.
+    const SAME: &[&[&str]] = &[
+        &["as-of", "to", "till", "until"],
+        &["party", "customer", "supplier", "vendor"],
+        &["qty", "quantity"],
+        &["narration", "note", "remarks"],
+        &["godown", "location", "warehouse"],
+        &["number", "reference"],
+        &["bank", "bank-ledger", "account"],
+        &["supplier-number", "bill-number"],
+    ];
+    let named = |name: &str| command.args.iter().find(|a| a.name == name);
+    if let Some(found) = named(name) {
+        return Ok(found);
+    }
+    let same = SAME
+        .iter()
+        .find(|same| same.contains(&name))
+        .into_iter()
+        .flat_map(|same| *same);
+    let mut fitting = same.filter_map(|other| named(other));
+    if let (Some(only), None) = (fitting.next(), fitting.next()) {
+        return Ok(only);
+    }
+    let options: Vec<String> = command
+        .args
+        .iter()
+        .map(|a| format!("--{}", a.name))
+        .collect();
+    Err(usage(format!(
+        "\"{}\" has no option --{name}. It takes {}. Run balance-cli {} --help",
+        command.name,
+        if options.is_empty() {
+            "none".to_owned()
+        } else {
+            options.join(", ")
+        },
+        command.name
+    )))
+}
+
+/// A choice in the letters it is defined with.
+fn settled(spec: &Arg, value: Value) -> Value {
+    match (spec.kind, value.as_str()) {
+        (Kind::Choice(options), Some(text)) => options
+            .iter()
+            .find(|option| option.eq_ignore_ascii_case(text.trim()))
+            .map_or(value.clone(), |option| json!(option)),
+        _ => value,
+    }
 }
 
 fn check(command: &Command, values: &Map<String, Value>) -> std::result::Result<(), Failure> {
@@ -4850,6 +4895,17 @@ mod tests {
         // 100 after 9 days and 50 after 18 days of bills allowed 10.
         run("party receive Asha --bank Bank --amount 100 --date 2026-05-10 --bill S1=100");
         run("party receive Asha --bank Bank --amount 50 --date 2026-05-20 --bill S2=50");
+        // Other words for an option, and capitals in a choice, are understood.
+        assert_eq!(
+            run("report trial-balance --as-of 2026-06-30")["subtitle"],
+            run("report trial-balance --to 2026-06-30")["subtitle"]
+        );
+        run("invoice list --kind Sale --customer Asha");
+        desk.refused(
+            &["report", "trial-balance", "--colour", "red"],
+            2,
+            "It takes --",
+        );
         let days = run("report payment-days --from 2026-04-01 --to 2027-03-31");
         let asha = &days["rows"][0];
         assert_eq!(
@@ -5032,6 +5088,102 @@ mod tests {
             1,
             "do not add up",
         );
+    }
+
+    #[test]
+    fn duplicates_are_merged_with_all_their_entries() {
+        let desk = Desk::new("merge");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create "Asha Stores" --under "Sundry Debtors" --opening 40 --phone 9876543210"#,
+            "ledger opening Asha 60",
+            r#"item create "Bolt M8" --unit Nos"#,
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Bolt M8;qty=10;rate=5" --line "Bolt;qty=10;rate=7""#,
+            r#"invoice create --kind sale --party "Asha Stores" --number S1 --date 2026-05-02 --line "Bolt M8;qty=4;rate=20""#,
+            r#"invoice create --kind sale --party Asha --number S2 --date 2026-05-03 --line "Bolt;qty=2;rate=20""#,
+        ] {
+            run(line);
+        }
+        desk.refused(&["ledger", "merge", "Rent", "Asha"], 1, "account group");
+        desk.refused(&["ledger", "merge", "Asha", "Asha"], 1, "two different");
+
+        let before = run("report trial-balance --as-of 2026-06-30")["rows"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        run(r#"ledger merge "Asha Stores" Asha"#);
+        run(r#"item merge "Bolt M8" Bolt"#);
+        let after = run("report trial-balance --as-of 2026-06-30");
+        assert_eq!(*after["rows"].as_array().unwrap().last().unwrap(), before);
+        // 60 and 40 at the start, 80 and 40 billed. The old name still works.
+        let asha = run(r#"report ledger "Asha Stores" --to 2026-06-30"#);
+        assert!(asha.to_string().contains("220.00"), "{asha}");
+        let bolt = run("report stock --to 2026-06-30");
+        assert_eq!(bolt["rows"][0]["closing"], "114", "{bolt}");
+        assert_eq!(run("ledger show Asha")["phone"], "9876543210");
+        assert!(run("audit verify")["message"].as_str().is_some());
+        run("undo");
+        run("undo");
+        assert!(run("ledger list").to_string().contains("Asha Stores"));
+    }
+
+    #[test]
+    fn a_register_has_a_column_for_every_ledger_and_messages_a_link() {
+        let desk = Desk::new("columnar");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create Freight --under "Indirect Incomes""#,
+            "ledger update Asha --phone 098765-43210",
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-02 --due 2026-05-12 --line "Bolt;qty=4;rate=20" --charge Freight=15"#,
+            r#"invoice create --kind sale --party Asha --number S2 --date 2026-05-03 --due 2026-06-12 --line "Bolt;qty=2;rate=20""#,
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Bolt;qty=10;rate=7""#,
+        ] {
+            run(line);
+        }
+        let sales = run("report columnar sales --from 2026-05-01 --to 2026-05-31");
+        assert_eq!(sales["rows"].as_array().unwrap().len(), 3, "{sales}");
+        let first = &sales["rows"][0];
+        assert_eq!(
+            (&first["party"], &first["total"]),
+            (&json!("Asha"), &json!("95.00"))
+        );
+        assert_eq!(
+            (&first["sales"], &first["freight"]),
+            (&json!("80.00"), &json!("15.00"))
+        );
+        assert_eq!(sales["rows"][2]["sales"], "120.00");
+        let bought = run("report columnar purchase --from 2026-05-01 --to 2026-05-31 --groups");
+        assert_eq!(bought["rows"][0]["purchase_accounts"], "70.00", "{bought}");
+
+        let all = run("message reminder Asha --as-of 2026-05-31");
+        assert_eq!(all["to"], "+919876543210");
+        assert!(all["text"].as_str().unwrap().contains("₹135.00"), "{all}");
+        assert!(all["link"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://wa.me/919876543210?text=Dear%20Asha"));
+        let late = run("message reminder Asha --as-of 2026-05-31 --overdue 0");
+        assert!(late["text"].as_str().unwrap().contains("₹95.00"), "{late}");
+        assert!(run("message invoice S2")["text"]
+            .as_str()
+            .unwrap()
+            .contains("3 May 2026"));
+        desk.refused(
+            &["message", "invoice", "S2", "--phone", "12345"],
+            1,
+            "country code",
+        );
+        desk.refused(&["message", "reminder", "Metro"], 1, "nothing to pay");
     }
 
     #[test]
