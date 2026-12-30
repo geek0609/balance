@@ -630,6 +630,8 @@ function sheet(table) {
         if (at === 0 && row.indent) td.style.paddingLeft = 12 + row.indent * 18 + "px";
         return td;
       }))));
+    // Rows drawn later, as after a sort, keep to what was typed in the find box.
+    if (body.isConnected) document.querySelector("#main .tools input[type=search]")?.dispatchEvent(new Event("input"));
     // Long reports are drawn in pieces, so that the page answers at once.
     if (from + 500 < rows.length) setTimeout(() => fill(from + 500, mine));
   };
