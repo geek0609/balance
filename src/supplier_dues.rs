@@ -516,7 +516,7 @@ impl Store {
                         details.account_number.into(),
                         details.ifsc.into(),
                         // RTGS takes two lakh and more.
-                        if amount < 200_000_00 { "NEFT" } else { "RTGS" }.into(),
+                        if amount < 20_000_000 { "NEFT" } else { "RTGS" }.into(),
                         amount.into(),
                         date.as_str().into(),
                         number.as_str().into(),
@@ -566,7 +566,7 @@ mod tests {
         assert!(!valid_ifsc("HDFC1001234"));
         let day = |text| parse_date(text).unwrap();
         // One percent a month for two months, then half a month.
-        let owed = interest(100_000_00, 12.0, day("2026-04-01"), day("2026-06-16"));
+        let owed = interest(10_000_000, 12.0, day("2026-04-01"), day("2026-06-16"));
         assert_eq!(owed, 251_306);
         assert_eq!(interest(100, 12.0, day("2026-04-01"), day("2026-04-01")), 0);
         for (today, from, to) in [

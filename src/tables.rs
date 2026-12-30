@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn numbers_and_words_follow_indian_conventions() {
-        assert_eq!(grouped(123_456_789_00, 2, true), "12,34,56,789.00");
+        assert_eq!(grouped(12_345_678_900, 2, true), "12,34,56,789.00");
         assert_eq!(grouped(-100_000_00, 2, true), "-1,00,000.00");
         assert_eq!(grouped(1_234_567, 0, false), "1,234,567");
         assert_eq!(grouped(5, 2, true), "0.05");

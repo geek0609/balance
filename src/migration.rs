@@ -1386,6 +1386,14 @@ impl Run<'_, '_> {
                 known.insert(guid, alteration);
             }
         }
+        let ours: Option<String> = self
+            .conn()
+            .read_row(
+                "SELECT identity FROM tally_identities WHERE company_id = ?1",
+                [company],
+                |r| r.get(0),
+            )
+            .optional()?;
         let mut numbers = HashSet::<(&'static str, String, String)>::new();
         let mut documents = HashSet::<(bool, String, String, String)>::new();
         {
@@ -1480,6 +1488,11 @@ impl Run<'_, '_> {
                 .unwrap_or((Base::Other, None));
             let count = slot(&mut counts, base);
             counts[count].found += 1;
+            // Entered here first and sent to Tally.
+            if crate::tally_export::is_ours(ours.as_deref(), &v.guid) {
+                counts[count].present += 1;
+                continue;
+            }
             if let Some(alteration) = known.get(&v.guid.to_lowercase()) {
                 counts[count].present += 1;
                 if *alteration != v.alter_id && !alteration.is_empty() && !v.alter_id.is_empty() {
@@ -2740,7 +2753,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn fixture() -> TallyData {

@@ -1162,7 +1162,8 @@ fn voucher(node: Node<'_, '_>) -> Result<VoucherRecord> {
     }
     let guid = {
         let own = text(node, "GUID");
-        if own.is_empty() {
+        // Vouchers sent from here keep the identity they were sent with.
+        if own.is_empty() || attribute(node, "REMOTEID").starts_with("balance-") {
             attribute(node, "REMOTEID")
         } else {
             own

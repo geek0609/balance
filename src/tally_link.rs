@@ -1,6 +1,6 @@
 //! Reads companies, masters, vouchers and closing balances from a running
-//! TallyPrime or Tally.ERP 9 through its local HTTP gateway. Only export
-//! requests are sent; nothing in Tally is changed.
+//! TallyPrime or Tally.ERP 9 through its local HTTP gateway. Nothing in Tally
+//! is changed unless books are sent to it with `send`.
 use crate::{
     migration::source::{date, decode_text},
     tables::escape,
@@ -8,6 +8,7 @@ use crate::{
 };
 use chrono::{Datelike, Days, Months, NaiveDate};
 use std::{
+    collections::HashSet,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     time::Duration,
@@ -125,11 +126,32 @@ fn period(from: NaiveDate, to: NaiveDate) -> String {
     )
 }
 
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// What every element with a name holds.
+fn values(text: &str, tag: &str) -> Vec<String> {
+    text.split(&format!("<{tag}>"))
+        .skip(1)
+        .filter_map(|part| part.split_once("</"))
+        .map(|(value, _)| unescape(value.trim()))
+        .collect()
+}
+
 impl TallyLink {
     pub fn request(&self, xml: &str) -> Result<Vec<u8>> {
-        let addresses = (self.host.trim(), self.port)
+        let mut addresses: Vec<_> = (self.host.trim(), self.port)
             .to_socket_addrs()
-            .map_err(|e| offline(self, &e))?;
+            .map_err(|e| offline(self, &e))?
+            .collect();
+        // Tally listens on IPv4, and Windows takes two seconds to give up on the other.
+        addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
         let mut last = None;
         let mut stream = None;
         for address in addresses {
@@ -232,12 +254,7 @@ impl TallyLink {
                 let close = block.find("</")?;
                 date(block.get(open..close)?)
             };
-            let name = rest[..quote]
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&amp;", "&");
+            let name = unescape(&rest[..quote]);
             rows.push(TallyCompany {
                 name,
                 books_from: value("BOOKSFROM").or_else(|| value("STARTINGFROM")),
@@ -246,6 +263,71 @@ impl TallyLink {
             rest = &rest[end..];
         }
         Ok(rows)
+    }
+
+    /// Names of the masters a company in Tally has, by kind and in small letters.
+    pub fn master_names(&self, company: &str) -> Result<HashSet<(String, String)>> {
+        let mut found = HashSet::new();
+        for kind in [
+            "Group",
+            "Ledger",
+            "CostCategory",
+            "CostCentre",
+            "Godown",
+            "StockGroup",
+            "Unit",
+            "StockItem",
+            "VoucherType",
+        ] {
+            let name = format!("Balance{kind}Names");
+            let xml = envelope(
+                "Collection",
+                &name,
+                &company_variable(company),
+                &collection(&name, kind, "Name"),
+            );
+            let text = decode_text(&self.request(&xml)?)?;
+            let open = format!("<{} NAME=\"", kind.to_uppercase());
+            for part in text.split(&open).skip(1) {
+                if let Some((name, _)) = part.split_once('"') {
+                    found.insert((kind.to_owned(), unescape(name).trim().to_lowercase()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Create or replace records in Tally. The reason comes back when Tally
+    /// does not take them.
+    pub fn send(
+        &self,
+        company: &str,
+        report: &str,
+        records: &[&crate::tally_export::Record],
+    ) -> Result<std::result::Result<u64, String>> {
+        let xml = crate::tally_export::import_envelope(report, company, records.iter().copied());
+        let text = decode_text(&self.request(&xml)?)?;
+        let count = |tag: &str| {
+            values(&text, tag)
+                .first()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let mut problems = values(&text, "LINEERROR");
+        problems.dedup();
+        let taken = count("CREATED") + count("ALTERED") + count("COMBINED") + count("IGNORED");
+        Ok(
+            if !problems.is_empty() || count("ERRORS") + count("EXCEPTIONS") > 0 || taken == 0 {
+                Err(if problems.is_empty() {
+                    "Tally did not say why it refused this. Its Exceptions report may show it"
+                        .into()
+                } else {
+                    problems.join(". ")
+                })
+            } else {
+                Ok(taken)
+            },
+        )
     }
 
     /// Read a whole company, one month of vouchers at a time. The callback

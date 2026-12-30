@@ -4114,8 +4114,138 @@ mod tests {
             "fifo"
         );
         assert_eq!((worth(""), closing()), ("186.00".into(), "1186.00".into()));
-        let sheet = run("report balance-sheet --to 2026-06-30");
+        let sheet = run("report balance-sheet --as-of 2026-06-30");
         assert!(sheet.to_string().contains("1186.00"), "{sheet}");
+    }
+
+    /// Answers like Tally's port: lists some masters, takes what it is sent
+    /// and refuses a ledger called Bad.
+    fn stand_in_for_tally() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let number = port.local_addr().unwrap().port();
+        let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = taken.clone();
+        std::thread::spawn(move || {
+            for stream in port.incoming() {
+                let mut stream = stream.unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0_u8; 65536];
+                let text = loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    bytes.extend_from_slice(&chunk[..read]);
+                    let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&bytes[..at]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= at + 4 + length {
+                        let wide: Vec<u16> = bytes[at + 6..]
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect();
+                        break String::from_utf16(&wide).unwrap();
+                    }
+                };
+                let answer = if text.contains("Import Data") {
+                    if text.contains("NAME=\"Bad\"") {
+                        "<RESPONSE><LINEERROR>Group &apos;X&apos; does not exist!</LINEERROR><CREATED>0</CREATED><ERRORS>1</ERRORS></RESPONSE>"
+                    } else {
+                        kept.lock().unwrap().push(text);
+                        "<RESPONSE><CREATED>1</CREATED><ALTERED>0</ALTERED><ERRORS>0</ERRORS></RESPONSE>"
+                    }
+                } else if text.contains("BalanceCompanies") {
+                    "<ENVELOPE><COMPANY NAME=\"Tally Co\"></COMPANY></ENVELOPE>"
+                } else if text.contains("BalanceGroupNames") {
+                    "<ENVELOPE><GROUP NAME=\"Sundry Debtors\"/></ENVELOPE>"
+                } else if text.contains("BalanceLedgerNames") {
+                    "<ENVELOPE><LEDGER NAME=\"Rent\"/><LEDGER NAME=\"R &amp; D\"/></ENVELOPE>"
+                } else {
+                    "<ENVELOPE></ENVELOPE>"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        (number, taken)
+    }
+
+    #[test]
+    fn entries_made_here_reach_tally_whole() {
+        let desk = Desk::new("back");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create "R & D" --under "Indirect Expenses""#,
+            r#"ledger create Freight --under "Direct Expenses""#,
+            "centre create North",
+            "company update --state Karnataka --gstin 29AAGCB7383J1Z4 --registration Regular",
+            r#"ledger create "Output CGST" --under "Duties & Taxes" --tax-head CGST"#,
+            r#"ledger create "Output SGST" --under "Duties & Taxes" --tax-head SGST/UTGST"#,
+            r#"ledger create "Input CGST" --under "Duties & Taxes" --tax-head CGST"#,
+            r#"ledger create "Input SGST" --under "Duties & Taxes" --tax-head SGST/UTGST"#,
+            "item create Nut --unit Nos --opening-qty 10 --opening-value 100 --gst-rate 18 --hsn 7318",
+            "godown create Shop",
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Nut;qty=100;rate=12" --charge Freight=50"#,
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Nut;qty=20;rate=20" --line "Nut;qty=5;rate=22.50" --due 2026-06-09"#,
+            r#"invoice return --invoice S1 --number C1 --date 2026-05-15 --reason Damaged --line "Nut; qty=2""#,
+            "party receive Asha --bank Bank --amount 200 --bill S1=200 --date 2026-05-20",
+            "party pay Metro --bank Bank --amount 2000 --date 2026-05-21",
+            "item transfer Nut --from Main --to Shop --qty 7 --reason Display --date 2026-05-22",
+            r#"voucher post --type journal --debit "R & D=75" --credit Metro=75 --date 2026-05-23 --narration "Trial <1>""#,
+            "voucher post --type payment --debit Rent=10 --credit Bank=10 --date 2026-05-24",
+        ] {
+            run(line);
+        }
+        let store = crate::Store::open(&desk.0).unwrap();
+        let books = store
+            .tally_books(1, "2026-04-01", "2027-03-31", false)
+            .unwrap();
+        let (copy, there) = crate::tally_export::tests::read_back(&books);
+        assert_eq!(
+            crate::tally_export::tests::standing(&store, 1),
+            crate::tally_export::tests::standing(&copy, there)
+        );
+        run(r#"ledger create Bad --under "Indirect Expenses""#);
+        let (port, taken) = stand_in_for_tally();
+        let send = |more: &str| run(&format!("tally send --port {port}{more}"));
+        let waiting = send(" --check")["rows"].as_array().unwrap().len();
+        assert!(taken.lock().unwrap().is_empty());
+        let table = send("");
+        assert_eq!(table["rows"].as_array().unwrap().len(), waiting);
+        let sent = taken.lock().unwrap().join("\n");
+        assert!(!sent.contains("LEDGER NAME=\"R &amp; D\""), "Tally has it");
+        assert!(sent.contains("LEDGER NAME=\"Freight\""));
+        assert!(sent.contains("<SVCURRENTCOMPANY>Tally Co</SVCURRENTCOMPANY>"));
+        let rows = table["rows"].as_array().unwrap();
+        let bad = rows.iter().find(|row| row["record"] == "Ledger Bad");
+        assert_eq!(bad.unwrap()["result"], "Refused: Group 'X' does not exist!");
+        // Only a voucher that has changed goes again, under the same identity.
+        let list = run("voucher list --from 2026-05-24 --to 2026-05-24");
+        let id = list["rows"][0]["id"].to_string();
+        run(&format!(
+            "voucher update {} --narration Corrected",
+            id.trim_matches('"')
+        ));
+        let again = send(" --check");
+        let dated: Vec<_> = again["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["date"] != "" && !row["date"].is_null())
+            .collect();
+        assert_eq!(dated.len(), 1, "{again}");
     }
 
     #[test]
@@ -4614,7 +4744,7 @@ mod tests {
             rows.last().unwrap()["amount"],
             crate::format_amount(figures.profit as i64)
         );
-        assert_eq!(figures.profit, 525_00);
+        assert_eq!(figures.profit, 52_500);
         let rows = table("report balance-sheet --as-of 2026-06-30");
         let assets = rows.iter().find(|row| row["particulars"] == "Assets");
         assert_eq!(

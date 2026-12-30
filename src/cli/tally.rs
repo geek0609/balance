@@ -1,9 +1,10 @@
 //! Moving companies from Tally.
-use super::{arg, lookup::pick, read_input, Arg, Command, Context, Kind::*, Output};
+use super::{arg, lookup::pick, read_input, Arg, Command, Context, Kind::*, Output, FROM, TO};
 use crate::{
     migration::{MigrationOptions, Target},
     tables::{ColumnKind as Column, ReportTable, RowStyle},
-    tally_link::TallyLink,
+    tally_export::import_envelope,
+    tally_link::{TallyCompany, TallyLink},
     Error, Result, TallyData,
 };
 use serde_json::json;
@@ -71,6 +72,63 @@ pub(super) const COMMANDS: &[Command] = &[
             PORT,
         ],
         run: migrate,
+    },
+    Command {
+        name: "tally export",
+        about: "Write masters and vouchers as XML files that Tally imports, to keep both in step or to go back",
+        writes: true,
+        args: &[
+            arg("folder", Text, "Folder for Masters.xml and Transactions.xml. Existing files with these names are replaced").must().bare(),
+            FROM,
+            TO,
+            arg("all", Flag, "Also what came from Tally, for a new company there"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let folder = std::path::PathBuf::from(c.text("folder"));
+            let books = c
+                .store
+                .tally_books(company, &period.from, &period.to, c.flag("all"))?;
+            let failed = |e: std::io::Error| {
+                Error::Validation(format!("Cannot write to {}: {e}", folder.display()))
+            };
+            std::fs::create_dir_all(&folder).map_err(failed)?;
+            for (name, report, records) in [
+                ("Masters.xml", "All Masters", &books.masters),
+                ("Transactions.xml", "Vouchers", &books.vouchers),
+            ] {
+                // UTF-16 keeps the rupee sign and Indian language names intact.
+                let mut bytes = vec![0xff, 0xfe];
+                bytes.extend(
+                    import_envelope(report, "", records)
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes),
+                );
+                std::fs::write(folder.join(name), bytes).map_err(failed)?;
+            }
+            Ok(Output::Value(json!({
+                "folder": folder.display().to_string(),
+                "masters": books.masters.len(),
+                "vouchers": books.vouchers.len(),
+                "notes": books.notes,
+                "next": "In Tally, import Masters.xml under Import, Masters, and then Transactions.xml under Import, Transactions.",
+            })))
+        },
+    },
+    Command {
+        name: "tally send",
+        about: "Put vouchers entered here, and the masters they need, into the company open in Tally. Changed vouchers replace the ones sent before",
+        writes: true,
+        args: &[
+            arg("to-company", Text, "Name in Tally. Defaults to the only open one"),
+            FROM,
+            TO,
+            arg("check", Flag, "Only list what would be sent"),
+            HOST,
+            PORT,
+        ],
+        run: send,
     },
     Command {
         name: "tally runs",
@@ -241,6 +299,120 @@ fn link(c: &Context<'_>) -> Result<TallyLink> {
     Ok(link)
 }
 
+/// The company to work with among those open in Tally.
+fn open_company(link: &TallyLink, wanted: Option<&str>, option: &str) -> Result<TallyCompany> {
+    let mut open = link.companies()?;
+    match wanted {
+        Some(wanted) => {
+            let list: Vec<_> = open
+                .iter()
+                .enumerate()
+                .map(|(index, company)| (index as i64, company.name.clone()))
+                .collect();
+            let index = pick("company open in Tally", wanted, &list)? as usize;
+            Ok(open.swap_remove(index))
+        }
+        None if open.len() == 1 => Ok(open.remove(0)),
+        None if open.is_empty() => Err(Error::Validation(
+            "Tally answered, but no company is open in it".into(),
+        )),
+        None => Err(Error::Validation(format!(
+            "Choose a company with --{option}: {}",
+            open.iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+fn send(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let period = c.period(company)?;
+    let link = link(c)?;
+    let there = open_company(&link, c.optional("to-company"), "to-company")?.name;
+    let books = c
+        .store
+        .tally_books(company, &period.from, &period.to, false)?;
+    let names = link.master_names(&there)?;
+    if !names.iter().any(|(kind, _)| kind == "Group") {
+        return Err(Error::Validation(format!(
+            "Tally did not list the masters of {there}, so nothing was sent"
+        )));
+    }
+    let masters: Vec<_> = books
+        .masters
+        .iter()
+        .filter(|master| {
+            !names.contains(&(master.kind.to_owned(), master.name.trim().to_lowercase()))
+        })
+        .collect();
+    let mut vouchers = Vec::new();
+    for voucher in &books.vouchers {
+        if !c.store.sent_to_tally(company, voucher)? {
+            vouchers.push(voucher);
+        }
+    }
+    let mut table = ReportTable::new(
+        if c.flag("check") {
+            "To be sent to Tally"
+        } else {
+            "Sent to Tally"
+        },
+        &c.store.company_name(company)?,
+        &format!("Into {there}, {}", period.label()),
+        &[
+            ("Date", Column::Date),
+            ("Record", Column::Text),
+            ("Result", Column::Text),
+        ],
+    );
+    let mut refused = 0;
+    let total = masters.len() + vouchers.len();
+    for (index, record) in masters.iter().chain(&vouchers).enumerate() {
+        let master = record.date.is_empty();
+        let result = if c.flag("check") {
+            "Waiting".to_owned()
+        } else {
+            let report = if master { "All Masters" } else { "Vouchers" };
+            match link.send(&there, report, &[*record])? {
+                Ok(_) => {
+                    if !master {
+                        c.store.mark_sent_to_tally(company, record)?;
+                    }
+                    "Sent".to_owned()
+                }
+                Err(reason) => {
+                    refused += 1;
+                    format!("Refused: {reason}")
+                }
+            }
+        };
+        if index % 50 == 49 {
+            c.progress(&format!("{} of {total}", index + 1));
+        }
+        let label = if master {
+            format!("{} {}", record.kind, record.name)
+        } else {
+            record.name.clone()
+        };
+        table.push(vec![
+            record.date.as_str().into(),
+            label.into(),
+            result.into(),
+        ]);
+    }
+    table.notes.extend(books.notes);
+    if total == 0 {
+        table.notes.push("Tally has everything already.".into());
+    } else if refused > 0 {
+        table.notes.push(format!(
+            "Tally refused {refused} of {total}. Correct them and send again; the rest is not sent twice."
+        ));
+    }
+    Ok(Output::Table(table))
+}
+
 fn latest(c: &Context<'_>) -> Result<i64> {
     let runs = c.store.migration_runs()?;
     match c.number("run")? {
@@ -259,34 +431,7 @@ fn migrate(c: &mut Context<'_>) -> Result<Output> {
     let mut data = TallyData::default();
     let (source, name, books_from) = if c.list("file").is_empty() {
         let link = link(c)?;
-        let open = link.companies()?;
-        let company = match c.optional("from-company") {
-            Some(wanted) => {
-                let list: Vec<_> = open
-                    .iter()
-                    .enumerate()
-                    .map(|(index, company)| (index as i64, company.name.clone()))
-                    .collect();
-                &open[pick("company open in Tally", wanted, &list)? as usize]
-            }
-            None => match open.as_slice() {
-                [only] => only,
-                [] => {
-                    return Err(Error::Validation(
-                        "Tally answered, but no company is open in it".into(),
-                    ))
-                }
-                _ => {
-                    return Err(Error::Validation(format!(
-                        "Choose a company with --from-company: {}",
-                        open.iter()
-                            .map(|x| x.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )))
-                }
-            },
-        };
+        let company = open_company(&link, c.optional("from-company"), "from-company")?;
         let from = books_from
             .or_else(|| company.books_from.clone())
             .ok_or_else(|| Error::Validation("Enter --books-from".into()))?;
