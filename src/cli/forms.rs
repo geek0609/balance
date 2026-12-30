@@ -209,7 +209,7 @@ fn input(command: &Command, arg: &super::Arg) -> Input {
 fn source(command: &str, arg: &str) -> Source {
     let group = command.split(' ').next().unwrap_or_default();
     match (arg, group) {
-        ("name", "budget") => Source::Budget,
+        ("name", "budget") | ("budget", _) => Source::Budget,
         ("name", "recipe") => Source::Recipe,
         ("name", "scenario") => Source::Scenario,
         ("name", "view") => Source::View,

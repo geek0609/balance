@@ -218,6 +218,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("from", Name, "Godown the stock leaves").must(),
             arg("to", Name, "Godown the stock enters").must(),
             arg("reason", Text, "Reason").must(),
+            arg("extra-cost", Amount, "Freight and the like, added to the value of the stock. Enter its payment as usual"),
             DATE,
         ],
         run: |c| {
@@ -225,6 +226,10 @@ pub(super) const COMMANDS: &[Command] = &[
             let item = c.item_named(company, c.text("item"))?;
             let from = c.godown(company, Some(c.text("from")))?;
             let to = c.godown(company, Some(c.text("to")))?;
+            let extra = c.optional("extra-cost").map(crate::parse_amount).transpose()?;
+            if extra.is_some_and(|extra| extra <= 0) {
+                return Err(Error::Validation("The extra cost must be more than zero".into()));
+            }
             let id = c.store.transfer_stock(
                 company,
                 item,
@@ -234,6 +239,9 @@ pub(super) const COMMANDS: &[Command] = &[
                 parse_quantity(c.text("qty"))?,
                 c.text("reason"),
             )?;
+            if let Some(extra) = extra {
+                c.store.set_stock_transfer_cost(company, id, extra)?;
+            }
             done(id, "Transfer saved")
         },
     },
@@ -274,8 +282,11 @@ pub(super) const COMMANDS: &[Command] = &[
         about: "Create a unit of measure",
         writes: true,
         args: &[
-            arg("symbol", Text, "Such as Nos or kg").must().bare(),
+            arg("symbol", Text, "Such as Nos or kg, or Box of 12 Nos for a compound unit").must().bare(),
             arg("name", Text, "Formal name"),
+            arg("one", Name, "For a compound unit, the larger unit, such as Box"),
+            arg("holds", Text, "How many of the smaller unit are in it, such as 12"),
+            arg("of", Name, "The smaller unit, such as Nos. Stock is kept in it"),
             arg("decimals", Number, "Decimal places, 0 to 3. Defaults to 0"),
         ],
         run: |c| {
@@ -283,6 +294,31 @@ pub(super) const COMMANDS: &[Command] = &[
             let places = u8::try_from(c.number("decimals")?.unwrap_or(0))
                 .map_err(|_| Error::Validation("Decimals must be between 0 and 3".into()))?;
             let symbol = c.text("symbol");
+            let parts = (c.optional("one"), c.optional("holds"), c.optional("of"));
+            if let (Some(one), Some(holds), Some(of)) = parts {
+                if c.optional("name").is_some() || c.optional("decimals").is_some() {
+                    return Err(Error::Validation(
+                        "A compound unit takes its name and decimals from its two units".into(),
+                    ));
+                }
+                let units: Vec<_> = c
+                    .store
+                    .stock_units(company)?
+                    .into_iter()
+                    .map(|unit| (unit.id, unit.symbol))
+                    .collect();
+                let one = pick("unit", one, &units)?;
+                let of = pick("unit", of, &units)?;
+                let id = c
+                    .store
+                    .create_compound_stock_unit(company, symbol, one, of, holds)?;
+                return done(id, format!("Unit {symbol} created"));
+            }
+            if parts != (None, None, None) {
+                return Err(Error::Validation(
+                    "A compound unit needs --one, --holds and --of, such as --one Box --holds 12 --of Nos".into(),
+                ));
+            }
             let id = c.store.create_stock_unit(
                 company,
                 symbol,

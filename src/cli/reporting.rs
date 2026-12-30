@@ -86,6 +86,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 Choice(&["movement", "closing"]),
                 "What the columns of --by hold. Defaults to movement",
             ),
+            arg("budget", Name, "Add what this budget plans for the period, and the difference"),
         ],
         run: |c| {
             let company = c.company()?;
@@ -94,7 +95,16 @@ pub(super) const COMMANDS: &[Command] = &[
                 .optional("group")
                 .map(|_| c.group(company, "group"))
                 .transpose()?;
+            let budget = c
+                .optional("budget")
+                .map(|name| super::office::budget(c, company, Some(name)))
+                .transpose()?;
             if let Some(pieces) = pieces(c, company, &period)? {
+                if budget.is_some() {
+                    return Err(Error::Validation(
+                        "Use either --by or --budget, not both".into(),
+                    ));
+                }
                 return Ok(Output::Table(c.store.balances_by_period_table(
                     company,
                     &period,
@@ -104,11 +114,12 @@ pub(super) const COMMANDS: &[Command] = &[
                     c.text("show") == "closing",
                 )?));
             }
-            Ok(Output::Table(c.store.trial_balance_table(
+            Ok(Output::Table(c.store.trial_balance_with_budget(
                 company,
                 &period,
                 detail(c),
                 group,
+                budget,
             )?))
         },
     },
@@ -149,6 +160,11 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("compare", Flag, "Add the same day of the year before"),
             arg("from", Date, "First day, with --by. Defaults to the start of the financial year"),
             BY,
+            arg(
+                "layout",
+                Choice(&["usual", "schedule-iii"]),
+                "schedule-iii has the heads companies must use (Division I). Defaults to usual",
+            ),
         ],
         run: |c| {
             let company = c.company()?;
@@ -166,6 +182,13 @@ pub(super) const COMMANDS: &[Command] = &[
                     .flatten()
                     .map(|piece| piece.to)
                     .collect();
+            }
+            if c.text("layout") == "schedule-iii" {
+                return Ok(Output::Table(c.store.schedule_three_table(
+                    company,
+                    &dates,
+                    detail(c),
+                )?));
             }
             Ok(Output::Table(c.store.balance_sheet_table(
                 company,
@@ -449,13 +472,13 @@ pub(super) const COMMANDS: &[Command] = &[
             TO,
             arg(
                 "by",
-                Choice(&["item", "group", "category"]),
-                "Headings and totals for each. Defaults to item",
+                Choice(&["item", "group", "category", "godown"]),
+                "Headings and totals for each. Defaults to item. With godown, what each holds on the last day",
             ),
             arg(
                 "only",
                 Text,
-                "One stock group, or one category with --by category",
+                "One stock group, one category with --by category, or one godown with --by godown",
             ),
             arg(
                 "valued-at",
@@ -466,6 +489,19 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| {
             let company = c.company()?;
             let period = c.period(company)?;
+            if c.optional("by") == Some("godown") {
+                let only = c
+                    .optional("only")
+                    .map(|name| c.godown(company, Some(name)))
+                    .transpose()?;
+                return Ok(Output::Table(c.store.stock_by_godown_table(
+                    company,
+                    &period.to,
+                    only,
+                    c.optional("valued-at")
+                        .and_then(crate::actual_cost::Costing::parse),
+                )?));
+            }
             let by = match c.optional("by") {
                 Some("category") => StockSort::Categories,
                 None | Some("item") if c.optional("only").is_none() => StockSort::Items,

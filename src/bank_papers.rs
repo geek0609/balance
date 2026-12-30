@@ -174,7 +174,8 @@ impl Store {
             line(bill, &date, *amount, "");
         }
         for (ledger, amount) in &kept {
-            line(&format!("Less {ledger}"), "", -amount, "");
+            let word = if *amount > 0 { "Less" } else { "Add" };
+            line(&format!("{word} {ledger}"), "", -amount, "");
         }
         if ahead > 0 {
             line(

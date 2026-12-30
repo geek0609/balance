@@ -6,7 +6,7 @@ use super::{
     trade::{check_limit, created, gst_choices, invoice_draft, INVOICE_ARGS},
     Arg, Command, Context,
     Kind::*,
-    Output, AS_OF,
+    Output, AS_OF, FROM, TO,
 };
 use crate::{
     advances::AdvanceDraft,
@@ -31,6 +31,13 @@ const PARTY: Arg = arg("party", Name, "Customer or supplier ledger").must();
 const LINE: Arg = arg("line", Fields, "Item; qty=10; rate=50; discount=5%")
     .must()
     .many();
+const ORDER_LINE: Arg = arg(
+    "line",
+    Fields,
+    "Item; qty=10; rate=50; discount=5%; godown=..",
+)
+.must()
+.many();
 const ORDER: Arg = arg("order", Name, "Order number or id").must().bare();
 const QUOTE: Arg = arg("quotation", Name, "Quotation number or id")
     .must()
@@ -62,11 +69,21 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "order create",
         about: "Create a sales or purchase order",
         writes: true,
-        args: &[SIDE, PARTY, NUMBER, DATE, EXPECTED, LINE, NOTES],
+        args: &[SIDE, PARTY, NUMBER, DATE, EXPECTED, ORDER_LINE, NOTES],
         run: |c| {
             let company = c.company()?;
             let draft = order_draft(c, company, Papers::Orders)?;
+            let mut godowns = Vec::new();
+            for (value, line) in c.list("line").iter().zip(&draft.lines) {
+                let map = fields(value, "item", ORDER_FIELDS)?;
+                if let Some(name) = field(&map, "godown") {
+                    godowns.push((line.item_id, c.godown(company, Some(name))?));
+                }
+            }
             let id = c.store.create_order(company, &draft)?;
+            for (item, godown) in godowns {
+                c.store.set_order_godown(company, id, item, godown)?;
+            }
             let limit = c.store.ledger_terms(company, draft.party_ledger_id)?.credit_limit;
             if let Some(limit) = limit.filter(|_| draft.kind == InvoiceKind::Sale) {
                 let owed = c.store.ledger_facts(company, draft.party_ledger_id, "9999-12-31")?.balance;
@@ -135,6 +152,23 @@ pub(super) const COMMANDS: &[Command] = &[
                 .map(|o| (o.kind, o.party_ledger_id))
                 .ok_or_else(|| Error::Validation("Order not found".into()))?;
             let mut draft = invoice_draft(c, company, side.0, side.1)?;
+            let named = c.store.order_godowns(company, order)?;
+            // A line that names no godown takes the one of the order.
+            for (value, line) in c.list("line").iter().zip(&mut draft.lines) {
+                let given = match value.as_str() {
+                    Some(text) => text
+                        .split(';')
+                        .filter_map(|part| part.split_once('='))
+                        .any(|(key, _)| key.trim().eq_ignore_ascii_case("godown")),
+                    None => value["godown"].as_str().is_some_and(|name| !name.is_empty()),
+                };
+                if !given {
+                    line.location_id = named
+                        .get(&line.item_id)
+                        .copied()
+                        .unwrap_or(line.location_id);
+                }
+            }
             if draft.lines.is_empty() {
                 let godown = c.godown(company, None)?;
                 let detail = c.store.order_detail(company, order)?;
@@ -145,7 +179,7 @@ pub(super) const COMMANDS: &[Command] = &[
                     .map(|l| {
                         super::trade::plain_line(
                             l.line.item_id,
-                            godown,
+                            named.get(&l.line.item_id).copied().unwrap_or(godown),
                             l.line.quantity - l.fulfilled - l.preclosed,
                             l.line.unit_price,
                         )
@@ -465,6 +499,21 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "invoice print-run",
+        about: "Print many invoices as one document, each on its own page. Add --output FILE.pdf or FILE.html",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg("kind", Choice(&["sale", "purchase"]), "Defaults to sales"),
+            arg("party", Name, "One party"),
+            arg("invoice", Name, "Print these invoices or notes, in this order, instead of a period")
+                .bare()
+                .many(),
+        ],
+        run: print_run,
+    },
+    Command {
         name: "invoice return",
         about: "Return goods or reduce an invoice with a credit or debit note",
         writes: true,
@@ -662,6 +711,59 @@ pub(super) fn quotation_page(c: &Context<'_>, company: i64) -> Result<(i64, Stri
     Ok((quote.party_ledger_id, quote.reference, html))
 }
 
+fn print_run(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let named = c.list("invoice");
+    let mut vouchers = Vec::new();
+    if named.is_empty() {
+        let period = c.period(company)?;
+        let party = c
+            .optional("party")
+            .map(|_| c.ledger(company, "party"))
+            .transpose()?;
+        let kind = c.optional("kind").map_or(InvoiceKind::Sale, invoice_kind);
+        let filter = crate::invoice_reads::InvoiceFilter {
+            party,
+            from: Some(&period.from),
+            to: Some(&period.to),
+            brief: true,
+            ..Default::default()
+        };
+        let mut found = c.store.invoices_matching(company, &filter)?;
+        // Cancelled invoices and bills from before the books are left out.
+        found.retain(|i| i.kind == kind && i.reversal.is_none() && i.opening_bill.is_none());
+        found.sort_by(|a, b| (&a.date, a.voucher_id).cmp(&(&b.date, b.voucher_id)));
+        let branch = c.store.chosen_gst_registration();
+        for invoice in found {
+            if branch.is_none() || branch == Some(c.store.voucher_registration(invoice.voucher_id)?)
+            {
+                vouchers.push(invoice.voucher_id);
+            }
+        }
+    } else {
+        if ["from", "to", "kind", "party"]
+            .iter()
+            .any(|name| c.optional(name).is_some())
+        {
+            return Err(Error::Validation(
+                "Give invoice numbers, or a period and party, not both".into(),
+            ));
+        }
+        for value in named {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            let voucher = super::gst::document(c, company, &text)?;
+            if !vouchers.contains(&voucher) {
+                vouchers.push(voucher);
+            }
+        }
+    }
+    Ok(Output::Page(
+        c.store.tax_documents_html(company, &vouchers)?,
+    ))
+}
+
 fn page(make: impl FnOnce(std::path::PathBuf) -> Result<()>) -> Result<Output> {
     page_text(make).map(Output::Page)
 }
@@ -733,6 +835,8 @@ fn note_named(c: &Context<'_>, company: i64, name: &str) -> Result<crate::stock_
     Ok(notes.swap_remove(at))
 }
 
+const ORDER_FIELDS: &[&str] = &["qty", "rate", "discount", "godown"];
+
 fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDraft> {
     let party = c.ledger(company, "party")?;
     let date = c.date_or_today("date")?;
@@ -740,7 +844,11 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
         .list("line")
         .iter()
         .map(|value| {
-            let map = fields(value, "item", &["qty", "rate", "discount"])?;
+            let allowed = match papers {
+                Papers::Orders => ORDER_FIELDS,
+                _ => &ORDER_FIELDS[..3],
+            };
+            let map = fields(value, "item", allowed)?;
             let need = |key: &str| {
                 field(&map, key)
                     .ok_or_else(|| Error::Validation(format!("A line needs {key}: {value}")))
@@ -838,6 +946,12 @@ fn order_show(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let id = find_order(c, company)?;
     let detail = c.store.order_detail(company, id)?;
+    let named = c.store.order_godowns(company, id)?;
+    let places = c.store.stock_locations(company)?;
+    let godown = |item: i64| {
+        let id = named.get(&item)?;
+        places.iter().find(|p| p.id == *id).map(|p| p.name.clone())
+    };
     let quantity = |value: i64| format_quantity(value.into());
     Ok(Output::Value(json!({
         "id": id,
@@ -850,6 +964,7 @@ fn order_show(c: &mut Context<'_>) -> Result<Output> {
         "lines": detail.lines.iter().map(|l| json!({
             "item": l.item,
             "unit": l.unit,
+            "godown": godown(l.line.item_id),
             "ordered": quantity(l.line.quantity),
             "rate": format_amount(l.line.unit_price),
             "fulfilled": quantity(l.fulfilled),
@@ -934,12 +1049,13 @@ fn note_create(c: &mut Context<'_>) -> Result<Output> {
     }
     if let (true, Some(detail)) = (lines.is_empty(), &detail) {
         let godown = c.godown(company, None)?;
+        let named = c.store.order_godowns(company, detail.summary.id)?;
         for l in &detail.lines {
             let open = l.line.quantity - l.fulfilled - l.preclosed;
             if open > 0 {
                 lines.push(StockNoteLineDraft {
                     item_id: l.line.item_id,
-                    location_id: godown,
+                    location_id: named.get(&l.line.item_id).copied().unwrap_or(godown),
                     batch_id: None,
                     quantity: open,
                     unit_price: l.line.unit_price,

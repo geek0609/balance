@@ -188,6 +188,56 @@ pub(crate) fn clearing_postings(
 }
 
 impl Store {
+    /// Put bills in the place of a party's opening balance. They must add up
+    /// to it. Returns the invoices.
+    pub fn split_opening_balance(
+        &mut self,
+        company: i64,
+        ledger: i64,
+        bills: &[OpeningBillDraft],
+    ) -> Result<Vec<i64>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (date, balance): (String, i64) = tx
+            .read_row(
+                "SELECT date, amount FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2",
+                params![company, ledger],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                Error::Validation("Enter the opening balance first, then its bills".into())
+            })?;
+        let total: i128 = bills.iter().map(|bill| i128::from(bill.amount)).sum();
+        let owed = i128::from(balance).abs();
+        if total != owed {
+            return Err(Error::Validation(format!(
+                "The bills add up to {} but the opening balance is {}",
+                crate::tables::grouped(total, 2, true),
+                crate::tables::grouped(owed, 2, true)
+            )));
+        }
+        let kind = if balance > 0 {
+            InvoiceKind::Sale
+        } else {
+            InvoiceKind::Purchase
+        };
+        crate::masters::drop_opening(&tx, company, ledger)?;
+        let mut made = Vec::with_capacity(bills.len());
+        for bill in bills {
+            let bill = OpeningBillDraft {
+                kind,
+                party_ledger_id: ledger,
+                opening_date: date.clone(),
+                ..bill.clone()
+            };
+            made.push(insert_opening_bill(&tx, company, &bill)?);
+        }
+        tx.commit()?;
+        Ok(made)
+    }
+
     pub fn post_opening_bill(&mut self, company: i64, draft: &OpeningBillDraft) -> Result<i64> {
         let tx = self
             .conn

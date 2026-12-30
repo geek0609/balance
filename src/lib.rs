@@ -62,6 +62,7 @@ pub mod invoice_stock_links;
 pub mod item_labels;
 pub mod job_work;
 mod kept;
+pub mod leave;
 pub mod ledgers;
 pub mod letters;
 pub mod mail;
@@ -86,6 +87,7 @@ pub mod proposals;
 pub mod quotations;
 pub mod receipt_reconciliation;
 pub mod recurring;
+pub mod renumber;
 pub mod reorder;
 pub mod report_export;
 pub mod reports;
@@ -96,6 +98,7 @@ pub mod sharing;
 pub mod sheets;
 pub mod stock_allocation;
 pub mod stock_counts;
+pub mod stock_extras;
 pub mod stock_journals;
 pub mod stock_notes;
 pub mod stock_policy;
@@ -125,7 +128,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 155;
+const SCHEMA_VERSION: i64 = 160;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -630,6 +633,8 @@ impl Store {
         .chain(access::TABLES)
         .chain(controls::TABLES)
         .chain(invoice_extras::TABLES)
+        .chain(stock_extras::TABLES)
+        .chain(leave::TABLES)
         .chain(salaries::TABLES)
         .chain(held::TABLES)
         .chain(tds::TABLES)
@@ -1326,6 +1331,11 @@ impl Store {
                 (153, manufacturing::add_by_products),
                 (154, controls::migrate),
                 (155, invoice_extras::migrate),
+                (156, stock_extras::migrate),
+                (157, gst::migrate_series),
+                (158, leave::migrate),
+                (159, held::migrate_entries),
+                (160, settlement_discounts::allow_gains),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -1299,6 +1299,43 @@ fn average_worth(events: &mut [Event], year: impl Fn(NaiveDate) -> i32) -> Resul
     })
 }
 
+/// What is left in stock of the extra cost of moving goods. Goods that leave
+/// take their share along. The events are in the order of their dates.
+fn carried_cost(events: &[Event], costs: &[(NaiveDate, i128)]) -> i128 {
+    let mut costs = costs.iter().peekable();
+    let (mut held, mut extra) = (0_i128, 0_i128);
+    for event in events {
+        let inward = matches!(
+            event.movement,
+            Movement::Receipt(_)
+                | Movement::JournalReceipt { .. }
+                | Movement::Purchase(_)
+                | Movement::IssueReversal(_)
+                | Movement::SaleReturn { .. }
+        );
+        while let Some((_, amount)) =
+            costs.next_if(|cost| cost.0 < event.date || (cost.0 == event.date && !inward))
+        {
+            if held > 0 {
+                extra += amount;
+            }
+        }
+        if inward {
+            held += event.quantity;
+        } else {
+            if held > 0 {
+                extra -= extra * event.quantity.min(held) / held;
+            }
+            held -= event.quantity;
+        }
+    }
+    if held > 0 {
+        extra + costs.map(|cost| cost.1).sum::<i128>()
+    } else {
+        0
+    }
+}
+
 /// Value every item by the method chosen for it. The usual one is the average
 /// cost of the year's opening stock and receipts. Unlike the moving average
 /// this copes with stock that is entered late or goes below zero for a while.
@@ -1314,11 +1351,12 @@ pub(crate) fn stock_worth(
     let methods = methods(conn, company)?;
     let year = |date: NaiveDate| date.year() - i32::from((date.month(), date.day()) < year_starts);
     let month = |date: NaiveDate| date.year() * 12 + date.month() as i32;
+    let moving = crate::stock_extras::transfer_costs(conn, company, day)?;
     events(conn, company, day)?
         .into_iter()
         .map(|(item, mut events)| {
             let costing = all_by.unwrap_or_else(|| methods.get(&item).copied().unwrap_or_default());
-            let worth = match costing {
+            let mut worth = match costing {
                 Costing::Average => average_worth(&mut events, year)?,
                 Costing::MonthlyAverage => average_worth(&mut events, month)?,
                 Costing::Fifo | Costing::Lifo | Costing::LifoYearly | Costing::LastPurchase => {
@@ -1339,6 +1377,17 @@ pub(crate) fn stock_worth(
                     }
                 }
             };
+            // A fixed price for the goods leaves no room for extra costs.
+            if let Some(costs) = moving.get(&item).filter(|_| {
+                !matches!(
+                    costing,
+                    Costing::Standard | Costing::Zero | Costing::LastPurchase
+                )
+            }) {
+                worth.value = worth
+                    .value
+                    .map(|value| value + carried_cost(&events, costs));
+            }
             Ok((item, worth))
         })
         .collect()

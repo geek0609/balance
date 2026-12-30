@@ -390,6 +390,40 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "ledger opening-bills",
+        about: "Split a party's opening balance into its bills, which must add up to it",
+        writes: true,
+        args: &[
+            LEDGER,
+            arg("bill", Fields, "Number; amount=500; date=2026-02-10; due=2026-03-12").must().many(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let mut bills = Vec::new();
+            for value in c.list("bill") {
+                let map = super::fields(value, "name", &["amount", "date", "due"])?;
+                let need = |key: &str| {
+                    super::field(&map, key).map(str::to_owned).ok_or_else(|| {
+                        Error::Validation(format!("Each bill needs its {key}"))
+                    })
+                };
+                bills.push(crate::opening_bills::OpeningBillDraft {
+                    kind: crate::inventory::InvoiceKind::Sale,
+                    party_ledger_id: ledger,
+                    reference: need("name")?,
+                    original_date: need("date")?,
+                    opening_date: String::new(),
+                    due_date: super::field(&map, "due").map(str::to_owned),
+                    credit_days: None,
+                    amount: super::amount(&need("amount")?)?,
+                });
+            }
+            let made = c.store.split_opening_balance(company, ledger, &bills)?;
+            done(ledger, format!("Opening balance split into {} bills", made.len()))
+        },
+    },
+    Command {
         name: "database create",
         about: "Create an empty database at the path given with --database",
         writes: false,

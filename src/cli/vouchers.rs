@@ -265,6 +265,16 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "voucher renumber",
+        about: "Number the vouchers of a type again in date order. Add --dry-run to see the new numbers first",
+        writes: true,
+        args: &[
+            arg("type", Name, "Voucher type, such as Sales").must().bare(),
+            arg("from", Date, "First day to number again, up to the end of its financial year. Earlier numbers stay. Defaults to the start of this financial year"),
+        ],
+        run: renumber,
+    },
+    Command {
         name: "attachment add",
         about: "Keep a file such as the supplier's bill with a voucher",
         writes: true,
@@ -475,6 +485,40 @@ fn type_list(c: &mut Context<'_>) -> Result<Output> {
     Ok(Output::Table(table))
 }
 
+fn renumber(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let name = c.text("type").to_owned();
+    let known = c
+        .store
+        .voucher_types(company)?
+        .into_iter()
+        .find(|t| t.name.eq_ignore_ascii_case(&name));
+    let voucher_type = match known {
+        Some(known) => known,
+        None => {
+            let kind = voucher_kind(&name)?;
+            VoucherType::new(base_name(kind), kind)
+        }
+    };
+    let from = match c.date("from")? {
+        Some(from) => from,
+        None => c.store.financial_year(company, &super::today())?.from,
+    };
+    let changes = c.store.renumber_vouchers(company, &voucher_type, &from)?;
+    let sent = matches!(
+        voucher_type.kind(),
+        Some(VoucherKind::Sales | VoucherKind::CreditNote | VoucherKind::DebitNote)
+    ) && !changes.is_empty();
+    Ok(Output::Value(json!({
+        "message": format!("{} {} vouchers get a new number", changes.len(), voucher_type.name),
+        "changes": changes
+            .iter()
+            .map(|v| json!({ "voucher": v.voucher, "date": v.date, "old": v.old, "new": v.new }))
+            .collect::<Vec<_>>(),
+        "note": sent.then_some("Copies already given to customers still show the old numbers"),
+    })))
+}
+
 fn type_save(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
     let name = c.text("name").to_owned();
@@ -582,6 +626,7 @@ fn held_create(c: &mut Context<'_>) -> Result<Output> {
         party_lines,
         voucher_id: None,
         dropped: false,
+        entry: None,
     };
     let id = c.store.hold_voucher(company, &draft)?;
     done(

@@ -65,6 +65,20 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Held invoices keep how they were entered, so that posting one moves the
+/// stock and works out the tax like any other invoice.
+pub(crate) fn migrate_entries(conn: &Connection) -> Result<()> {
+    let known: bool = conn.read_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('held_vouchers') WHERE name = 'entry')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !known {
+        conn.execute_batch("ALTER TABLE held_vouchers ADD COLUMN entry TEXT")?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
     /// Waiting for a decision.
@@ -114,6 +128,8 @@ pub struct HeldVoucher {
     /// The voucher it became.
     pub voucher_id: Option<i64>,
     pub dropped: bool,
+    /// What an invoice with stock was entered with, as JSON.
+    pub entry: Option<String>,
 }
 impl HeldVoucher {
     pub fn open(&self) -> bool {
@@ -126,7 +142,10 @@ impl Store {
     pub fn hold_voucher(&mut self, company: i64, draft: &HeldVoucher) -> Result<i64> {
         let date = validate_voucher(&draft.date, &draft.postings)?;
         check_ledgers(&self.conn, company, &draft.postings)?;
-        opening::check_no_control_postings(&self.conn, company, &draft.postings)?;
+        // An invoice was already tried in the books.
+        if draft.entry.is_none() {
+            opening::check_no_control_postings(&self.conn, company, &draft.postings)?;
+        }
         let until = draft.until.as_deref().map(parse_date).transpose()?;
         if (draft.hold == Hold::Reversing) != until.is_some() {
             return Err(Error::Validation(
@@ -141,8 +160,8 @@ impl Store {
         }
         let tx = self.conn.transaction()?;
         tx.change(
-            "INSERT INTO held_vouchers(company_id, hold, kind, voucher_type_id, date, until, narration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![company, draft.hold.as_str(), draft.kind.as_str(), draft.voucher_type_id, date.to_string(), until.map(|d| d.to_string()), draft.narration.trim()],
+            "INSERT INTO held_vouchers(company_id, hold, kind, voucher_type_id, date, until, narration, entry) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![company, draft.hold.as_str(), draft.kind.as_str(), draft.voucher_type_id, date.to_string(), until.map(|d| d.to_string()), draft.narration.trim(), draft.entry],
         )?;
         let id = tx.last_insert_rowid();
         for (index, posting) in draft.postings.iter().enumerate() {
@@ -160,7 +179,7 @@ impl Store {
             "SELECT ledger_id, amount, is_party FROM held_voucher_lines WHERE held_id = ?1 ORDER BY id",
         )?;
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, hold, kind, voucher_type_id, date, until, narration, voucher_id, dropped
+            "SELECT id, hold, kind, voucher_type_id, date, until, narration, voucher_id, dropped, entry
              FROM held_vouchers WHERE company_id = ?1 ORDER BY date, id",
         )?;
         let mut rows = statement.query([company])?;
@@ -178,6 +197,7 @@ impl Store {
                 narration: r.get(6)?,
                 voucher_id: r.get(7)?,
                 dropped: r.get(8)?,
+                entry: r.get(9)?,
                 postings,
                 party_lines,
             });
@@ -226,6 +246,9 @@ impl Store {
         number: Option<&str>,
     ) -> Result<i64> {
         let date = date.unwrap_or(&held.date);
+        if let Some(entry) = &held.entry {
+            return self.enter_held_invoice(company, held.id, entry, date, number);
+        }
         let entered_as = match held.voucher_type_id {
             Some(id) => self
                 .voucher_types(company)?
@@ -269,6 +292,29 @@ impl Store {
             self.set_voucher_type(company, voucher, kind.id)?;
         }
         Ok(voucher)
+    }
+
+    fn enter_held_invoice(
+        &mut self,
+        company: i64,
+        id: i64,
+        entry: &str,
+        date: &str,
+        number: Option<&str>,
+    ) -> Result<i64> {
+        self.as_one(true, |store| {
+            let voucher = crate::cli::post_held_invoice(store, company, entry, date, number)?;
+            let updated = store.conn.change(
+                "UPDATE held_vouchers SET voucher_id = ?2 WHERE id = ?1 AND voucher_id IS NULL AND dropped = 0",
+                params![id, voucher],
+            )?;
+            if updated == 0 {
+                return Err(Error::Validation(
+                    "It was posted or dropped meanwhile".into(),
+                ));
+            }
+            Ok(voucher)
+        })
     }
 
     /// Post every post-dated voucher whose day has come. Returns the ids of
@@ -399,8 +445,18 @@ impl Store {
             })
             .collect();
         for held in &counting {
+            let mut held = held.clone();
+            // A report shows what would be owed even over the credit limit.
+            if let Some(Ok(mut entry)) = held
+                .entry
+                .as_deref()
+                .map(serde_json::from_str::<serde_json::Value>)
+            {
+                entry["over-limit"] = true.into();
+                held.entry = Some(entry.to_string());
+            }
             // The number does not matter here, and a type may ask for one.
-            self.enter_held(company, held, None, Some(&format!("Held {}", held.id)))?;
+            self.enter_held(company, &held, None, Some(&format!("Held {}", held.id)))?;
         }
         Ok(counting.len())
     }
@@ -442,6 +498,7 @@ mod tests {
             party_lines: Vec::new(),
             voucher_id: None,
             dropped: false,
+            entry: None,
         };
         let mut hold = |hold, date, until| store.hold_voucher(company, &draft(hold, date, until));
         let later = hold(Hold::PostDated, "2026-06-10", None).unwrap();

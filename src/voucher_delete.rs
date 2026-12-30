@@ -159,6 +159,8 @@ const PARTS: &[(&str, &str)] = &[
     ("stock_count_lines", "stock_count_id"),
     ("production_movements", "run_id"),
     ("stock_receipt_costs", "adjustment_id"),
+    ("stock_transfer_costs", "transfer_id"),
+    ("order_line_godowns", "order_line_id"),
 ];
 
 /// The columns of a paper's rows that name its stock movements.

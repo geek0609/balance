@@ -3,7 +3,7 @@ use crate::sharing::Cached as _;
 use crate::{
     reports::Period,
     required,
-    tables::{Cell, ReportTable, RowStyle},
+    tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
     Error, Result, Store,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -127,6 +127,125 @@ impl Store {
         } else {
             Err(Error::Validation("There is no such stock item".into()))
         }
+    }
+
+    /// What is in each godown at the end of the period, and its share of the
+    /// value in the stock summary. The parts of an item add up to its value.
+    pub fn stock_by_godown_table(
+        &self,
+        company: i64,
+        date: &str,
+        only: Option<i64>,
+        costing: Option<crate::actual_cost::Costing>,
+    ) -> Result<ReportTable> {
+        let worth = self.stock_worth_by(company, date, costing)?;
+        let godowns = self.stock_locations(company)?;
+        let items = self.stock_items(company)?;
+        let mut held: HashMap<i64, Vec<(Option<i64>, i128)>> = HashMap::new();
+        for godown in &godowns {
+            for balance in self.location_stock_quantities(company, godown.id, false, Some(date))? {
+                if balance.quantity != 0 {
+                    held.entry(balance.item.id)
+                        .or_default()
+                        .push((Some(godown.id), balance.quantity));
+                }
+            }
+        }
+        let mut table = ReportTable::new(
+            "Stock by godown",
+            &self.company_name(company)?,
+            &format!("At {date}"),
+            &[
+                ("Item", Column::Text),
+                ("Unit", Column::Text),
+                ("Quantity", Column::Quantity),
+                ("Value", Column::Money),
+            ],
+        );
+        // One share of the value for each godown, so that rounding is never lost.
+        let mut shares: HashMap<(Option<i64>, i64), (i128, Option<i128>)> = HashMap::new();
+        let mut unvalued = 0;
+        for item in &items {
+            let mut parts = held.remove(&item.id).unwrap_or_default();
+            let Some(whole) = worth.get(&item.id) else {
+                for (godown, quantity) in parts {
+                    shares.insert((godown, item.id), (quantity, None));
+                }
+                continue;
+            };
+            unvalued += usize::from(whole.value.is_none());
+            let placed: i128 = parts.iter().map(|part| part.1).sum();
+            if placed != whole.quantity {
+                parts.push((None, whole.quantity - placed));
+            }
+            let (mut so_far, mut given) = (0, 0);
+            for (godown, quantity) in parts {
+                so_far += quantity;
+                let value = whole.value.map(|value| {
+                    let upto = if so_far == whole.quantity {
+                        value
+                    } else if whole.quantity == 0 {
+                        0
+                    } else {
+                        value * so_far / whole.quantity
+                    };
+                    let share = upto - given;
+                    given = upto;
+                    share
+                });
+                shares.insert((godown, item.id), (quantity, value));
+            }
+        }
+        let mut all = 0;
+        let places = godowns
+            .iter()
+            .map(|godown| (Some(godown.id), godown.name.as_str()))
+            .chain([(None, "On the way or not in a godown")]);
+        for (godown, name) in places {
+            if only.is_some() && godown != only {
+                continue;
+            }
+            let rows: Vec<_> = items
+                .iter()
+                .filter_map(|item| Some((item, *shares.get(&(godown, item.id))?)))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let sum: i128 = rows.iter().filter_map(|(_, share)| share.1).sum();
+            all += sum;
+            table.push_styled(
+                vec![name.into(), Cell::Empty, Cell::Empty, sum.into()],
+                RowStyle::Group,
+                0,
+                godown,
+            );
+            for (item, (quantity, value)) in rows {
+                table.push_styled(
+                    vec![
+                        item.name.as_str().into(),
+                        item.unit.as_str().into(),
+                        quantity.into(),
+                        value.into(),
+                    ],
+                    RowStyle::Normal,
+                    1,
+                    Some(item.id),
+                );
+            }
+        }
+        table.push_styled(
+            vec!["Total".into(), Cell::Empty, Cell::Empty, all.into()],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        if unvalued > 0 {
+            table.notes.push(format!(
+                "{unvalued} items have no value because none of their receipts has a cost."
+            ));
+        }
+        Ok(table)
     }
 
     /// The stock summary with a heading and total for every group or category.

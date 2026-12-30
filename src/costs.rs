@@ -1,5 +1,6 @@
 //! Optional cost centre allocations for income and expense postings.
 use crate::sharing::Cached as _;
+use crate::tables::{Cell, ColumnKind, ReportTable, RowStyle};
 use crate::{parse_date, required, Category, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -538,6 +539,107 @@ impl Store {
             });
         }
         Ok(result)
+    }
+
+    /// Profit and loss with a column for each cost centre, what is not
+    /// allocated, and the total.
+    pub fn centre_profit_table(
+        &self,
+        company: i64,
+        period: &crate::reports::Period,
+    ) -> Result<ReportTable> {
+        const MOST: usize = 36;
+        let _steady = self.steady()?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.id, p.ledger_id, SUM(a.amount * SIGN(p.amount))
+             FROM cost_allocations a JOIN postings p ON p.id = a.posting_id
+             JOIN vouchers v ON v.id = p.voucher_id JOIN ledgers l ON l.id = p.ledger_id
+             JOIN cost_centres c ON c.id = a.centre_id
+             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
+             AND l.category IN ('Income', 'Expense') GROUP BY c.id, p.ledger_id",
+        )?;
+        let shares = stmt
+            .query_map(params![company, period.from, period.to], |r| {
+                Ok(((r.get(0)?, r.get(1)?), i128::from(r.get::<_, i64>(2)?)))
+            })?
+            .collect::<rusqlite::Result<HashMap<(i64, i64), i128>>>()?;
+        let centres: Vec<CostCentre> = self
+            .cost_centres(company)?
+            .into_iter()
+            .filter(|centre| shares.keys().any(|(id, _)| *id == centre.id))
+            .collect();
+        // Each category shares out the whole amount again, so centres of two
+        // categories cannot stand in one total.
+        if centres
+            .windows(2)
+            .any(|two| two[0].category != two[1].category)
+        {
+            return Err(Error::Validation(
+                "The cost centres are in more than one category, so they do not add up to one total. Use centre report --by ledger".into(),
+            ));
+        }
+        if centres.len() > MOST {
+            return Err(Error::Validation(format!(
+                "That makes more than {MOST} cost centres. Use centre report --by ledger"
+            )));
+        }
+        let mut columns = vec![("Particulars", ColumnKind::Text)];
+        columns.extend(centres.iter().map(|c| (c.name.as_str(), ColumnKind::Money)));
+        columns.push(("Not allocated", ColumnKind::Money));
+        columns.push(("Total", ColumnKind::Money));
+        let mut table = ReportTable::new(
+            "Profit and loss by cost centre",
+            &self.company_name(company)?,
+            &period.label(),
+            &columns,
+        );
+        let width = columns.len() - 1;
+        let mut net = vec![0_i128; width];
+        for (category, title, sign) in [("Income", "Income", -1), ("Expense", "Expenses", 1)] {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT l.id, l.name, SUM(p.amount) FROM postings p
+                 JOIN vouchers v ON v.id = p.voucher_id JOIN ledgers l ON l.id = p.ledger_id
+                 WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 AND l.category = ?4
+                 GROUP BY l.id ORDER BY l.name, l.id",
+            )?;
+            let mut rows = stmt.query(params![company, period.from, period.to, category])?;
+            let mut sum = vec![0_i128; width];
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let total = i128::from(row.get::<_, i64>(2)?) * sign;
+                let mut values: Vec<i128> = centres
+                    .iter()
+                    .map(|c| shares.get(&(c.id, id)).copied().unwrap_or(0) * sign)
+                    .collect();
+                values.push(total - values.iter().sum::<i128>());
+                values.push(total);
+                if values.iter().all(|value| *value == 0) {
+                    continue;
+                }
+                for (index, value) in values.iter().enumerate() {
+                    sum[index] += value;
+                    net[index] -= value * sign;
+                }
+                lines.push((row.get::<_, String>(1)?, values, id));
+            }
+            let cells = |name: String, values: Vec<i128>| -> Vec<Cell> {
+                std::iter::once(name.into())
+                    .chain(values.into_iter().map(Cell::Number))
+                    .collect()
+            };
+            table.push_styled(cells(title.into(), sum), RowStyle::Group, 0, None);
+            for (name, values, id) in lines {
+                table.push_styled(cells(name, values), RowStyle::Normal, 1, Some(id));
+            }
+        }
+        let mut cells: Vec<Cell> = vec!["Net".into()];
+        cells.extend(net.into_iter().map(Cell::Number));
+        table.push_styled(cells, RowStyle::Total, 0, None);
+        table.notes.push(
+            "Opening and closing stock are not shared out, so they are not in this report.".into(),
+        );
+        Ok(table)
     }
 
     pub fn cost_report(

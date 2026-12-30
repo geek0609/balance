@@ -22,6 +22,30 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// An exchange gain on a settled bill is kept as an amount below zero.
+pub(crate) fn allow_gains(conn: &Connection) -> Result<()> {
+    let strict: bool = conn.read_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+            AND name = 'settlement_discounts' AND sql LIKE '%amount > 0%')",
+        [],
+        |r| r.get(0),
+    )?;
+    if strict {
+        conn.execute_batch(
+            "CREATE TABLE settlement_discounts_new(
+                voucher_id INTEGER NOT NULL REFERENCES vouchers(id),
+                ledger_id INTEGER NOT NULL REFERENCES ledgers(id),
+                amount INTEGER NOT NULL CHECK(amount <> 0),
+                PRIMARY KEY(voucher_id, ledger_id)
+            );
+            INSERT INTO settlement_discounts_new SELECT voucher_id, ledger_id, amount FROM settlement_discounts;
+            DROP TABLE settlement_discounts;
+            ALTER TABLE settlement_discounts_new RENAME TO settlement_discounts;",
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn postings(
     conn: &Connection,
     company: i64,
@@ -39,13 +63,16 @@ pub(crate) fn postings(
     let direction = if kind == InvoiceKind::Sale { 1 } else { -1 };
     let mut postings = Vec::with_capacity(2 + discounts.len());
     for discount in discounts {
-        if discount.amount <= 0 || !ledgers.insert(discount.ledger_id) {
+        let category = ledger_category(conn, company, discount.ledger_id)?;
+        // Below zero is a gain, such as one on the exchange rate.
+        let gain = discount.amount < 0 && matches!(category, Category::Income | Category::Expense);
+        if (discount.amount <= 0 && !gain) || !ledgers.insert(discount.ledger_id) {
             return Err(Error::Validation(
                 "Each discount needs a distinct ledger and a positive amount".into(),
             ));
         }
         if !matches!(
-            ledger_category(conn, company, discount.ledger_id)?,
+            category,
             Category::Income | Category::Expense | Category::Asset | Category::Liability
         ) {
             return Err(Error::Validation(
@@ -104,4 +131,32 @@ pub(crate) fn read(conn: &Connection, voucher: i64) -> Result<Vec<SettlementDisc
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_discounts_are_kept_when_gains_are_allowed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vouchers(id INTEGER PRIMARY KEY); CREATE TABLE ledgers(id INTEGER PRIMARY KEY);
+             INSERT INTO vouchers VALUES (1), (2); INSERT INTO ledgers VALUES (1);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let add = "INSERT INTO settlement_discounts(voucher_id, ledger_id, amount) VALUES ";
+        conn.execute_batch(&format!("{add}(1, 1, 500)")).unwrap();
+        assert!(conn.execute_batch(&format!("{add}(2, 1, -5)")).is_err());
+        allow_gains(&conn).unwrap();
+        allow_gains(&conn).unwrap();
+        conn.execute_batch(&format!("{add}(2, 1, -5)")).unwrap();
+        let sum: i64 = conn
+            .query_row("SELECT SUM(amount) FROM settlement_discounts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(sum, 495);
+    }
 }

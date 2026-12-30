@@ -8,7 +8,7 @@ use crate::{
     Error, Result, Store, VoucherKind,
 };
 use chrono::{Datelike, Days, Months, NaiveDate};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -493,6 +493,11 @@ impl Store {
         if !self.employees(company)?.iter().any(|e| e.id == employee) {
             return Err(Error::Validation("There is no such employee".into()));
         }
+        if self.unpaid_leave(employee, month)? > 0 {
+            return Err(Error::Validation(format!(
+                "Unpaid leave is recorded in {month} and already lowers the salary. Remove it first to give the days paid"
+            )));
+        }
         self.conn.change(
             "INSERT INTO attendance(company_id, employee_id, month, paid_days, of_days) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(employee_id, month) DO UPDATE SET paid_days = excluded.paid_days, of_days = excluded.of_days",
@@ -618,19 +623,9 @@ impl Store {
             if done || joined > left {
                 continue;
             }
-            let recorded: Option<(i64, i64)> = self
-                .conn
-                .read_row(
-                    "SELECT paid_days, of_days FROM attendance WHERE employee_id = ?1 AND month = ?2",
-                    params![employee.id, month],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            // Without attendance, everyone is paid for the days employed.
-            let (paid_days, of_days) = recorded.unwrap_or((
-                ((left - joined).num_days() + 1) * 100,
-                i64::from(last.day()) * 100,
-            ));
+            // Without attendance, everyone is paid for the days employed, less
+            // unpaid leave.
+            let (paid_days, of_days) = self.days_paid(employee.id, month, (joined, left))?;
             if paid_days == 0 {
                 continue;
             }

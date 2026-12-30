@@ -62,7 +62,7 @@ pub fn to_foreign(amount: i64, rate: i64, places: u8) -> Result<i64> {
     )
 }
 
-fn scale(amount: i64, by: i128, over: i128) -> Result<i64> {
+pub(crate) fn scale(amount: i64, by: i128, over: i128) -> Result<i64> {
     let product = i128::from(amount).abs() * by;
     let (product, over) = if over < 0 {
         (-product, -over)
@@ -183,6 +183,28 @@ impl Store {
             return Ok(());
         }
         self.attach_foreign_amount(company, note_voucher, rate, party, share)
+    }
+
+    /// What an invoice came to for the party, in the books' money and in the
+    /// foreign currency. Nothing when it is not in that currency.
+    pub fn bill_in_currency(
+        &self,
+        company: i64,
+        invoice: i64,
+        currency: i64,
+    ) -> Result<Option<(i64, i64)>> {
+        let (base, foreign): (Option<i64>, Option<i64>) = self.conn.read_row(
+            "SELECT ABS(SUM(p.amount)), ABS(SUM(a.foreign_amount)) FROM invoices i
+             JOIN foreign_vouchers f ON f.voucher_id = i.voucher_id JOIN foreign_rates r ON r.id = f.rate_id
+             JOIN postings p ON p.voucher_id = i.voucher_id AND p.ledger_id = i.party_ledger_id
+             JOIN foreign_posting_amounts a ON a.posting_id = p.id
+             WHERE i.company_id = ?1 AND i.id = ?2 AND r.currency_id = ?3",
+            params![company, invoice, currency],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(base
+            .zip(foreign)
+            .filter(|(base, foreign)| *base > 0 && *foreign > 0))
     }
 
     /// What a voucher came to in its foreign currency.

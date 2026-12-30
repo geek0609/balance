@@ -49,10 +49,13 @@ impl Store {
             _ => None,
         };
         if let Some((text, sign)) = other {
+            // An exchange gain is nobody's money.
+            let gains = crate::settlement_discounts::read(&self.conn, voucher)?;
             let people: Vec<String> = saved
                 .postings
                 .iter()
                 .filter(|p| p.amount.signum() == sign)
+                .filter(|p| gains.iter().all(|gain| gain.ledger_id != p.ledger_id))
                 .map(|p| name(p.ledger_id))
                 .collect();
             let _ = write!(

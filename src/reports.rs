@@ -159,9 +159,14 @@ struct Tree {
     children: HashMap<Option<i64>, Vec<i64>>,
     ledgers: HashMap<Option<i64>, Vec<(i64, String)>>,
     categories: HashMap<i64, Category>,
+    /// What a budget plans for a group beyond the amounts under it.
+    planned: HashMap<i64, i128>,
 }
 
 type Figures = HashMap<i64, Vec<i128>>;
+
+/// Where the planned amount stands in the figures of a trial balance.
+const BUDGET: usize = 4;
 
 impl Tree {
     fn load(store: &Store, company: i64) -> Result<Self> {
@@ -170,6 +175,7 @@ impl Tree {
             children: HashMap::new(),
             ledgers: HashMap::new(),
             categories: HashMap::new(),
+            planned: HashMap::new(),
         };
         for group in store.account_groups(company)? {
             tree.children
@@ -205,29 +211,76 @@ impl Tree {
             .find(|group| group.parent_id.is_none() && group.category == category)
             .map(|group| group.id)
     }
-    /// Every ledger in a group and the groups below it.
-    fn members(&self, group: i64) -> HashSet<i64> {
-        let mut found = HashSet::new();
+    /// A group and the groups below it.
+    fn under(&self, group: i64) -> HashSet<i64> {
         let mut open = vec![group];
         let mut seen = HashSet::new();
         while let Some(id) = open.pop() {
             if seen.insert(id) {
-                found.extend(
-                    self.ledgers
-                        .get(&Some(id))
-                        .into_iter()
-                        .flatten()
-                        .map(|l| l.0),
-                );
                 open.extend(self.children.get(&Some(id)).into_iter().flatten());
             }
         }
-        found
+        seen
+    }
+    /// Every ledger in a group and the groups below it.
+    fn members(&self, group: i64) -> HashSet<i64> {
+        self.under(group)
+            .into_iter()
+            .filter_map(|id| self.ledgers.get(&Some(id)))
+            .flatten()
+            .map(|ledger| ledger.0)
+            .collect()
+    }
+    /// Make groups with a planned amount show it instead of what is planned
+    /// under them. Returns what is planned for the group.
+    fn plan(&mut self, group: i64, planned: &crate::budgets::Planned) -> i128 {
+        let ledgers = self.ledgers.get(&Some(group)).into_iter().flatten();
+        let mut sum: i128 = ledgers.filter_map(|l| planned.ledgers.get(&l.0)).sum();
+        for child in self.children.get(&Some(group)).cloned().unwrap_or_default() {
+            sum += self.plan(child, planned);
+        }
+        if let Some(own) = planned.groups.get(&group) {
+            self.planned.insert(group, own - sum);
+            sum = *own;
+        }
+        sum
+    }
+    /// The Schedule III head of a ledger, from the nearest group that has one.
+    fn schedule_head(&self, ledger: i64) -> &'static str {
+        let mut next = self
+            .ledgers
+            .iter()
+            .find(|(_, list)| list.iter().any(|(id, _)| *id == ledger))
+            .and_then(|(group, _)| *group);
+        let mut seen = HashSet::new();
+        while let Some(group) = next.filter(|id| seen.insert(*id)) {
+            let Some(group) = self.groups.get(&group) else {
+                break;
+            };
+            if let Some((_, head)) = HEADS
+                .iter()
+                .find(|(name, _)| group.name.eq_ignore_ascii_case(name))
+            {
+                return head;
+            }
+            next = group.parent_id;
+        }
+        UNPLACED
     }
     fn total(&self, group: i64, figures: &Figures, width: usize) -> Vec<i128> {
         let mut total = vec![0; width];
         for id in self.members(group) {
             add(&mut total, figures.get(&id));
+        }
+        if !self.planned.is_empty() {
+            for more in self
+                .under(group)
+                .iter()
+                .filter_map(|id| self.planned.get(id))
+            {
+                total[BUDGET] += more;
+                total[BUDGET + 1] += more;
+            }
         }
         total
     }
@@ -237,7 +290,11 @@ impl Tree {
             view.figures
                 .get(id)
                 .is_none_or(|v| v.iter().all(|n| *n == 0))
-        }) {
+        }) && !self
+            .under(group)
+            .iter()
+            .any(|id| self.planned.contains_key(id))
+        {
             return;
         }
         let total = self.total(group, view.figures, view.width);
@@ -264,6 +321,82 @@ impl Tree {
         }
     }
 }
+
+const RESERVES: &str = "Reserves and surplus";
+const INVENTORIES: &str = "Inventories";
+const UNPLACED: &str = "Not under any head";
+
+/// The heads the usual account groups belong under.
+const HEADS: &[(&str, &str)] = &[
+    ("Capital Account", "Share capital"),
+    ("Reserves & Surplus", RESERVES),
+    ("Loans (Liability)", "Long-term borrowings"),
+    ("Bank OD A/c", "Short-term borrowings"),
+    ("Bank OCC A/c", "Short-term borrowings"),
+    ("Sundry Creditors", "Trade payables"),
+    ("Provisions", "Short-term provisions"),
+    ("Current Liabilities", "Other current liabilities"),
+    (
+        "Fixed Assets",
+        "Property, plant and equipment and intangible assets",
+    ),
+    ("Investments", "Non-current investments"),
+    ("Stock-in-Hand", INVENTORIES),
+    ("Sundry Debtors", "Trade receivables"),
+    ("Bank Accounts", "Cash and cash equivalents"),
+    ("Cash-in-Hand", "Cash and cash equivalents"),
+    ("Loans & Advances (Asset)", "Short-term loans and advances"),
+    ("Current Assets", "Other current assets"),
+];
+
+type Parts = &'static [(&'static str, &'static [&'static str])];
+
+/// Whether it is the side of the assets, its title, and its parts with their
+/// heads in the order of the schedule.
+const SCHEDULE_THREE: &[(bool, &str, Parts)] = &[
+    (
+        false,
+        "Equity and liabilities",
+        &[
+            ("Shareholders' funds", &["Share capital", RESERVES]),
+            ("Non-current liabilities", &["Long-term borrowings"]),
+            (
+                "Current liabilities",
+                &[
+                    "Short-term borrowings",
+                    "Trade payables",
+                    "Other current liabilities",
+                    "Short-term provisions",
+                ],
+            ),
+            ("Other amounts", &[UNPLACED]),
+        ],
+    ),
+    (
+        true,
+        "Assets",
+        &[
+            (
+                "Non-current assets",
+                &[
+                    "Property, plant and equipment and intangible assets",
+                    "Non-current investments",
+                ],
+            ),
+            (
+                "Current assets",
+                &[
+                    INVENTORIES,
+                    "Trade receivables",
+                    "Cash and cash equivalents",
+                    "Short-term loans and advances",
+                    "Other current assets",
+                ],
+            ),
+            ("Other amounts", &[UNPLACED]),
+        ],
+    ),
+];
 
 struct View<'a> {
     figures: &'a Figures,
@@ -438,7 +571,19 @@ impl Store {
         detail: Detail,
         group: Option<i64>,
     ) -> Result<ReportTable> {
-        let tree = Tree::load(self, company)?;
+        self.trial_balance_with_budget(company, period, detail, group, None)
+    }
+
+    /// The same, with what a budget plans for the period and the difference.
+    pub fn trial_balance_with_budget(
+        &self,
+        company: i64,
+        period: &Period,
+        detail: Detail,
+        group: Option<i64>,
+        budget: Option<i64>,
+    ) -> Result<ReportTable> {
+        let mut tree = Tree::load(self, company)?;
         let mut figures: Figures = self
             .movements(company, period)?
             .into_iter()
@@ -466,9 +611,12 @@ impl Store {
                 ("Debit", Money),
                 ("Credit", Money),
                 ("Closing", Money),
-            ],
+                ("Budget", Money),
+                ("Better or worse", Money),
+            ][..if budget.is_some() { 7 } else { 5 }],
         );
-        let mut total = vec![0; 4];
+        let width = table.columns.len() - 1;
+        let mut total = vec![0; width];
         let roots: Vec<i64> = match group {
             Some(group) if !tree.groups.contains_key(&group) => {
                 return Err(Error::Validation("Account group not found".into()))
@@ -512,16 +660,39 @@ impl Store {
                 }
             }
         }
+        if let Some(budget) = budget {
+            let planned = self.planned_amounts(company, budget, period)?;
+            for id in planned.ledgers.keys() {
+                figures.entry(*id).or_insert_with(|| vec![0; 4]);
+            }
+            for (id, values) in &mut figures {
+                let plan = planned.ledgers.get(id).copied().unwrap_or(0);
+                let moved = match tree.categories[id] {
+                    Category::Income | Category::Expense => values[1] - values[2],
+                    _ => 0,
+                };
+                values.extend([plan, plan - moved]);
+            }
+            for (_, values) in &mut carried {
+                values.extend([0, 0]);
+            }
+            for category in [Category::Income, Category::Expense] {
+                if let Some(root) = tree.root(category) {
+                    tree.plan(root, &planned);
+                }
+            }
+            table.subtitle = format!("{}, with budget {}", table.subtitle, planned.name);
+        }
         let view = View {
             figures: &figures,
-            width: 4,
+            width,
             sign: 1,
             ledgers: detail == Detail::Ledgers,
             depth: detail.depth().max(u8::from(group.is_none())),
         };
         for root in roots {
             tree.print(&mut table, root, &view, 0);
-            add(&mut total, Some(&tree.total(root, &figures, 4)));
+            add(&mut total, Some(&tree.total(root, &figures, width)));
         }
         if group.is_none() {
             for (id, name) in tree.ledgers.get(&None).into_iter().flatten() {
@@ -536,6 +707,18 @@ impl Store {
             add(&mut total, Some(values));
         }
         line(&mut table, "Total", &total, RowStyle::Total);
+        if budget.is_some() {
+            for row in &mut table.rows {
+                if row.style != RowStyle::Total && row.cells[BUDGET + 1] == Cell::Number(0) {
+                    row.cells[BUDGET + 1] = Cell::Empty;
+                    row.cells[BUDGET + 2] = Cell::Empty;
+                }
+            }
+            table.notes.push(
+                "The budget is in proportion to the days of the period. A negative last column means less income or more expense than planned. Income and expenses with no budget count in the totals only."
+                    .into(),
+            );
+        }
         table.notes.push(
             "Opening and closing balances are positive for debit and negative for credit.".into(),
         );
@@ -741,7 +924,7 @@ impl Store {
         } else {
             columns.extend(labels.iter().map(|label| (label.as_str(), Money)));
         }
-        let mut table = ReportTable::new(
+        let table = ReportTable::new(
             "Profit and loss",
             &self.company_name(company)?,
             // Pieces of a period come with the whole at the end.
@@ -752,82 +935,224 @@ impl Store {
                 .label(),
             &columns,
         );
-        let direct: Vec<i64> = [
-            "Sales Accounts",
-            "Direct Incomes",
-            "Purchase Accounts",
-            "Direct Expenses",
-        ]
-        .into_iter()
-        .filter_map(|name| tree.named(name))
-        .collect();
-        let mut trading_ledgers = HashSet::new();
-        let mut gross = vec![0_i128; width];
-        let view = |sign| View {
-            figures: &figures,
-            width,
-            sign,
-            ledgers: detail == Detail::Ledgers,
-            depth: detail.depth(),
+        Ok(profit_statement(table, &tree, &figures, &stock, detail))
+    }
+
+    /// Profit and loss with a column for each GSTIN of the company. Stock is
+    /// not kept by GSTIN, so its change has a column of its own.
+    pub fn profit_by_registration_table(
+        &self,
+        company: i64,
+        period: &Period,
+        detail: Detail,
+    ) -> Result<ReportTable> {
+        let tree = Tree::load(self, company)?;
+        let mut ids = vec![crate::gst::MAIN];
+        let mut names = vec!["Main".to_owned()];
+        for r in self.gst_registrations(company)? {
+            ids.push(r.id);
+            names.push(r.name);
+        }
+        names.extend(["Stock".to_owned(), "Total".to_owned()]);
+        let width = names.len();
+        let mut figures = Figures::new();
+        for (id, values) in self.movements(company, period)? {
+            let row = figures.entry(id).or_insert_with(|| vec![0; width]);
+            row[width - 1] = values[1] + values[2];
+        }
+        let mut statement = self.conn.prepare_cached(
+            "SELECT p.ledger_id, COALESCE(r.registration_id, 0), SUM(p.amount)
+             FROM vouchers v JOIN postings p ON p.voucher_id = v.id
+             LEFT JOIN voucher_registrations r ON r.voucher_id = v.id
+             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3
+               AND NOT (v.date = ?2 AND EXISTS(
+                    SELECT 1 FROM postings o JOIN company_controls c
+                        ON c.opening_difference_ledger_id = o.ledger_id
+                    WHERE o.voucher_id = v.id AND c.company_id = v.company_id))
+             GROUP BY 1, 2",
+        )?;
+        let rows = statement.query_map(params![company, period.from, period.to], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (ledger, registration, amount) = row?;
+            let index = ids
+                .iter()
+                .position(|id| *id == registration)
+                .unwrap_or_default();
+            figures.entry(ledger).or_insert_with(|| vec![0; width])[index] += i128::from(amount);
+        }
+        let whole = self.trading(company, period)?;
+        let mut stock: Vec<Trading> = ids
+            .iter()
+            .map(|_| Trading {
+                opening_stock: 0,
+                closing_stock: 0,
+                unvalued: 0,
+            })
+            .collect();
+        stock.push(Trading {
+            unvalued: 0,
+            ..whole
+        });
+        stock.push(whole);
+        let mut columns = vec![("Particulars", Text)];
+        columns.extend(names.iter().map(|name| (name.as_str(), Money)));
+        let table = ReportTable::new(
+            "Profit and loss by GSTIN",
+            &self.company_name(company)?,
+            &period.label(),
+            &columns,
+        );
+        let mut table = profit_statement(table, &tree, &figures, &stock, detail);
+        table.notes.push(
+            "Stock is not kept by GSTIN, so the profit of each is before the change in stock. Vouchers entered without choosing a GSTIN are under Main.".into(),
+        );
+        Ok(table)
+    }
+
+    /// The balance sheet under the heads of Schedule III, Division I, of the
+    /// Companies Act. It is made from the ordinary balance sheet.
+    pub fn schedule_three_table(
+        &self,
+        company: i64,
+        dates: &[String],
+        detail: Detail,
+    ) -> Result<ReportTable> {
+        let _steady = self.steady()?;
+        let mut table = self.balance_sheet_table(company, dates, Detail::Ledgers)?;
+        let tree = Tree::load(self, company)?;
+        let width = table.columns.len() - 1;
+        let rows = std::mem::take(&mut table.rows);
+        let amounts = |row: &crate::tables::Row| -> Vec<i128> {
+            let numbers = row.cells[1..].iter();
+            numbers
+                .map(|cell| {
+                    if let Cell::Number(value) = cell {
+                        *value
+                    } else {
+                        0
+                    }
+                })
+                .collect()
         };
-        let stock_line = |pick: fn(&Trading) -> i128| stock.iter().map(pick).collect::<Vec<_>>();
-        let opening = stock_line(|t| t.opening_stock);
-        let closing = stock_line(|t| t.closing_stock);
-        let shown = opening.iter().chain(&closing).any(|value| *value != 0);
-        for id in &direct {
-            let income = tree.groups[id].category == Category::Income;
-            tree.print(&mut table, *id, &view(if income { -1 } else { 1 }), 0);
-            for (sum, value) in gross.iter_mut().zip(tree.total(*id, &figures, width)) {
-                *sum -= value;
-            }
-            trading_ledgers.extend(tree.members(*id));
-        }
-        if shown {
-            line(&mut table, "Opening stock", &opening, RowStyle::Group);
-            line(&mut table, "Closing stock", &closing, RowStyle::Group);
-        }
-        for (index, sum) in gross.iter_mut().enumerate() {
-            *sum += closing[index] - opening[index];
-        }
-        line(&mut table, "Gross profit", &gross, RowStyle::Total);
-        let mut net = gross;
-        // Whatever is not part of trading, including groups made by the user.
-        for category in [Category::Income, Category::Expense] {
-            let sign = if category == Category::Income { -1 } else { 1 };
-            let Some(root) = tree.root(category) else {
-                continue;
+        type Lines = Vec<(String, Vec<i128>, Option<i64>)>;
+        let mut heads: HashMap<(bool, &str), Lines> = HashMap::new();
+        // The total of each side, and what is left of it after its ledgers.
+        let mut totals = [vec![0; width], vec![0; width]];
+        let mut left = totals.clone();
+        let mut assets = false;
+        for row in &rows {
+            let values = amounts(row);
+            let name = match &row.cells[0] {
+                Cell::Text(name) => name.clone(),
+                _ => String::new(),
             };
-            for child in tree.children.get(&Some(root)).into_iter().flatten() {
-                if !direct.contains(child) {
-                    tree.print(&mut table, *child, &view(sign), 0);
-                }
+            if row.style == RowStyle::Total {
+                assets = name == "Assets";
+                totals[usize::from(assets)].clone_from(&values);
+                left[usize::from(assets)] = values;
+                continue;
             }
-            let loose = tree
-                .ledgers
-                .get(&Some(root))
-                .into_iter()
-                .chain(tree.ledgers.get(&None))
-                .flatten();
-            for (id, name) in loose {
-                if let Some(values) = figures
-                    .get(id)
-                    .filter(|_| tree.categories[id] == category && !trading_ledgers.contains(id))
+            // Groups are left out, as their ledgers follow.
+            if row.style != RowStyle::Normal {
+                continue;
+            }
+            let (head, name) = match row.key {
+                Some(ledger) => (tree.schedule_head(ledger), name),
+                None => (
+                    RESERVES,
+                    format!("Profit and loss: {}", name.to_lowercase()),
+                ),
+            };
+            for (rest, value) in left[usize::from(assets)].iter_mut().zip(&values) {
+                *rest -= value;
+            }
+            heads
+                .entry((assets, head))
+                .or_default()
+                .push((name, values, row.key));
+        }
+        let [difference, stock] = left;
+        for (key, name, values) in [
+            (
+                (false, UNPLACED),
+                "Difference in opening balances",
+                difference,
+            ),
+            ((true, INVENTORIES), "Closing stock", stock),
+        ] {
+            if values.iter().any(|value| *value != 0) {
+                heads
+                    .entry(key)
+                    .or_default()
+                    .push((name.into(), values, None));
+            }
+        }
+        table.title = "Balance sheet, Schedule III".into();
+        for (assets, title, parts) in SCHEDULE_THREE {
+            let side = usize::from(*assets);
+            line(&mut table, title, &totals[side], RowStyle::Total);
+            let mut shown = vec![0; width];
+            for (part, names) in *parts {
+                let mut sum = vec![0; width];
+                for (_, values, _) in names
+                    .iter()
+                    .filter_map(|n| heads.get(&(*assets, *n)))
+                    .flatten()
                 {
-                    view(sign).row(&mut table, name, values, RowStyle::Normal, 0, Some(*id));
+                    add(&mut sum, Some(values));
+                }
+                add(&mut shown, Some(&sum));
+                if !names
+                    .iter()
+                    .any(|name| heads.contains_key(&(*assets, *name)))
+                {
+                    continue;
+                }
+                line(&mut table, part, &sum, RowStyle::Group);
+                for name in *names {
+                    let Some(lines) = heads.get(&(*assets, *name)) else {
+                        continue;
+                    };
+                    let mut sum = vec![0; width];
+                    for (_, values, _) in lines {
+                        add(&mut sum, Some(values));
+                    }
+                    let mut push = |name: &str, values: &[i128], style, depth, key| {
+                        let mut cells: Vec<Cell> = vec![name.into()];
+                        cells.extend(values.iter().map(|value| Cell::Number(*value)));
+                        table.push_styled(cells, style, depth, key);
+                    };
+                    push(name, &sum, RowStyle::Group, 1, None);
+                    if detail == Detail::Ledgers {
+                        for (name, values, key) in lines {
+                            push(name, values, RowStyle::Normal, 2, *key);
+                        }
+                    }
                 }
             }
-        }
-        for (id, values) in &figures {
-            if matches!(tree.categories[id], Category::Income | Category::Expense)
-                && !trading_ledgers.contains(id)
-            {
-                for (sum, value) in net.iter_mut().zip(values) {
-                    *sum -= value;
-                }
+            if shown != totals[side] {
+                return Err(Error::Validation(
+                    "The heads do not add up to the balance sheet. Check the books before using this report."
+                        .into(),
+                ));
             }
         }
-        line(&mut table, "Net profit", &net, RowStyle::Total);
-        unvalued_note(&mut table, &stock);
+        table.notes.push(
+            "Ledgers are placed by their account group. Look over what is long-term and short-term, balances on the other side than usual, and dues to small enterprises, which are not shown apart."
+                .into(),
+        );
+        if heads.keys().any(|(_, head)| *head == UNPLACED) {
+            table.notes.push(
+                "Amounts without a head are in groups the schedule has no clear place for. Move those ledgers to another group."
+                    .into(),
+            );
+        }
         Ok(table)
     }
 
@@ -1307,6 +1632,7 @@ impl Store {
             &[
                 ("Party", Text),
                 ("Bill", Text),
+                ("Supplier number", Text),
                 ("Date", Date),
                 ("Due", Date),
                 ("Days overdue", Count),
@@ -1314,6 +1640,7 @@ impl Store {
                 ("Payable", Money),
             ],
         );
+        let theirs = self.supplier_numbers(company, &day.to_string())?;
         let (mut receivable, mut payable) = (0, 0);
         for bill in self.open_bills(company, as_of)? {
             let kind = if bill.amount > 0 {
@@ -1327,10 +1654,15 @@ impl Store {
             let overdue = overdue_days(&bill, day)?;
             receivable += bill.amount.max(0);
             payable += (-bill.amount).max(0);
+            let their = theirs
+                .get(&(bill.party_id, bill.reference.to_lowercase()))
+                .filter(|_| !bill.on_account)
+                .map_or("", String::as_str);
             table.push_styled(
                 vec![
                     bill.party.into(),
                     bill.reference.into(),
+                    their.into(),
                     bill.date.into(),
                     bill.due_date.into(),
                     overdue.into(),
@@ -1349,6 +1681,7 @@ impl Store {
                 Cell::Empty,
                 Cell::Empty,
                 Cell::Empty,
+                Cell::Empty,
                 receivable.into(),
                 payable.into(),
             ],
@@ -1360,6 +1693,29 @@ impl Store {
             .notes
             .push("A bill without a due date counts as due on its own date.".into());
         Ok(table)
+    }
+
+    /// The numbers on the suppliers' own bills, by party and our bill name.
+    fn supplier_numbers(
+        &self,
+        company: i64,
+        as_of: &str,
+    ) -> Result<HashMap<(i64, String), String>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT i.party_ledger_id, COALESCE(b.reference, i.bill_reference, v.reference), i.external_reference
+             FROM invoices i JOIN vouchers v ON v.id = i.voucher_id
+             LEFT JOIN invoice_bill_splits b ON b.invoice_id = i.id
+             WHERE i.company_id = ?1 AND i.kind = 'Purchase' AND v.date <= ?2
+               AND COALESCE(i.external_reference, '') <> ''
+               AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = i.id)",
+        )?;
+        let numbers = statement
+            .query_map(params![company, as_of], |r| {
+                let bill: String = r.get(1)?;
+                Ok(((r.get(0)?, bill.trim().to_lowercase()), r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(numbers)
     }
 
     /// Receivables or payables by party and days overdue.
@@ -1861,10 +2217,27 @@ impl Store {
         kind: crate::VoucherKind,
         date: &str,
     ) -> Result<String> {
+        let sales = kind == crate::VoucherKind::Sales;
+        if sales {
+            if let Some(series) = self.branch_series(company)? {
+                return self.next_type_number(company, &series, date);
+            }
+        }
         if let Some(own) = self.customised_type(company, kind)? {
             return self.next_type_number(company, &own, date);
         }
         let year = self.financial_year(company, date)?;
+        // Branches with a series of their own do not move this one on.
+        let mut branches = Vec::new();
+        if sales {
+            let day = parse_date(date)?;
+            for r in self.gst_registrations(company)? {
+                if !r.invoice_prefix.is_empty() {
+                    let prefix = crate::voucher_types::fill(&r.invoice_prefix, day, &year);
+                    branches.push(prefix.to_ascii_lowercase());
+                }
+            }
+        }
         // Monthly journals and types with their own prefix are numbered apart.
         // Numbers of twenty digits and more are not counted on.
         let count = crate::indexes::COUNT;
@@ -1874,12 +2247,20 @@ impl Store {
                AND reference GLOB '*[0-9]' AND reference NOT GLOB 'MJ-[0-9]*' AND {count} < 1000000000000000000
                AND NOT EXISTS (SELECT 1 FROM voucher_details d JOIN voucher_types t ON t.id = d.voucher_type_id
                    WHERE d.voucher_id = vouchers.id AND (t.prefix || t.suffix != '' OR t.numbering = 'Manual'))
+               AND NOT EXISTS (SELECT 1 FROM json_each(?5) b WHERE lower(substr(reference, 1, length(b.value))) = b.value)
              ORDER BY {count} DESC, date LIMIT 1",
         ))?;
         let mut rows = statement
-            .query_map(params![company, kind.as_str(), year.from, year.to], |r| {
-                r.get::<_, String>(0)
-            })?
+            .query_map(
+                params![
+                    company,
+                    kind.as_str(),
+                    year.from,
+                    year.to,
+                    serde_json::json!(branches).to_string()
+                ],
+                |r| r.get::<_, String>(0),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.extend(self.cancelled_numbers(
             company,
@@ -1887,6 +2268,10 @@ impl Store {
             &year.from,
             &year.to,
         )?);
+        rows.retain(|number| {
+            let number = number.to_ascii_lowercase();
+            !branches.iter().any(|b| number.starts_with(b.as_str()))
+        });
         Ok(following(&rows))
     }
 
@@ -1956,6 +2341,94 @@ fn set_amounts(table: &mut ReportTable, row: usize, values: &[i128]) {
     for (cell, value) in table.rows[row].cells[1..].iter_mut().zip(values) {
         *cell = Cell::Number(*value);
     }
+}
+
+/// The lines of a profit and loss account, one column for each trading figure.
+fn profit_statement(
+    mut table: ReportTable,
+    tree: &Tree,
+    figures: &Figures,
+    stock: &[Trading],
+    detail: Detail,
+) -> ReportTable {
+    let width = stock.len();
+    let direct: Vec<i64> = [
+        "Sales Accounts",
+        "Direct Incomes",
+        "Purchase Accounts",
+        "Direct Expenses",
+    ]
+    .into_iter()
+    .filter_map(|name| tree.named(name))
+    .collect();
+    let mut trading_ledgers = HashSet::new();
+    let mut gross = vec![0_i128; width];
+    let view = |sign| View {
+        figures,
+        width,
+        sign,
+        ledgers: detail == Detail::Ledgers,
+        depth: detail.depth(),
+    };
+    let stock_line = |pick: fn(&Trading) -> i128| stock.iter().map(pick).collect::<Vec<_>>();
+    let opening = stock_line(|t| t.opening_stock);
+    let closing = stock_line(|t| t.closing_stock);
+    let shown = opening.iter().chain(&closing).any(|value| *value != 0);
+    for id in &direct {
+        let income = tree.groups[id].category == Category::Income;
+        tree.print(&mut table, *id, &view(if income { -1 } else { 1 }), 0);
+        for (sum, value) in gross.iter_mut().zip(tree.total(*id, figures, width)) {
+            *sum -= value;
+        }
+        trading_ledgers.extend(tree.members(*id));
+    }
+    if shown {
+        line(&mut table, "Opening stock", &opening, RowStyle::Group);
+        line(&mut table, "Closing stock", &closing, RowStyle::Group);
+    }
+    for (index, sum) in gross.iter_mut().enumerate() {
+        *sum += closing[index] - opening[index];
+    }
+    line(&mut table, "Gross profit", &gross, RowStyle::Total);
+    let mut net = gross;
+    // Whatever is not part of trading, including groups made by the user.
+    for category in [Category::Income, Category::Expense] {
+        let sign = if category == Category::Income { -1 } else { 1 };
+        let Some(root) = tree.root(category) else {
+            continue;
+        };
+        for child in tree.children.get(&Some(root)).into_iter().flatten() {
+            if !direct.contains(child) {
+                tree.print(&mut table, *child, &view(sign), 0);
+            }
+        }
+        let loose = tree
+            .ledgers
+            .get(&Some(root))
+            .into_iter()
+            .chain(tree.ledgers.get(&None))
+            .flatten();
+        for (id, name) in loose {
+            if let Some(values) = figures
+                .get(id)
+                .filter(|_| tree.categories[id] == category && !trading_ledgers.contains(id))
+            {
+                view(sign).row(&mut table, name, values, RowStyle::Normal, 0, Some(*id));
+            }
+        }
+    }
+    for (id, values) in figures {
+        if matches!(tree.categories[id], Category::Income | Category::Expense)
+            && !trading_ledgers.contains(id)
+        {
+            for (sum, value) in net.iter_mut().zip(values) {
+                *sum -= value;
+            }
+        }
+    }
+    line(&mut table, "Net profit", &net, RowStyle::Total);
+    unvalued_note(&mut table, stock);
+    table
 }
 
 fn unvalued_note(table: &mut ReportTable, stock: &[Trading]) {

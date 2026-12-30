@@ -11,7 +11,8 @@ use super::{
 use crate::sharing::Cached as _;
 use crate::{
     cheques::Cheque,
-    foreign_trade::{to_base, to_foreign},
+    currencies::{format_foreign_amount, ForeignCurrency, ForeignRate},
+    foreign_trade::{scale, to_base, to_foreign},
     format_amount,
     inventory::{InvoiceDraft, InvoiceKind},
     party_money::{PartyBill, PartyReceipt},
@@ -21,7 +22,7 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-const MONEY: [Arg; 14] = [
+const MONEY: [Arg; 15] = [
     arg("party", Name, "Customer or supplier ledger")
         .must()
         .bare(),
@@ -59,6 +60,11 @@ const MONEY: [Arg; 14] = [
     ),
     super::currency::CURRENCY,
     super::currency::EXCHANGE_RATE,
+    arg(
+        "exchange-ledger",
+        Name,
+        "Post the exchange gain or loss on the bills here. Each --bill amount is then in the foreign currency",
+    ),
 ];
 const INVOICE_UPDATE: [Arg; 25] = {
     let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 25];
@@ -208,13 +214,150 @@ fn write_off(c: &mut Context<'_>) -> Result<Output> {
     })))
 }
 
+/// What a receipt or payment in a foreign currency settles.
+struct Realised {
+    bills: Vec<(PartyBill, i64)>,
+    /// The money, in the books' own currency.
+    cash: i64,
+    /// The money, in hundredths of the foreign currency.
+    foreign: i64,
+    on_account: i64,
+    /// What the money is worth above what the bills stood at.
+    more: i64,
+}
+
+/// Settle bills at the rate each was entered at.
+fn realise(
+    c: &Context<'_>,
+    company: i64,
+    open: Vec<PartyBill>,
+    (currency, rate): &(ForeignCurrency, ForeignRate),
+    discount: i64,
+) -> Result<Realised> {
+    let places = currency.decimal_places;
+    let mut open = open
+        .into_iter()
+        .filter_map(|bill| {
+            let crate::party_money::BillSource::Invoice(target) = bill.source else {
+                return None;
+            };
+            let known = c
+                .store
+                .bill_in_currency(company, target.invoice_id, currency.id);
+            match known {
+                Ok(Some((base, foreign))) => Some(
+                    i64::try_from(bill.outstanding)
+                        .map_err(|_| Error::Validation("The bill is too large".into()))
+                        .and_then(|left| scale(left, foreign.into(), base.into()))
+                        .map(|left| (bill, base, foreign, left)),
+                ),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut bills = Vec::new();
+    let mut settled = 0_i64;
+    let mut take = |(bill, base, foreign, left): (PartyBill, i64, i64, i64), units: i64| {
+        let value = if units == left {
+            i64::try_from(bill.outstanding).unwrap_or(i64::MAX)
+        } else {
+            scale(units, base.into(), foreign.into())?
+        };
+        settled += value;
+        bills.push((bill, value));
+        Ok::<(), Error>(())
+    };
+    let mut used = 0_i64;
+    for entry in c.list("bill") {
+        let (name, value) = pair(entry)?;
+        let theirs = c.store.invoices_by_supplier_number(company, &name)?;
+        let at = open
+            .iter()
+            .position(|one| one.0.number.eq_ignore_ascii_case(&name))
+            .or_else(|| {
+                open.iter().position(|one| {
+                    matches!(one.0.source, crate::party_money::BillSource::Invoice(target) if theirs.contains(&target.invoice_id))
+                })
+            })
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "{} has no open bill {name} in {}",
+                    c.text("party"),
+                    currency.code
+                ))
+            })?;
+        let one = open.remove(at);
+        let units = super::currency::in_units(super::amount(&value)?, currency)?;
+        if units <= 0 || units > one.3 {
+            return Err(Error::Validation(format!(
+                "Bill {name} has {} {} open",
+                currency.code,
+                format_foreign_amount(one.3, places)
+            )));
+        }
+        used += units;
+        take(one, units)?;
+    }
+    let less = to_foreign(discount, rate.rate, places)?;
+    let units = match c.amount("amount")? {
+        Some(amount) if amount > 0 => super::currency::in_units(amount, currency)?,
+        Some(_) => return Err(Error::Validation("Enter an amount above zero".into())),
+        None if used == 0 => {
+            return Err(Error::Validation("Give --amount or a --bill".into()));
+        }
+        None => used - less,
+    };
+    let mut left = units + less - used;
+    if left < 0 {
+        return Err(Error::Validation(
+            "The bills add up to more than the money".into(),
+        ));
+    }
+    if c.flag("oldest") {
+        for one in open {
+            let units = one.3.min(left);
+            if units > 0 {
+                left -= units;
+                take(one, units)?;
+            }
+        }
+    }
+    let cash = to_base(units, rate.rate, places)?;
+    let on_account = to_base(left, rate.rate, places)?;
+    let more = if bills.is_empty() {
+        0
+    } else {
+        cash + discount - settled - on_account
+    };
+    Ok(Realised {
+        on_account: if bills.is_empty() { cash } else { on_account },
+        bills,
+        cash,
+        foreign: scale(units, 100, 10_i128.pow(u32::from(places)))?,
+        more,
+    })
+}
+
 fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
     let company = c.company()?;
     let party = c.ledger(company, "party")?;
     let date = c.date_or_today("date")?;
     let foreign = super::currency::chosen(c, company, &date)?;
     let mut open = c.store.party_bills(company, party, kind, &date)?;
-    let mut bills = chosen_bills(c, &mut open, &date)?;
+    let exchange = c
+        .optional("exchange-ledger")
+        .map(|name| c.ledger_named(company, name))
+        .transpose()?;
+    if exchange.is_some() && foreign.is_none() {
+        return Err(Error::Validation(
+            "Give --currency with --exchange-ledger".into(),
+        ));
+    }
+    let mut bills = match exchange {
+        Some(_) => Vec::new(),
+        None => chosen_bills(c, &mut open, &date)?,
+    };
     let mut discounts = Vec::new();
     for entry in c.list("discount") {
         let (ledger, value) = pair(entry)?;
@@ -225,7 +368,18 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
     }
     let discount: i64 = discounts.iter().map(|d| d.amount).sum();
     let mut settled: i64 = bills.iter().map(|(_, amount)| amount).sum();
+    let realised = match (exchange, &foreign) {
+        (Some(_), Some(foreign)) => Some(realise(
+            c,
+            company,
+            std::mem::take(&mut open),
+            foreign,
+            discount,
+        )?),
+        _ => None,
+    };
     let cash = match c.amount("amount")? {
+        _ if realised.is_some() => realised.as_ref().map_or(0, |r| r.cash),
         Some(amount) if amount > 0 => match &foreign {
             Some((_, rate)) => to_base(amount, rate.rate, 2)?,
             None => amount,
@@ -249,6 +403,25 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
             settled += take;
             bills.push((bill, take));
         }
+    }
+    let mut foreign_cash = None;
+    let mut gain = 0;
+    if let (Some(realised), Some(ledger)) = (realised, exchange) {
+        bills = realised.bills;
+        settled = bills.iter().map(|(_, amount)| amount).sum();
+        left = realised.on_account;
+        foreign_cash = Some(realised.foreign);
+        if realised.more != 0 {
+            discounts.push(SettlementDiscount {
+                ledger_id: ledger,
+                amount: -realised.more,
+            });
+        }
+        gain = if kind == InvoiceKind::Sale {
+            realised.more
+        } else {
+            -realised.more
+        };
     }
     let voucher_kind = if kind == InvoiceKind::Sale {
         VoucherKind::Receipt
@@ -281,7 +454,7 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
         c.store.tax_advance(company, id, rate, None)?;
     }
     if let Some((currency, rate)) = foreign {
-        let hundredths = match c.amount("amount")? {
+        let hundredths = match c.amount("amount")?.or(foreign_cash) {
             Some(amount) => amount,
             None => to_foreign(cash, rate.rate, 2)?,
         };
@@ -305,6 +478,10 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
         }
     }
     let mut message = format!("{} {number} posted", voucher_kind.as_str());
+    if gain != 0 {
+        let word = if gain > 0 { "gain" } else { "loss" };
+        message += &format!(" with an exchange {word} of {}", format_amount(gain.abs()));
+    }
     if let Some(cheque) = c.optional("cheque") {
         let cheque = Cheque {
             number: cheque.to_owned(),

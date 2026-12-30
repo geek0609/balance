@@ -287,7 +287,10 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "budget report",
         about: "Planned against actual, with the difference",
         writes: false,
-        args: &[arg("name", Name, "Budget. Defaults to the only one").bare()],
+        args: &[
+            arg("name", Name, "Budget. Defaults to the only one").bare(),
+            arg("to", Date, "Last day to count. Planned amounts are then in proportion to the days passed"),
+        ],
         run: budget_report,
     },
     Command {
@@ -415,7 +418,7 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             FROM,
             TO,
-            arg("by", Choice(&["centre", "ledger", "month"]), "Totals of each centre, or its ledgers or months. Defaults to centre"),
+            arg("by", Choice(&["centre", "ledger", "month", "profit-loss"]), "Totals of each centre, its ledgers or months, or a profit and loss with a column for each centre. Defaults to centre"),
             arg("centre", Name, "One cost centre, with its ledgers"),
         ],
         run: centre_report,
@@ -571,6 +574,60 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| {
             let company = c.company()?;
             Ok(Output::Table(c.store.attendance_table(company, c.text("month"))?))
+        },
+    },
+    Command {
+        name: "leave type",
+        about: "Add a type of leave, or change it: paid or unpaid, and the days allowed in a year from April",
+        writes: true,
+        args: &[
+            arg("name", Text, "Such as Casual, Sick or Without pay").must().bare(),
+            arg("pay", Choice(&["paid", "unpaid"]), "Unpaid leave is taken off the salary").must(),
+            arg("yearly", Text, "Days allowed in a year, such as 12. Without it there is no limit"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let yearly = c.optional("yearly").map(parse_days).transpose()?;
+            let (name, paid) = (c.text("name").to_owned(), c.text("pay") == "paid");
+            let id = c.store.save_leave_type(company, &name, paid, yearly)?;
+            done(id, format!("Leave {name} saved"))
+        },
+    },
+    Command {
+        name: "leave set",
+        about: "Record the days of leave an employee took in a month. Unpaid leave lowers the salary",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("month", Text, "Month such as 2026-04").must(),
+            arg("type", Name, "Type of leave").must(),
+            arg("days", Text, "Days in the month, such as 1.5. 0 removes them").must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let who = employee(c, company)?;
+            let days = parse_days(c.text("days"))?;
+            let types: Vec<_> = c
+                .store
+                .leave_types(company)?
+                .into_iter()
+                .map(|t| (t.id, t.name))
+                .collect();
+            let kind = pick("type of leave", c.text("type"), &types)?;
+            let month = c.text("month").to_owned();
+            c.store.set_leave(company, who, kind, &month, days)?;
+            done(who, "Leave saved")
+        },
+    },
+    Command {
+        name: "leave balance",
+        about: "Leave allowed, taken and left for every employee in the year from April",
+        writes: false,
+        args: &[AS_OF],
+        run: |c| {
+            let company = c.company()?;
+            let day = c.date_or_today("as-of")?;
+            Ok(Output::Table(c.store.leave_table(company, &day)?))
         },
     },
     Command {
@@ -1624,8 +1681,8 @@ fn bank_reconcile(c: &mut Context<'_>) -> Result<Output> {
     Ok(Output::Table(table))
 }
 
-fn budget_report(c: &mut Context<'_>) -> Result<Output> {
-    let company = c.company()?;
+/// The latest version of a budget, by name.
+pub(super) fn budget(c: &Context<'_>, company: i64, name: Option<&str>) -> Result<i64> {
     let budgets: Vec<_> = c
         .store
         .budget_versions(company)?
@@ -1633,12 +1690,18 @@ fn budget_report(c: &mut Context<'_>) -> Result<Output> {
         .filter(|b| b.latest)
         .map(|b| (b.id, b.name))
         .collect();
-    let id = match (c.optional("name"), budgets.as_slice()) {
-        (None, [only]) => only.0,
-        (None, []) => return Err(Error::Validation("There are no budgets yet".into())),
-        (name, _) => pick("budget", name.unwrap_or_default(), &budgets)?,
-    };
-    let report = c.store.budget_report(company, id)?;
+    match (name, budgets.as_slice()) {
+        (None, [only]) => Ok(only.0),
+        (None, []) => Err(Error::Validation("There are no budgets yet".into())),
+        (name, _) => pick("budget", name.unwrap_or_default(), &budgets),
+    }
+}
+
+fn budget_report(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let id = budget(c, company, c.optional("name"))?;
+    let to = c.date("to")?;
+    let report = c.store.budget_report_to(company, id, to.as_deref())?;
     let mut table = new_table(
         c,
         company,
@@ -1651,10 +1714,13 @@ fn budget_report(c: &mut Context<'_>) -> Result<Output> {
             ("Better or worse", Column::Money),
         ],
     )?;
-    table.subtitle = format!(
-        "{} to {}",
-        report.version.start_date, report.version.end_date
-    );
+    table.subtitle = format!("{} to {}", report.version.start_date, report.through);
+    if report.through != report.version.end_date {
+        table.notes.push(format!(
+            "The budget runs to {}. Planned amounts are in proportion to the days passed.",
+            report.version.end_date
+        ));
+    }
     for row in &report.rows {
         table.push_styled(
             vec![
@@ -1681,6 +1747,18 @@ fn budget_report(c: &mut Context<'_>) -> Result<Output> {
 
 fn centre_report(c: &mut Context<'_>) -> Result<Output> {
     match c.optional("by") {
+        Some("profit-loss") => {
+            if c.optional("centre").is_some() {
+                return Err(Error::Validation(
+                    "--by profit-loss shows all cost centres. Leave out --centre".into(),
+                ));
+            }
+            let company = c.company()?;
+            let period = c.period(company)?;
+            return Ok(Output::Table(
+                c.store.centre_profit_table(company, &period)?,
+            ));
+        }
         Some("month") => return super::enquiries::centre_detail(c, true),
         Some("ledger") => return super::enquiries::centre_detail(c, false),
         _ if c.optional("centre").is_some() => return super::enquiries::centre_detail(c, false),

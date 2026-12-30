@@ -145,6 +145,35 @@ pub struct BudgetReport {
     pub rows: Vec<BudgetReportRow>,
     pub planned: BudgetTotals,
     pub actual: BudgetTotals,
+    /// The last day counted. Planned amounts are in proportion to the days.
+    pub through: String,
+}
+
+/// The days of a budget counted so far, out of all its days.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    days: i64,
+    whole: i64,
+}
+impl Part {
+    fn new(from: NaiveDate, to: NaiveDate, through: NaiveDate) -> Self {
+        Self {
+            days: (through - from).num_days() + 1,
+            whole: (to - from).num_days() + 1,
+        }
+    }
+    fn of(self, amount: i64) -> i64 {
+        let (days, whole) = (i128::from(self.days), i128::from(self.whole));
+        // Never more than the amount itself, so it fits.
+        ((i128::from(amount) * days * 2 + whole) / (whole * 2)) as i64
+    }
+}
+
+/// Planned amounts for part of a budget, positive for debit.
+pub(crate) struct Planned {
+    pub name: String,
+    pub ledgers: HashMap<i64, i128>,
+    pub groups: HashMap<i64, i128>,
 }
 
 const VERSIONS: &str =
@@ -185,8 +214,8 @@ fn actual_amounts(
     conn: &Connection,
     company: i64,
     scope: &BudgetVersion,
+    (from, to): (NaiveDate, NaiveDate),
 ) -> Result<HashMap<i64, i128>> {
-    let (from, to) = checked_dates(&scope.start_date, &scope.end_date)?;
     let whole_company = "SELECT p.ledger_id, v.date, p.amount
         FROM postings p JOIN vouchers v ON v.id = p.voucher_id
         JOIN ledgers l ON l.id = p.ledger_id AND l.company_id = v.company_id
@@ -235,6 +264,7 @@ fn group_rows(
     company: i64,
     version: i64,
     actuals: &HashMap<i64, i128>,
+    part: Part,
 ) -> Result<(Vec<(BudgetReportRow, bool)>, HashSet<i64>)> {
     let mut stmt = conn.prepare_cached(
         "WITH RECURSIVE under(top, id) AS (
@@ -274,7 +304,7 @@ fn group_rows(
                 ledger: row.get(1)?,
                 group: true,
                 category,
-                planned: row.get(3)?,
+                planned: row.get::<_, Option<i64>>(3)?.map(|amount| part.of(amount)),
                 actual: if category == Category::Income {
                     -signed
                 } else {
@@ -396,7 +426,76 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// What a budget plans for a period within it, for the whole company.
+    pub(crate) fn planned_amounts(
+        &self,
+        company: i64,
+        version: i64,
+        period: &crate::reports::Period,
+    ) -> Result<Planned> {
+        let version = self
+            .budget_versions(company)?
+            .into_iter()
+            .find(|found| found.id == version)
+            .ok_or_else(|| Error::Validation("Budget version not found in this company".into()))?;
+        if version.centre_id.is_some() {
+            return Err(Error::Validation(format!(
+                "Budget {} is for a cost centre only. Use budget report for it",
+                version.name
+            )));
+        }
+        let (from, to) = checked_dates(&version.start_date, &version.end_date)?;
+        let (first, last) = checked_dates(&period.from, &period.to)?;
+        if first < from || last > to {
+            return Err(Error::Validation(format!(
+                "Budget {} is for {from} to {to}. Choose a period within it",
+                version.name
+            )));
+        }
+        let through = Part::new(from, to, last);
+        let before = Part {
+            days: (first - from).num_days(),
+            whole: through.whole,
+        };
+        let read = |sql: &str| -> Result<HashMap<i64, i128>> {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let mut rows = stmt.query(params![company, version.id])?;
+            let mut found = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let amount: i64 = row.get(1)?;
+                let planned = i128::from(through.of(amount) - before.of(amount));
+                let income = Category::parse(&row.get::<_, String>(2)?)? == Category::Income;
+                found.insert(row.get(0)?, if income { -planned } else { planned });
+            }
+            Ok(found)
+        };
+        Ok(Planned {
+            ledgers: read(
+                "SELECT l.id, t.amount, l.category FROM budget_targets t
+                 JOIN ledgers l ON l.id = t.ledger_id
+                 WHERE l.company_id = ?1 AND t.version_id = ?2",
+            )?,
+            groups: read(
+                "SELECT g.id, t.amount, g.category FROM budget_group_targets t
+                 JOIN account_groups g ON g.id = t.group_id
+                 WHERE g.company_id = ?1 AND t.version_id = ?2",
+            )?,
+            name: version.name,
+        })
+    }
+
     pub fn budget_report(&self, company: i64, version: i64) -> Result<BudgetReport> {
+        self.budget_report_to(company, version, None)
+    }
+
+    /// The same up to a day, with the planned amounts in proportion to the
+    /// days passed by then.
+    pub fn budget_report_to(
+        &self,
+        company: i64,
+        version: i64,
+        through: Option<&str>,
+    ) -> Result<BudgetReport> {
         let tx = crate::sharing::snapshot(&self.conn)?;
         let version = tx
             .read_row(
@@ -406,11 +505,21 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| Error::Validation("Budget version not found in this company".into()))?;
-        let mut actuals = actual_amounts(&tx, company, &version)?;
+        let (from, to) = checked_dates(&version.start_date, &version.end_date)?;
+        // A day after the budget has ended counts all of it.
+        let through = through.map(parse_date).transpose()?.unwrap_or(to).min(to);
+        if through < from {
+            return Err(Error::Validation(format!(
+                "Budget {} starts on {from}. Choose a later date",
+                version.name
+            )));
+        }
+        let part = Part::new(from, to, through);
+        let mut actuals = actual_amounts(&tx, company, &version, (from, through))?;
         let mut planned = BudgetTotals::default();
         let mut actual = BudgetTotals::default();
         let mut details = Vec::new();
-        let (groups, covered) = group_rows(&tx, company, version.id, &actuals)?;
+        let (groups, covered) = group_rows(&tx, company, version.id, &actuals, part)?;
         for (row, counts) in groups {
             if counts {
                 planned.add(row.category, row.planned.unwrap_or(0).into());
@@ -427,7 +536,7 @@ impl Store {
             let mut rows = stmt.query(params![company, version.id])?;
             while let Some(row) = rows.next()? {
                 let ledger_id = row.get(0)?;
-                let target: Option<i64> = row.get(3)?;
+                let target = row.get::<_, Option<i64>>(3)?.map(|amount| part.of(amount));
                 let signed = actuals.remove(&ledger_id);
                 if target.is_none() && signed.is_none() {
                     continue;
@@ -463,6 +572,240 @@ impl Store {
             rows: details,
             planned,
             actual,
+            through: through.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+
+    struct Books(PathBuf);
+    impl Books {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("balance-budget-{name}-{}.db", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let books = Self(path);
+            for line in [
+                "database create",
+                "company create Planners",
+                "company update --year-start 2026-04-01 --books-start 2026-04-01",
+                "ledger create Bank --under Bank_Accounts",
+                "ledger create Sales --under Sales_Accounts",
+                "ledger create Rent --under Indirect_Expenses",
+                "ledger create Power --under Indirect_Expenses",
+                "ledger create Freight --under Direct_Expenses",
+                "voucher post --type receipt --date 2026-04-05 --debit Bank=500 --credit Sales=500",
+                "voucher post --type payment --date 2026-04-08 --debit Rent=120 --credit Bank=120",
+                "voucher post --type payment --date 2026-04-09 --debit Freight=30 --credit Bank=30",
+                "voucher post --type payment --date 2026-04-20 --debit Power=70 --credit Bank=70",
+            ] {
+                books.ok(line);
+            }
+            books
+        }
+        /// Words are split at spaces. An underscore stands for a space.
+        fn call(&self, line: &str) -> (i32, String) {
+            let mut all = vec![
+                "--json".to_owned(),
+                "--database".into(),
+                self.0.display().to_string(),
+            ];
+            all.extend(line.split(' ').map(|word| word.replace('_', " ")));
+            let outcome = crate::cli::run(&all);
+            if outcome.code == 0 {
+                (0, String::from_utf8(outcome.stdout).unwrap())
+            } else {
+                (outcome.code, outcome.stderr)
+            }
+        }
+        fn ok(&self, line: &str) -> Value {
+            let (code, text) = self.call(line);
+            assert_eq!(code, 0, "{line}: {text}");
+            serde_json::from_str(&text).unwrap_or(json!(text))
+        }
+    }
+    impl Drop for Books {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn row<'a>(table: &'a Value, column: &str, name: &str) -> &'a Value {
+        table["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[column] == name)
+            .unwrap_or_else(|| panic!("{name}: {table}"))
+    }
+
+    #[test]
+    fn a_budget_counts_the_days_passed() {
+        let books = Books::new("days");
+        books.ok("budget create Plan --from 2026-04-01 --to 2026-04-30 --target Rent=300 --target Sales=1000 --group Direct_Expenses=100");
+        let part = books.ok("budget report --to 2026-04-10");
+        let rent = row(&part, "ledger", "Rent");
+        assert_eq!(rent["planned"], "100.00");
+        assert_eq!(rent["better_or_worse"], "-20.00");
+        assert_eq!(row(&part, "ledger", "Sales")["planned"], "333.33");
+        assert_eq!(row(&part, "ledger", "Direct Expenses")["planned"], "33.33");
+        assert!(!part.to_string().contains("Power"), "{part}");
+        // The whole budget, also for a day after its end.
+        let whole = books.ok("budget report");
+        assert_eq!(row(&whole, "ledger", "Rent")["planned"], "300.00");
+        assert_eq!(row(&whole, "ledger", "Power")["actual"], "70.00");
+        assert_eq!(
+            whole["rows"],
+            books.ok("budget report --to 2026-06-30")["rows"]
+        );
+        let (code, text) = books.call("budget report --to 2026-03-31");
+        assert!(code != 0 && text.contains("starts on 2026-04-01"), "{text}");
+    }
+
+    #[test]
+    fn the_trial_balance_compares_with_a_budget() {
+        let books = Books::new("trial");
+        books.ok("budget create Plan --from 2026-04-01 --to 2026-04-30 --target Rent=300 --target Sales=1000 --group Direct_Expenses=90 --group Indirect_Expenses=600");
+        let plain = books.ok("report trial-balance --from 2026-04-01 --to 2026-04-10");
+        let table =
+            books.ok("report trial-balance --from 2026-04-01 --to 2026-04-10 --budget Plan");
+        for (name, budget, better) in [
+            ("Rent", "100.00", "-20.00"),
+            ("Sales", "-333.33", "166.67"),
+            ("Direct Expenses", "30.00", "0.00"),
+            // What a group plans already holds its ledgers.
+            ("Indirect Expenses", "200.00", "80.00"),
+            ("Bank", "", ""),
+            ("Total", "-103.33", "246.67"),
+        ] {
+            let found = row(&table, "particulars", name);
+            assert_eq!(found["budget"].as_str().unwrap_or(""), budget, "{name}");
+            assert_eq!(
+                found["better_or_worse"].as_str().unwrap_or(""),
+                better,
+                "{name}"
+            );
+            for column in ["opening", "debit", "credit", "closing"] {
+                assert_eq!(found[column], row(&plain, "particulars", name)[column]);
+            }
+        }
+        // The totals are those of the budget report.
+        let store = crate::Store::open(&books.0).unwrap();
+        let company = store.companies().unwrap()[0].id;
+        let version = store.budget_versions(company).unwrap()[0].id;
+        let report = store
+            .budget_report_to(company, version, Some("2026-04-10"))
+            .unwrap();
+        assert_eq!(report.planned.net(), 10333);
+        assert_eq!(report.actual.net() - report.planned.net(), 24667);
+        let (code, text) =
+            books.call("report trial-balance --from 2026-04-01 --to 2026-05-31 --budget Plan");
+        assert!(
+            code != 0 && text.contains("Choose a period within it"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cost_centres_have_a_profit_and_loss() {
+        let books = Books::new("centres");
+        for line in [
+            "centre create North",
+            "centre create South",
+            "centre allocate 1 --ledger Sales --share North=300 --share South=100",
+            "centre allocate 2 --ledger Rent --share North=120",
+        ] {
+            books.ok(line);
+        }
+        let dates = "--from 2026-04-01 --to 2026-04-30";
+        let table = books.ok(&format!("centre report --by profit-loss {dates}"));
+        for (name, north, south, rest, total) in [
+            ("Income", "300.00", "100.00", "100.00", "500.00"),
+            ("Expenses", "120.00", "0.00", "100.00", "220.00"),
+            ("Power", "0.00", "0.00", "70.00", "70.00"),
+            ("Net", "180.00", "100.00", "0.00", "280.00"),
+        ] {
+            let found = row(&table, "particulars", name);
+            assert_eq!(found["north"], north, "{name}");
+            assert_eq!(found["south"], south, "{name}");
+            assert_eq!(found["not_allocated"], rest, "{name}");
+            assert_eq!(found["total"], total, "{name}");
+        }
+        let totals = books.ok(&format!("centre report {dates}"));
+        let total = row(&totals, "cost_centre", "Total");
+        assert_eq!(
+            (&total["income"], &total["net"]),
+            (&json!("500.00"), &json!("280.00"))
+        );
+        // Centres of two categories cannot stand in one total.
+        books.ok("centre create Bridge --category Projects");
+        books.ok("centre allocate 2 --ledger Rent --share North=120 --share Bridge=120");
+        let (code, text) = books.call(&format!("centre report --by profit-loss {dates}"));
+        assert!(
+            code != 0 && text.contains("more than one category"),
+            "{text}"
+        );
+        let usual = books.ok(&format!("report profit-loss {dates}"));
+        assert_eq!(row(&usual, "particulars", "Net profit")["amount"], "280.00");
+    }
+
+    #[test]
+    fn the_balance_sheet_has_the_heads_of_schedule_three() {
+        let books = Books::new("schedule");
+        for line in [
+            "ledger create Shares --under Capital_Account --opening 900_Cr",
+            "ledger create Machine --under Fixed_Assets --opening 700",
+            "ledger create Overdraft --under Bank_OD_A/c --opening 50_Cr",
+            "ledger create Metro --under Sundry_Creditors --opening 40_Cr",
+            "ledger create Odd --under Suspense_A/c --opening 10_Cr",
+        ] {
+            books.ok(line);
+        }
+        let usual = books.ok("report balance-sheet --as-of 2026-04-30");
+        let table = books.ok("report balance-sheet --as-of 2026-04-30 --layout schedule-iii");
+        let get = |name: &str| row(&table, "particulars", name)["amount"].clone();
+        assert_eq!(get("Assets"), "980.00");
+        assert_eq!(get("Equity and liabilities"), "980.00");
+        for side in ["Assets", "Liabilities"] {
+            assert_eq!(row(&usual, "particulars", side)["amount"], "980.00");
+        }
+        assert_eq!(get("Share capital"), "900.00");
+        assert_eq!(get("Reserves and surplus"), "280.00");
+        assert_eq!(get("Short-term borrowings"), "50.00");
+        assert_eq!(get("Trade payables"), "40.00");
+        // The odd ledger and the difference in opening balances of -300.
+        assert_eq!(get("Not under any head"), "-290.00");
+        assert_eq!(get("Cash and cash equivalents"), "280.00");
+        assert_eq!(get("Non-current assets"), "700.00");
+        let heads = books
+            .ok("report balance-sheet --as-of 2026-04-30 --layout schedule-iii --detail groups");
+        assert!(!heads.to_string().contains("Machine"), "{heads}");
+        // Stock without a ledger is shown too, and the year before fits beside.
+        for line in [
+            "unit create Nos",
+            "item create Bolt --unit Nos --opening-qty 10 --opening-value 50",
+        ] {
+            books.ok(line);
+        }
+        let both = "report balance-sheet --as-of 2026-04-30 --compare";
+        let usual = books.ok(both);
+        let table = books.ok(&format!("{both} --layout schedule-iii"));
+        let inventories = row(&table, "particulars", "Inventories").to_string();
+        assert!(inventories.contains("50.00"), "{inventories}");
+        let amounts = |table: &Value, side: &str| -> Vec<String> {
+            let row = row(table, "particulars", side).as_object().unwrap();
+            let cells = row.iter().filter(|(name, _)| *name != "particulars");
+            cells.map(|(_, value)| value.to_string()).collect()
+        };
+        assert!(amounts(&table, "Assets").len() >= 2, "{table}");
+        assert_eq!(amounts(&usual, "Assets"), amounts(&table, "Assets"));
+        assert_eq!(
+            amounts(&usual, "Liabilities"),
+            amounts(&table, "Equity and liabilities")
+        );
     }
 }

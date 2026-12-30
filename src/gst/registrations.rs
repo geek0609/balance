@@ -7,7 +7,8 @@ use crate::{
     company::CompanyProfile,
     required,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
-    Error, Result, Store,
+    voucher_types::VoucherType,
+    Error, Result, Store, VoucherKind,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -94,6 +95,21 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Text before the numbers of its invoices, for a series of its own.
+pub(crate) fn migrate_series(conn: &Connection) -> Result<()> {
+    let there: bool = conn.read_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gst_registrations') WHERE name = 'invoice_prefix')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        conn.execute_batch(
+            "ALTER TABLE gst_registrations ADD COLUMN invoice_prefix TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registration {
     pub id: i64,
@@ -106,6 +122,8 @@ pub struct Registration {
     pub kind: String,
     /// Credit it had when the books were opened.
     pub opening: TaxTotals,
+    /// Text before its sales invoice numbers. Blank shares the company's series.
+    pub invoice_prefix: String,
 }
 
 pub(crate) fn mark_voucher(
@@ -138,11 +156,12 @@ pub(crate) fn registration_of(conn: &Connection, voucher: i64) -> Result<i64> {
 pub(crate) fn save_registration(conn: &Connection, company: i64, r: &Registration) -> Result<i64> {
     let state = state_code(&r.state).or_else(|| state_code(&r.gstin));
     Ok(conn.read_row(
-        "INSERT INTO gst_registrations(company_id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO gst_registrations(company_id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess, invoice_prefix)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(company_id, name) DO UPDATE SET gstin = excluded.gstin, region = excluded.region,
             address = excluded.address, postal_code = excluded.postal_code, registration_type = excluded.registration_type,
-            igst = excluded.igst, cgst = excluded.cgst, sgst = excluded.sgst, cess = excluded.cess
+            igst = excluded.igst, cgst = excluded.cgst, sgst = excluded.sgst, cess = excluded.cess,
+            invoice_prefix = excluded.invoice_prefix
          RETURNING id",
         params![
             company,
@@ -155,7 +174,8 @@ pub(crate) fn save_registration(conn: &Connection, company: i64, r: &Registratio
             r.opening.igst,
             r.opening.cgst,
             r.opening.sgst,
-            r.opening.cess
+            r.opening.cess,
+            r.invoice_prefix.trim()
         ],
         |row| row.get(0),
     )?)
@@ -165,7 +185,7 @@ impl Store {
     /// Registrations besides the company's own.
     pub fn gst_registrations(&self, company: i64) -> Result<Vec<Registration>> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess
+            "SELECT id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess, invoice_prefix
              FROM gst_registrations WHERE company_id = ?1 ORDER BY name",
         )?;
         let rows = statement.query_map([company], |r| {
@@ -183,6 +203,7 @@ impl Store {
                     sgst: r.get(9)?,
                     cess: r.get(10)?,
                 },
+                invoice_prefix: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -217,7 +238,55 @@ impl Store {
                 state_code(&gstin).map(state_name).unwrap_or_default()
             )));
         }
+        self.check_invoice_prefix(company, r)?;
         save_registration(&self.conn, company, r)
+    }
+
+    fn check_invoice_prefix(&self, company: i64, r: &Registration) -> Result<()> {
+        let prefix = r.invoice_prefix.trim();
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let refuse = |text: &str| Err(Error::Validation(text.into()));
+        let filled = prefix.replace("{FY}", "2026-27").replace("{fy}", "26-27");
+        if filled.contains(['{', '}']) {
+            return refuse("Only {FY} and {fy} can stand for the year in the invoice prefix");
+        }
+        if filled.ends_with(|c: char| c.is_ascii_digit()) {
+            return refuse("End the invoice prefix with a sign such as / or -");
+        }
+        if filled.chars().count() > 12 {
+            return refuse(
+                "The invoice prefix is too long. GST allows at most 16 characters in an invoice number",
+            );
+        }
+        let main = self.customised_type(company, VoucherKind::Sales)?;
+        let taken = main.is_some_and(|t| t.prefix.trim().eq_ignore_ascii_case(prefix))
+            || self.gst_registrations(company)?.iter().any(|other| {
+                !other.name.eq_ignore_ascii_case(r.name.trim())
+                    && other.invoice_prefix.eq_ignore_ascii_case(prefix)
+            });
+        if taken {
+            return refuse("Another series has this invoice prefix already");
+        }
+        Ok(())
+    }
+
+    /// The series of sales invoices of the chosen registration, if it has one.
+    pub(crate) fn branch_series(&self, company: i64) -> Result<Option<VoucherType>> {
+        let id = self.current_registration();
+        if id == MAIN {
+            return Ok(None);
+        }
+        Ok(self
+            .gst_registrations(company)?
+            .into_iter()
+            .find(|r| r.id == id && !r.invoice_prefix.is_empty())
+            .map(|r| {
+                let mut series = VoucherType::new("Sales", VoucherKind::Sales);
+                series.prefix = r.invoice_prefix;
+                series
+            }))
     }
 
     pub fn remove_gst_registration(&mut self, company: i64, id: i64) -> Result<()> {

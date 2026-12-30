@@ -489,6 +489,18 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
         };
         Ok(crate::print_setup::copies(&h, copies))
     }
+
+    /// Several documents as one page to print, each starting on a new sheet.
+    pub fn tax_documents_html(&self, company: i64, vouchers: &[i64]) -> Result<String> {
+        if vouchers.is_empty() {
+            return Err(Error::Validation("There are no invoices to print".into()));
+        }
+        let pages = vouchers
+            .iter()
+            .map(|voucher| self.tax_document_html(company, *voucher))
+            .collect::<Result<Vec<_>>>()?;
+        crate::print_setup::joined(&pages, "Invoices")
+    }
 }
 
 pub(crate) fn long_date(date: &str) -> String {

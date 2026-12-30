@@ -27,6 +27,7 @@ pub use payment::{CreditChanges, GstPayment, Paid};
 pub use portal::*;
 pub use print::*;
 pub use rates::*;
+pub(crate) use registrations::migrate_series;
 pub(crate) use registrations::{
     mark_voucher, migrate as migrate_registrations, registration_of, save_registration,
     TABLES as REGISTRATION_TABLES,

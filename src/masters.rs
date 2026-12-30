@@ -50,6 +50,7 @@ const DETAILS: &[(&str, &str)] = &[
     ("employee_details", "employee_id"),
     ("attendance", "employee_id"),
     ("work_records", "employee_id"),
+    ("leave_records", "employee_id"),
     ("earlier_salaries", "employee_id"),
     ("tax_declarations", "employee_id"),
     ("salary_lines", "employee_id"),
@@ -783,7 +784,7 @@ impl Store {
     }
 }
 
-fn drop_opening(conn: &Connection, company: i64, ledger: i64) -> Result<bool> {
+pub(crate) fn drop_opening(conn: &Connection, company: i64, ledger: i64) -> Result<bool> {
     let voucher: Option<i64> = conn
         .read_row(
             "SELECT voucher_id FROM opening_balances WHERE company_id = ?1 AND ledger_id = ?2",

@@ -193,6 +193,29 @@ pub(crate) fn copies(page: &str, count: u32) -> String {
     out
 }
 
+/// Pages of the same style one after the other, each on a new sheet.
+pub(crate) fn joined(pages: &[String], title: &str) -> Result<String> {
+    let mut out = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head><body>",
+        crate::tables::escape(title),
+        crate::gst::STYLE
+    );
+    for (index, page) in pages.iter().enumerate() {
+        let body = page
+            .split_once("<body>")
+            .and_then(|(_, rest)| rest.strip_suffix("</body></html>"))
+            .ok_or_else(|| Error::Validation("Cannot join the pages".into()))?;
+        let rule = if index + 1 < pages.len() {
+            "break-after:page"
+        } else {
+            ""
+        };
+        let _ = write!(out, "<div style=\"{rule}\">{body}</div>");
+    }
+    out.push_str("</body></html>");
+    Ok(out)
+}
+
 impl Store {
     pub fn print_setup(&self, company: i64) -> Result<PrintSetup> {
         Ok(self

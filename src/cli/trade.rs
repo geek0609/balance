@@ -9,6 +9,7 @@ use crate::{
     cheques::Cheque,
     format_amount, format_quantity,
     gst::GstChoices,
+    held::{HeldVoucher, Hold},
     inventory::*,
     parse_quantity,
     tables::{ColumnKind as Column, ReportTable, RowStyle},
@@ -107,8 +108,8 @@ pub(super) const INVOICE_ARGS: [Arg; 24] = [
     arg("dispatch", Text, "Vehicle, transporter or the like, for the printed invoice"),
     arg("goods-cost", Text, "Like --charge, for costs of a purchase that are part of what the goods cost, such as inward freight: ledger=amount").many(),
 ];
-const INVOICE_CREATE: [Arg; 28] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 28];
+const INVOICE_CREATE: [Arg; 29] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 29];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
     while index < 25 {
@@ -121,6 +122,11 @@ const INVOICE_CREATE: [Arg; 28] = {
         "class",
         Name,
         "Voucher class that fills in what is left out",
+    );
+    args[28] = arg(
+        "hold",
+        Choice(&["optional", "memorandum", "post-dated"]),
+        "Keep it and its stock out of the books until held post. Reports count it only with --with-held",
     );
     args
 };
@@ -163,6 +169,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("cheque", Text, "Cheque number, to print it later"),
             arg("payee", Text, "Name on the cheque. Defaults to the other ledger"),
             arg("class", Name, "Voucher class that fills in what is left out"),
+            arg("over-limit", Flag, "Allow a note to exceed the customer's credit limit"),
             arg("centre-class", Name, "Share its income and expense out by this cost centre class"),
             arg("bill", Fields, "Party; name=INV-5; amount=500; kind=new; due=2026-05-31. Without a kind it settles an open bill. new starts one and advance is money ahead of one").many(),
         ],
@@ -178,6 +185,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("date", Date, "New date"),
             DEBIT, CREDIT, NARRATION,
             arg("number", Text, "New voucher number"),
+            arg("over-limit", Flag, "Allow a note to exceed the customer's credit limit"),
         ],
         run: voucher_update,
     },
@@ -422,6 +430,7 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
         .map(|name| super::office::cost_class(c, company, name))
         .transpose()?;
     check_kind(c, company, kind, &postings)?;
+    check_note_limit(c, company, kind, &postings, &[])?;
     let bills = bill_lines(c, company, &postings, &date)?;
     let number = typed_number(c, company, kind, own.as_ref(), &date)?;
     let narration = c.text("narration").to_owned();
@@ -639,6 +648,7 @@ fn voucher_update(c: &mut Context<'_>) -> Result<Output> {
     let kind = c.optional("type").map_or(Ok(old.kind), voucher_kind)?;
     let date = c.date("date")?.unwrap_or(old.date);
     let mut lines = postings(c, company)?;
+    check_note_limit(c, company, kind, &lines, &old.postings)?;
     let mut marks = party_lines(c, company, &lines)?;
     if lines.is_empty() {
         lines = old.postings;
@@ -933,21 +943,29 @@ fn invoice_line(
     };
     let packed = match said {
         Some(unit) => {
-            let own = c
+            let (own, unit_id) = c
                 .store
                 .stock_items(company)?
                 .into_iter()
                 .find(|one| one.id == item)
-                .map(|one| one.unit)
+                .map(|one| (one.unit, one.unit_id))
                 .unwrap_or_default();
             if unit.eq_ignore_ascii_case(&own) {
                 None
             } else {
-                let units = c
+                let mut units = c
                     .store
                     .item_units(company)?
                     .remove(&item)
                     .unwrap_or_default();
+                // The larger units of a compound unit, such as Box of 12 Nos.
+                let compound = c.store.invoice_price_units(company)?.remove(&unit_id);
+                units.extend(
+                    compound
+                        .into_iter()
+                        .flatten()
+                        .map(|basis| (basis.unit, basis.quantity)),
+                );
                 let known: Vec<String> = units
                     .iter()
                     .map(|unit| unit.0.clone())
@@ -1240,8 +1258,81 @@ pub(super) fn plain_line(item: i64, godown: i64, quantity: i64, rate: i64) -> In
     }
 }
 
+/// Try an invoice in the books, take it out again and keep it as held.
+fn hold_invoice(c: &mut Context<'_>, company: i64) -> Result<Output> {
+    let hold = Hold::parse(c.text("hold"))?;
+    let mut values = c.values.clone();
+    values.remove("hold");
+    values.insert("date".into(), json!(c.date_or_today("date")?));
+    let entry = Value::Object(values).to_string();
+    let date = c.date_or_today("date")?;
+    c.store.conn.execute_batch("SAVEPOINT held_invoice")?;
+    let tried = post_held_invoice(c.store, company, &entry, &date, None)
+        .and_then(|voucher| c.store.voucher(company, voucher));
+    c.store
+        .conn
+        .execute_batch("ROLLBACK TO held_invoice; RELEASE held_invoice")?;
+    let voucher =
+        tried?.ok_or_else(|| Error::Validation("The invoice could not be tried".into()))?;
+    let own = c
+        .optional("voucher-type")
+        .map(|name| own_type(c, company, name, voucher.kind))
+        .transpose()?;
+    let id = c.store.hold_voucher(
+        company,
+        &HeldVoucher {
+            id: 0,
+            hold,
+            kind: voucher.kind,
+            voucher_type_id: own.map(|own| own.id),
+            date,
+            until: None,
+            narration: voucher.narration,
+            postings: voucher.postings,
+            party_lines: Vec::new(),
+            voucher_id: None,
+            dropped: false,
+            entry: Some(entry),
+        },
+    )?;
+    done(
+        id,
+        format!(
+            "{} invoice held. It does not affect the books or the stock",
+            hold.as_str()
+        ),
+    )
+}
+
+/// Enter a held invoice as if it were given now. Returns the voucher id.
+pub(crate) fn post_held_invoice(
+    store: &mut crate::Store,
+    company: i64,
+    entry: &str,
+    date: &str,
+    number: Option<&str>,
+) -> Result<i64> {
+    let bad = || Error::Validation("The held invoice cannot be read".into());
+    let Ok(Value::Object(mut values)) = serde_json::from_str(entry) else {
+        return Err(bad());
+    };
+    values.insert("date".into(), json!(date));
+    if let Some(number) = number {
+        values.insert("number".into(), json!(number));
+    }
+    let company = Some(format!("#{company}"));
+    let mut context = Context::new(store, std::path::Path::new(""), company, values);
+    match invoice_create(&mut context)? {
+        Output::Value(value) => value["voucher"].as_i64().ok_or_else(bad),
+        _ => Err(bad()),
+    }
+}
+
 fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
     let company = c.company()?;
+    if c.optional("hold").is_some() {
+        return hold_invoice(c, company);
+    }
     super::classes::fill(c, company, "invoice create")?;
     let kind = invoice_kind(c.text("kind"));
     let party = c.ledger(company, "party")?;
@@ -1272,6 +1363,61 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
             .attach_foreign_amount(company, saved.voucher_id, rate.id, party, sign * total)?;
     }
     created(c, company, id)
+}
+
+/// Refuse a credit or debit note that takes a customer over the credit limit.
+/// `old` is what the voucher posts already.
+fn check_note_limit(
+    c: &Context<'_>,
+    company: i64,
+    kind: crate::VoucherKind,
+    postings: &[Posting],
+    old: &[Posting],
+) -> Result<()> {
+    if !matches!(
+        kind,
+        crate::VoucherKind::CreditNote | crate::VoucherKind::DebitNote
+    ) || c.flag("over-limit")
+    {
+        return Ok(());
+    }
+    let sum = |lines: &[Posting], ledger: i64| -> i128 {
+        lines
+            .iter()
+            .filter(|p| p.ledger_id == ledger)
+            .map(|p| i128::from(p.amount))
+            .sum()
+    };
+    // Only assets and liabilities, such as parties, have credit terms.
+    let kept: Vec<i64> = c
+        .store
+        .ledgers(company)?
+        .into_iter()
+        .filter(|l| {
+            matches!(
+                l.category,
+                crate::Category::Asset | crate::Category::Liability
+            )
+        })
+        .map(|l| l.id)
+        .collect();
+    for line in postings.iter().filter(|p| kept.contains(&p.ledger_id)) {
+        let ledger = line.ledger_id;
+        let added = sum(postings, ledger) - sum(old, ledger);
+        let Some(limit) = c.store.ledger_terms(company, ledger)?.credit_limit else {
+            continue;
+        };
+        let owed = c.store.ledger_facts(company, ledger, "9999-12-31")?.balance;
+        let after = i128::from(owed) + added;
+        if added > 0 && after > i128::from(limit) {
+            return Err(Error::Validation(format!(
+                "The customer would owe {}, over the credit limit of {}. Use --over-limit to allow it",
+                money(after),
+                format_amount(limit)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a sale that takes the customer over the credit limit. `before` is

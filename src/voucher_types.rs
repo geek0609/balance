@@ -66,7 +66,7 @@ pub fn base_name(kind: VoucherKind) -> &'static str {
     }
 }
 
-fn fill(text: &str, day: NaiveDate, year: &Period) -> String {
+pub(crate) fn fill(text: &str, day: NaiveDate, year: &Period) -> String {
     let (from, to) = (&year.from[..4], &year.to[..4]);
     let (long, short) = if from == to {
         (from.to_owned(), from[2..].to_owned())
@@ -182,7 +182,7 @@ impl Store {
     }
 
     /// Where the numbers of a type start again.
-    fn numbering_period(
+    pub(crate) fn numbering_period(
         &self,
         company: i64,
         voucher_type: &VoucherType,

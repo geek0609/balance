@@ -142,6 +142,13 @@ impl Store {
             let mut cells = vec![employee.details.name.as_str().into()];
             match recorded.first() {
                 Some((paid, of)) => cells.extend([(paid * 10).into(), (of * 10).into()]),
+                None if self.unpaid_leave(employee.id, month)? > 0 => {
+                    let joined =
+                        day(&employee.details.start_date)?.map_or(first, |on| on.max(first));
+                    let left = day(&employee.details.end_date)?.map_or(last, |on| on.min(last));
+                    let (paid, of) = self.days_paid(employee.id, month, (joined, left))?;
+                    cells.extend([(paid * 10).into(), (of * 10).into()]);
+                }
                 None => {
                     unsaid += 1;
                     cells.extend(["".into(), "".into()]);

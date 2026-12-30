@@ -6,6 +6,7 @@ use crate::{
         Section, TaxTotals, Transport,
     },
     reports::Period,
+    tables::{Cell, RowStyle},
     Error, Result, VoucherKind,
 };
 use serde_json::json;
@@ -90,6 +91,26 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "gst profit-loss",
+        about: "Profit and loss with a column for each GSTIN of the company",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg("detail", Choice(&["groups", "tree", "ledgers"]), "How much to show. Defaults to ledgers"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let detail = match c.text("detail") {
+                "groups" => crate::reports::Detail::Groups,
+                "tree" => crate::reports::Detail::Tree,
+                _ => crate::reports::Detail::Ledgers,
+            };
+            Ok(Output::Table(c.store.profit_by_registration_table(company, &period, detail)?))
+        },
+    },
+    Command {
         name: "gst set-registration",
         about: "Add another GSTIN of the company, or change it. Each has its own invoices, returns and payments",
         writes: true,
@@ -99,6 +120,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("address", Text, "Address its invoices show. Defaults to the company's"),
             arg("pincode", Text, "Postal code"),
             arg("type", Choice(&["Regular", "Composition"]), "Defaults to Regular"),
+            arg("invoice-prefix", Text, "Number its sales invoices apart, with this in front, such as MH/{fy}/"),
             arg("opening-igst", Amount, "IGST credit when the books were opened, out of the ledger's balance"),
             arg("opening-cgst", Amount, "The same for CGST"),
             arg("opening-sgst", Amount, "The same for SGST"),
@@ -146,15 +168,36 @@ pub(super) const COMMANDS: &[Command] = &[
                     "cdnur",
                     "amendments",
                 ]),
-                "Defaults to summary",
+                "Defaults to the totals of the sections that have entries",
             ),
+            arg("lines", Flag, "Every document line, like --show documents"),
         ],
         run: |c| {
             let company = c.company()?;
             let period = return_period(c)?;
             let r = c.store.gstr1(company, &period)?;
+            if c.flag("lines") && c.optional("show").is_some() {
+                return Err(Error::Validation("Use either --lines or --show".into()));
+            }
             Ok(Output::Table(match c.text("show") {
-                "" | "summary" => r.summary_table(),
+                "" if c.flag("lines") => r.documents_table(None),
+                "" => {
+                    let mut table = r.summary_table();
+                    let all = table.rows.len();
+                    table.rows.retain(|row| {
+                        row.style == RowStyle::Total
+                            || row.cells[1..]
+                                .iter()
+                                .any(|cell| !matches!(cell, Cell::Empty | Cell::Number(0)))
+                    });
+                    if table.rows.len() < all {
+                        table.notes.push(
+                            "Sections with nothing in them are left out. --show summary lists them all, --lines every document".into(),
+                        );
+                    }
+                    table
+                }
+                "summary" => r.summary_table(),
                 "documents" => r.documents_table(None),
                 "hsn" => r.hsn_table(),
                 "amendments" => r.amendments_table(),
@@ -382,12 +425,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 "number": number,
                 "from_credit": crate::format_amount(paid.from_credit),
                 "paid": crate::format_amount(paid.cash),
-                "message": format!(
-                    "GST for {} settled: {} from credit and {} from the bank",
-                    period.label(),
-                    crate::format_amount(paid.from_credit),
-                    crate::format_amount(paid.cash)
-                ),
+                "message": format!("GST for {} settled", period.label()),
             })))
         },
     },
@@ -969,6 +1007,7 @@ fn set_registration(c: &mut Context<'_>) -> Result<Output> {
         ("address", &mut r.address),
         ("pincode", &mut r.postal_code),
         ("type", &mut r.kind),
+        ("invoice-prefix", &mut r.invoice_prefix),
     ] {
         if let Some(text) = c.given(name) {
             text.clone_into(value);
