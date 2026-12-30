@@ -28,6 +28,7 @@ pub mod cash_flow;
 pub mod cheques;
 pub mod cli;
 pub mod company;
+pub mod company_delete;
 pub mod compliance;
 pub mod contacts;
 pub mod cost_classes;

@@ -124,6 +124,32 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "company delete",
+        about: "Delete a company with all its vouchers and masters. Make a backup first",
+        writes: true,
+        args: &[
+            arg("name", Text, "Full name of the company, to be sure of the right one").must().bare(),
+            arg("vouchers", Number, "How many vouchers it has, when it has any"),
+        ],
+        run: |c| {
+            let wanted = c.text("name").to_owned();
+            let company = c
+                .store
+                .companies()?
+                .into_iter()
+                .find(|company| company.name == wanted)
+                .ok_or_else(|| Error::Validation(format!("There is no company named exactly \"{wanted}\"")))?;
+            let vouchers = c.store.company_vouchers(company.id)?;
+            if vouchers > 0 && c.number("vouchers")? != Some(vouchers) {
+                return Err(Error::Validation(format!(
+                    "{wanted} has {vouchers} vouchers, which would be gone. Give --vouchers {vouchers} to delete it"
+                )));
+            }
+            c.store.delete_company(company.id)?;
+            done(company.id, format!("{wanted} deleted with {vouchers} vouchers"))
+        },
+    },
+    Command {
         name: "company link",
         about: "Say which other company a ledger stands for, so that combined reports can cancel it out",
         writes: true,

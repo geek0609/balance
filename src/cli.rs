@@ -5088,6 +5088,39 @@ mod tests {
             1,
             "do not add up",
         );
+
+        let folder = desk.0.with_extension("bills");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, number, total) in [
+            ("a", "SS/107", "1,180.00"),
+            ("b", "SS/108", "1,190.00"),
+            ("c", "SS/104", "1,180.00"),
+        ] {
+            rows[4].2 = number;
+            rows[17].2 = total;
+            std::fs::write(
+                folder.join(format!("{name}.pdf")),
+                crate::pdf::tests::page(&rows),
+            )
+            .unwrap();
+        }
+        let folder = folder.to_string_lossy().into_owned();
+        let list = desk.ok(&["bill", "folder", &folder]);
+        assert_eq!(list["notes"][0], "1 of 3 bills entered.", "{list}");
+        assert!(list["rows"][0]["voucher"].is_number());
+        assert!(list["rows"][1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("do not add up"));
+        assert!(list["rows"][2]["result"]
+            .as_str()
+            .unwrap()
+            .contains("entered already"));
+        assert_eq!(
+            desk.ok(&["bill", "folder", &folder])["notes"][0],
+            "0 of 3 bills entered."
+        );
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -5184,6 +5217,37 @@ mod tests {
             "country code",
         );
         desk.refused(&["message", "reminder", "Metro"], 1, "nothing to pay");
+    }
+
+    #[test]
+    fn a_company_is_deleted_and_the_other_stays() {
+        let desk = Desk::new("company-delete");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let before = run("report trial-balance --company Traders --to 2026-06-30");
+        for line in [
+            r#"company create "Try out""#,
+            r#"ledger create Bank --under "Bank Accounts" --opening 500 --company "Try out""#,
+            r#"ledger create Asha --under "Sundry Debtors" --company "Try out""#,
+            r#"ledger create Sales --under "Sales Accounts" --company "Try out""#,
+            r#"unit create Nos --company "Try out""#,
+            r#"item create Bolt --unit Nos --company "Try out""#,
+            r#"invoice create --kind sale --party Asha --number T1 --line "Bolt;qty=5;rate=20" --company "Try out""#,
+            r#"party receive Asha --bank Bank --amount 50 --bill T1=50 --company "Try out""#,
+        ] {
+            run(line);
+        }
+        desk.refused(&["company", "delete", "try out"], 1, "exactly");
+        desk.refused(&["company", "delete", "Try out"], 1, "--vouchers 3");
+        run(r#"company delete "Try out" --vouchers 3"#);
+        assert_eq!(run("company list")["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(run("report trial-balance --to 2026-06-30"), before);
+        let check = run("database check");
+        assert!(!check.to_string().contains("rong"), "{check}");
+        run("audit verify");
     }
 
     #[test]

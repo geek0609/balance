@@ -1202,6 +1202,7 @@ mod tests {
             ("database backup", json!({"to": "C:/copy.db"})),
             ("tally companies", json!({})),
             ("attachment save", json!({"attachment": 1, "folder": "C:/"})),
+            ("bill folder", json!({"folder": "C:/"})),
         ] {
             let (status, answer) = shop.run(&token, command, args);
             assert!(

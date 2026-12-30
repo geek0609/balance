@@ -6,7 +6,9 @@ use crate::{
     format_amount, format_quantity,
     gst::{Head, TaxBook},
     inventory::InvoiceKind,
-    parse_date, Error, Result, Store,
+    parse_date,
+    tables::{ColumnKind as Column, ReportTable},
+    Error, Result, Store,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -86,6 +88,17 @@ pub(super) const COMMANDS: &[Command] = &[
         ],
         run: enter,
     },
+    Command {
+        name: "bill folder",
+        about: "Enter every supplier's bill in a folder that is read without doubt, and list the others with the reason. Bills entered already are left alone, so it can run again",
+        writes: true,
+        args: &[
+            arg("folder", Text, "Folder with PDF files and pictures").must().bare(),
+            arg("create-supplier", Flag, "Create suppliers when there is no ledger with the GSTIN"),
+            arg("pictures", Flag, "Enter pictures too. Without it they are only listed, as a digit of the number or date may be read wrong"),
+        ],
+        run: folder,
+    },
 ];
 
 fn enter(c: &mut Context<'_>) -> Result<Output> {
@@ -138,6 +151,112 @@ fn enter(c: &mut Context<'_>) -> Result<Output> {
         done.insert("check".into(), warnings.clone());
     }
     Ok(Output::Value(Value::Object(done)))
+}
+
+fn folder(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let folder = c.text("folder").to_owned();
+    let failed = |e: std::io::Error| Error::Validation(format!("Cannot read {folder}: {e}"));
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&folder).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        let kind = path
+            .extension()
+            .map(|kind| kind.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if super::menus::reader_of(&kind) == Some("bill enter") {
+            files.push((path, kind));
+        }
+    }
+    files.sort();
+    let mut table = ReportTable::new(
+        "Bills of a folder",
+        &c.store.company_name(company)?,
+        &folder,
+        &[
+            ("File", Column::Text),
+            ("Supplier", Column::Text),
+            ("Bill", Column::Text),
+            ("Date", Column::Date),
+            ("Total", Column::Money),
+            ("Result", Column::Text),
+            ("Voucher", Column::Count),
+        ],
+    );
+    table.indian_digits = true;
+    let given = c.values.clone();
+    let mut entered = 0;
+    for (path, kind) in files {
+        let mut values = given.clone();
+        values.insert("file".into(), json!(path.to_string_lossy()));
+        c.values = values;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // One bill that fails takes nothing else with it.
+        c.store.conn.execute_batch("SAVEPOINT bill")?;
+        let known = study(c).map(|(_, answer)| answer);
+        let result = if kind != "pdf" && !c.flag("pictures") && known.is_ok() {
+            Err(Error::Validation(
+                "A picture. Compare it and use bill enter, or --pictures".into(),
+            ))
+        } else {
+            known
+                .as_ref()
+                .map_err(|e| Error::Validation(e.to_string()))
+                .and_then(|_| enter(c))
+        };
+        let (words, voucher) = match result {
+            Ok(Output::Value(done)) => {
+                c.store.conn.execute_batch("RELEASE bill")?;
+                entered += 1;
+                let check = done["check"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str);
+                let mut words = vec!["Entered"];
+                words.extend(check);
+                (words.join(". "), done["voucher"].as_i64())
+            }
+            Ok(_) => (String::new(), None),
+            Err(error) => {
+                c.store
+                    .conn
+                    .execute_batch("ROLLBACK TO bill; RELEASE bill")?;
+                (error.to_string(), None)
+            }
+        };
+        let known = known.unwrap_or_default();
+        let text =
+            |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or_default().to_owned();
+        let supplier = known.get("supplier");
+        let supplier = match supplier.map(|s| &s["ledger"]).and_then(Value::as_str) {
+            Some(ledger) => ledger.to_owned(),
+            None => text(supplier.map(|s| &s["name"])),
+        };
+        table.push(vec![
+            name.into(),
+            supplier.into(),
+            text(known.get("number")).into(),
+            text(known.get("date")).into(),
+            known
+                .get("total")
+                .and_then(Value::as_str)
+                .and_then(|total| super::amount(total).ok())
+                .map(i128::from)
+                .into(),
+            words.into(),
+            voucher.into(),
+        ]);
+    }
+    c.values = given;
+    table.notes.push(match table.rows.len() {
+        0 => "There is no PDF file or picture in the folder.".into(),
+        all => format!("{entered} of {all} bills entered."),
+    });
+    Ok(Output::Table(table))
 }
 
 fn plain(error: Error) -> Error {

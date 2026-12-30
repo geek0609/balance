@@ -17,7 +17,8 @@ pub(super) struct Call {
 /// that has the books.
 pub(super) fn allowed(command: &Command) -> Outcome<()> {
     let group = command.name.split(' ').next().unwrap_or_default();
-    if matches!(group, "database" | "tally" | "serve" | "mcp") || command.name == "attachment save"
+    if matches!(group, "database" | "tally" | "serve" | "mcp")
+        || matches!(command.name, "attachment save" | "bill folder")
     {
         return Err(Failure {
             message: format!(
@@ -77,7 +78,8 @@ impl Call {
         if remote {
             allowed(command)?;
             for spec in command.args.iter().filter(|a| a.kind == Kind::File) {
-                if args.remove(spec.name).is_some() {
+                // Underscores are read as hyphens later.
+                if args.keys().any(|name| name.replace('_', "-") == spec.name) {
                     return Err(usage(format!("Send the file of \"{}\" along", spec.name)));
                 }
                 if let Some(path) = files.get(spec.name) {
