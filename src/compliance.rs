@@ -115,6 +115,28 @@ impl Store {
                 };
                 let figures = self.gstr3b(company, &whole)?;
                 let cash = figures.payment().cash.total() + figures.reverse.tax.total();
+                // A bill entered or changed after the payment leaves more to pay.
+                let went: i64 = match self.gst_payment(company, &whole)? {
+                    Some((voucher, _)) => self.conn.read_row(
+                        "SELECT COALESCE(-SUM(p.amount), 0) FROM postings p JOIN ledgers l ON l.id = p.ledger_id
+                         WHERE p.voucher_id = ?1 AND p.amount < 0
+                         AND l.id IN (SELECT value FROM json_each(?2))",
+                        params![voucher, serde_json::json!(self.ledgers_under(company, &["Bank Accounts", "Cash-in-Hand", "Bank OD A/c", "Bank OCC A/c"])?).to_string()],
+                        |r| r.get(0),
+                    )?,
+                    None => cash,
+                };
+                if paid.is_some() && cash - went > 100 {
+                    duties.push(Duty {
+                        due,
+                        what: "Pay the rest of the GST: the month changed after it was paid".into(),
+                        period: label.clone(),
+                        amount: Some(cash - went),
+                        paid: None,
+                        interest: gst_interest(cash - went, due, as_of),
+                        state: "",
+                    });
+                }
                 duties.push(Duty {
                     due,
                     what: "File GSTR-3B and pay GST".into(),

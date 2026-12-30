@@ -202,7 +202,12 @@ impl Store {
             let late: Vec<i128> = bills
                 .iter()
                 .filter(|bill| !bill.on_account && (bill.amount > 0) == sale)
-                .filter(|bill| bill.due_date.as_ref().is_some_and(|due| *due < as_of))
+                .filter(|bill| {
+                    bill.due_date
+                        .as_ref()
+                        .or(bill.date.as_ref())
+                        .is_some_and(|due| *due < as_of)
+                })
                 .map(|bill| bill.amount.abs())
                 .collect();
             list.add(

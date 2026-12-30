@@ -11,6 +11,7 @@ use crate::{
     tables::{Cell, ColumnKind::*, ReportTable, RowStyle},
     Error, Result, Store,
 };
+use rusqlite::OptionalExtension as _;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1576,6 +1577,28 @@ impl Store {
     }
 
     /// Documents that need attention before a return is filed.
+    /// The state in the address a document is billed to.
+    fn party_state(&self, company: i64, voucher: i64) -> Result<Option<&'static str>> {
+        let region = match self.voucher_address(voucher, "bill")? {
+            Some(billed) => billed.region,
+            None => {
+                let party: Option<i64> = self
+                    .conn
+                    .read_row(
+                        "SELECT party_ledger_id FROM invoices WHERE voucher_id = ?1",
+                        [voucher],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match party {
+                    Some(party) => self.ledger_profile(company, party)?.region,
+                    None => return Ok(None),
+                }
+            }
+        };
+        Ok(state_code(&region))
+    }
+
     pub fn gst_problems_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
         let mut table = ReportTable::new(
             "GST checks",
@@ -1648,6 +1671,15 @@ impl Store {
                             s.original_date
                         ));
                     }
+                }
+            }
+            // The first two digits of a GSTIN are the state.
+            if let Some(state) = self.party_state(company, s.voucher)? {
+                if valid_gstin(&s.gstin) && !s.gstin.starts_with(state) && !s.sez() {
+                    problems.push(format!(
+                        "GSTIN {} is of another state than the party",
+                        s.gstin
+                    ));
                 }
             }
             if s.pos.is_empty() {
@@ -1729,6 +1761,18 @@ impl Store {
                     Some(voucher),
                 );
             }
+        }
+        let figures = self.gstr3b(company, period)?;
+        let all = i128::from(figures.taxed.taxable + figures.zero_rated.taxable + figures.untaxed);
+        let untaxed = i128::from(figures.untaxed);
+        let credit = figures.credit.total() - figures.blocked.total();
+        let given = figures.changes.rules.total() != 0;
+        if untaxed > 0 && credit > 0 && !given && all > 0 {
+            table.notes.push(format!(
+                "Exempt sales are {}% of the turnover. Credit on purchases used for both has to be given back in that share under rules 42 and 43: gst reverse-credit --why rules. On all the credit it would be {}.",
+                crate::gst::format_percent(i64::try_from(untaxed * 100_000 / all).unwrap_or(0)),
+                crate::format_amount(i64::try_from(i128::from(credit) * untaxed / all).unwrap_or(0))
+            ));
         }
         table.notes.push(if table.rows.is_empty() {
             "Nothing needs attention.".into()

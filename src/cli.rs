@@ -5579,6 +5579,126 @@ mod tests {
     }
 
     #[test]
+    fn vouchers_follow_their_kind_and_mark_bills() {
+        let desk = Desk::new("kinds");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        desk.refused(
+            &[
+                "voucher",
+                "post",
+                "--type",
+                "contra",
+                "--debit",
+                "Bank=1",
+                "--credit",
+                "Capital=1",
+            ],
+            1,
+            "Capital is neither",
+        );
+        desk.refused(
+            &[
+                "voucher",
+                "post",
+                "--type",
+                "payment",
+                "--debit",
+                "Rent=1",
+                "--credit",
+                "Capital=1",
+            ],
+            1,
+            "needs a cash or bank",
+        );
+        run(
+            r#"voucher post --type journal --date 2026-05-01 --debit Asha=900 --credit Sales=900 --bill "Asha; name=OLD-1; kind=new; due=2026-05-10""#,
+        );
+        run(
+            r#"voucher post --type receipt --date 2026-05-02 --debit Bank=400 --credit Asha=400 --bill "Asha; name=old-1""#,
+        );
+        let open = run("report outstanding --as-of 2026-05-31").to_string();
+        assert!(
+            open.contains("OLD-1") && open.contains("500.00") && open.contains("2026-05-10"),
+            "{open}"
+        );
+        desk.refused(
+            &[
+                "voucher",
+                "post",
+                "--type",
+                "journal",
+                "--debit",
+                "Rent=5",
+                "--credit",
+                "Asha=5",
+                "--bill",
+                "Asha; name=NONE",
+            ],
+            1,
+            "no open bill NONE",
+        );
+
+        run(r#"ledger create Lender --under "Unsecured Loans""#);
+        run("ledger terms Lender --interest-rate 12");
+        run("voucher post --type receipt --date 2026-05-01 --debit Bank=36500 --credit Lender=36500");
+        run("voucher post --type payment --date 2026-05-11 --debit Lender=6500 --credit Bank=6500");
+        // Ten days on 36500 and twenty one on 30000 at 12 percent.
+        let interest = run("report balance-interest Lender --from 2026-05-01 --to 2026-05-31");
+        assert_eq!(interest["rows"][2]["interest"], "-327.12", "{interest}");
+        run("interest post Lender --to-ledger Rent --from 2026-05-01 --to 2026-05-31");
+
+        run("note create --kind sale --party Asha --number D1 --date 2026-05-03 --line Bolt;qty=2;rate=50");
+        run("note create --kind sale --party Asha --number D2 --date 2026-05-04 --line Bolt;qty=3;rate=50");
+        let both = run("note invoice D1 --also D2 --date 2026-05-05 --ledger Sales --no-gst");
+        assert_eq!(both["total"], "250.00", "{both}");
+        run("order create --kind sale --party Asha --number S1 --date 2026-05-05 --line Bolt;qty=2;rate=50;discount=10%");
+        assert_eq!(
+            run("order invoice S1 --date 2026-05-06 --ledger Sales --no-gst")["total"],
+            "90.00"
+        );
+        run(r#"ledger create Cash --under "Cash-in-Hand""#);
+        let paid = run(
+            r#"voucher post --type payment --date 2026-05-07 --debit Rent=20000 --credit Cash=20000"#,
+        );
+        assert!(paid["check"].to_string().contains("paid in cash"), "{paid}");
+    }
+
+    #[test]
+    fn a_month_changed_after_payment_is_noticed() {
+        let desk = Desk::new("late");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"company create Kaveri --gstin 29AAGCB7383J1Z4 --ledgers"#,
+            r#"ledger create Asha --under "Sundry Debtors" --state Karnataka"#,
+            r#"ledger create Bank --under "Bank Accounts" --opening 100000 --opening-date 2026-04-01"#,
+            "unit create Nos",
+            "item create Bolt --unit Nos --hsn 7318 --opening-qty 100 --opening-value 1000",
+            "gst set-rate --item Bolt --hsn 7318 --gst-rate 18 --from 2026-04-01",
+            "invoice create --kind sale --party Asha --date 2026-05-05 --line Bolt;qty=1;rate=1000",
+            "gst pay --month 2026-05 --bank Bank --challan 1 --date 2026-06-18",
+        ] {
+            run(line);
+        }
+        let due = || run("report due-dates --from 2026-05-01 --to 2026-06-30").to_string();
+        assert!(!due().contains("changed after it was paid"), "{}", due());
+        run(
+            "invoice create --kind sale --party Asha --date 2026-05-28 --line Bolt;qty=1;rate=2000",
+        );
+        assert!(
+            due().contains("changed after it was paid") && due().contains("360.00"),
+            "{}",
+            due()
+        );
+    }
+
+    #[test]
     fn payments_without_tax_go_on_the_statements() {
         let desk = Desk::new("untaxed");
         desk.traders();

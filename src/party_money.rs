@@ -110,6 +110,18 @@ impl Store {
         Ok(bills)
     }
 
+    pub fn add_bill_references(
+        &mut self,
+        company: i64,
+        voucher: i64,
+        bills: &[BillReference],
+    ) -> Result<()> {
+        for bill in bills {
+            add_bill_reference(&self.conn, company, voucher, bill)?;
+        }
+        Ok(())
+    }
+
     /// Save one receipt or payment. Returns the voucher.
     pub fn post_party_money(&mut self, company: i64, money: &PartyReceipt) -> Result<i64> {
         if money.on_account < 0 {

@@ -230,6 +230,7 @@ fn source(command: &str, arg: &str) -> Source {
         ("employee", _) => Source::Employee,
         ("pay" | "pay-head", _) => Source::PayHead,
         ("list", _) => Source::PriceList,
+        ("bill", "voucher") => Source::Ledger,
         ("invoice" | "bill", _) => Source::Invoice,
         ("order", _) => Source::Order,
         ("quotation", _) => Source::Quotation,
@@ -408,7 +409,9 @@ mod tests {
                     Input::Name(source) | Input::Pairs(source, _) => *source,
                     Input::Rows(source, keys) => {
                         assert!(
-                            keys.contains(&"qty") || keys.contains(&"percent"),
+                            ["qty", "percent", "amount"]
+                                .iter()
+                                .any(|key| keys.contains(key)),
                             "{} {}",
                             form.name,
                             field.name

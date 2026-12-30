@@ -148,6 +148,125 @@ impl Store {
         Ok((found, without))
     }
 
+    /// Interest on what a ledger such as a loan owed from day to day, with
+    /// interest added to the balance at each month's end when it is compounded.
+    /// Positive interest is owed to the company.
+    pub fn balance_interest(
+        &self,
+        company: i64,
+        ledger: i64,
+        period: &Period,
+        rate: Option<i64>,
+        compound: bool,
+    ) -> Result<(ReportTable, i64)> {
+        let name = self
+            .ledgers(company)?
+            .into_iter()
+            .find(|one| one.id == ledger)
+            .map(|one| one.name)
+            .unwrap_or_default();
+        let Some(rate) = rate
+            .or(self.ledger_details(company, ledger)?.interest_rate)
+            .filter(|rate| *rate > 0)
+        else {
+            return Err(Error::Validation(format!(
+                "{name} has no interest rate. Give --rate, or set one with ledger terms --interest-rate"
+            )));
+        };
+        let (first, last) = (parse_date(&period.from)?, parse_date(&period.to)?);
+        let mut balance: i64 = self.conn.read_row(
+            "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+             WHERE v.company_id = ?1 AND p.ledger_id = ?2 AND v.date < ?3",
+            params![company, ledger, period.from],
+            |r| r.get(0),
+        )?;
+        let mut moves: BTreeMap<chrono::NaiveDate, i64> = BTreeMap::new();
+        for (date, amount) in rows(
+            &self.conn,
+            "SELECT v.date, SUM(p.amount) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+             WHERE v.company_id = ?1 AND p.ledger_id = ?2 AND v.date BETWEEN ?3 AND ?4 GROUP BY v.date",
+            params![company, ledger, period.from, period.to],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )? {
+            moves.insert(parse_date(&date)?, amount);
+        }
+        let mut table = ReportTable::new(
+            "Interest on a balance",
+            &self.company_name(company)?,
+            &format!("{name}, {}", period.label()),
+            &[
+                ("From", Column::Date),
+                ("To", Column::Date),
+                ("Days", Column::Count),
+                ("Balance", Column::Money),
+                ("Interest", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        // Paise times thousandths of a percent times days, divided at the end.
+        let (mut total, mut month) = (0_i128, 0_i128);
+        let bottom = 100_000_i128 * 365;
+        let round = |top: i128| (top.abs() + bottom / 2) / bottom * top.signum();
+        let (mut from, mut posted) = (first, 0_i128);
+        let mut day = first;
+        while day <= last {
+            if let Some(amount) = moves.get(&day) {
+                balance += amount;
+            }
+            let next = day + chrono::Days::new(1);
+            use chrono::Datelike as _;
+            let ends = next.day() == 1;
+            let changes = moves.get(&next).is_some_and(|amount| *amount != 0);
+            if next > last || changes || (compound && ends) {
+                let days = (next - from).num_days();
+                let whole = i128::from(balance) + if compound { posted } else { 0 };
+                let top = whole * i128::from(rate) * i128::from(days);
+                total += if compound { 0 } else { top };
+                month += top;
+                if whole != 0 {
+                    table.push(vec![
+                        from.to_string().into(),
+                        day.to_string().into(),
+                        days.into(),
+                        whole.into(),
+                        round(top).into(),
+                    ]);
+                }
+                if compound && (ends || next > last) {
+                    posted += round(month);
+                    month = 0;
+                }
+                from = next;
+            }
+            day = next;
+        }
+        let interest = if compound { posted } else { round(total) };
+        table.push_styled(
+            vec![
+                "Total".into(),
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                interest.into(),
+            ],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        table.notes.push(format!(
+            "{}% a year of 365 days{}. Negative interest is owed by the company.",
+            crate::gst::format_percent(rate),
+            if compound {
+                ", added to the balance at the end of each month"
+            } else {
+                ""
+            }
+        ));
+        let interest = i64::try_from(interest)
+            .map_err(|_| Error::Validation("The interest is too large".into()))?;
+        Ok((table, interest))
+    }
+
     /// Charge the interest on overdue bills, one journal for each party. It
     /// runs on from there the next time.
     pub fn charge_interest(

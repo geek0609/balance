@@ -28,7 +28,9 @@ const NUMBER: Arg = arg("number", Text, "Defaults to the next one");
 const REASON: Arg = arg("reason", Text, "Reason").must();
 const SIDE: Arg = arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must();
 const PARTY: Arg = arg("party", Name, "Customer or supplier ledger").must();
-const LINE: Arg = arg("line", Fields, "Item; qty=10; rate=50").must().many();
+const LINE: Arg = arg("line", Fields, "Item; qty=10; rate=50; discount=5%")
+    .must()
+    .many();
 const ORDER: Arg = arg("order", Name, "Order number or id").must().bare();
 const QUOTE: Arg = arg("quotation", Name, "Quotation number or id")
     .must()
@@ -344,6 +346,40 @@ pub(super) const COMMANDS: &[Command] = &[
             let company = c.company()?;
             let note = find_note(c, company)?;
             let mut draft = invoice_draft(c, company, note.kind, note.party_ledger_id)?;
+            let also: Vec<String> = c.optional("also").unwrap_or_default().split(',').map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect();
+            if !also.is_empty() {
+                if !draft.lines.is_empty() {
+                    return Err(Error::Validation("Several notes are invoiced in full. Leave out --line".into()));
+                }
+                let mut sources = Vec::new();
+                let mut notes = vec![note.id];
+                for name in &also {
+                    let id = note_named(c, company, name)?.id;
+                    if !notes.contains(&id) {
+                        notes.push(id);
+                    }
+                }
+                for id in notes {
+                    for l in c.store.stock_note_lines(company, id)?.iter().filter(|l| l.unbilled() > 0) {
+                        let mut line = super::trade::plain_line(l.values.item_id, l.values.location_id, l.unbilled(), l.values.unit_price);
+                        line.batch_id = l.values.batch_id;
+                        draft.lines.push(line);
+                        sources.push(l.id);
+                    }
+                }
+                let choices = gst_choices(c, company, note.party_ledger_id)?;
+                check_limit(c, company, &draft, choices.as_ref(), 0)?;
+                let id = match choices {
+                    Some(choices) => {
+                        let taxed = c.store.apply_gst(company, &draft, &choices)?;
+                        let id = c.store.invoice_stock_notes(company, &sources, &taxed.draft)?;
+                        c.store.record_gst(company, id, &taxed)?;
+                        id
+                    }
+                    None => c.store.invoice_stock_notes(company, &sources, &draft)?,
+                };
+                return created(c, company, id);
+            }
             if draft.lines.is_empty() {
                 draft.lines = c
                     .store
@@ -502,7 +538,13 @@ pub(super) const COMMANDS: &[Command] = &[
                 narration: c.text("narration").to_owned(),
             };
             let id = c.store.post_party_advance(company, &draft)?;
-            done(id, format!("Advance {} recorded", draft.reference))
+            done(
+                id,
+                format!(
+                    "Advance {} recorded. Use it with advance apply {id} --invoice NUMBER",
+                    draft.reference
+                ),
+            )
         },
     },
     Command {
@@ -551,8 +593,17 @@ const ORDER_INVOICE: &[Arg] = &{
     args
 };
 const NOTE_INVOICE: &[Arg] = &{
-    let mut args = INVOICE_ARGS;
-    args[0] = NOTE;
+    let mut args = [NOTE; 25];
+    let mut index = 1;
+    while index < 24 {
+        args[index] = INVOICE_ARGS[index];
+        index += 1;
+    }
+    args[24] = arg(
+        "also",
+        Text,
+        "Other notes of the same party for this invoice, separated by commas",
+    );
     args
 };
 
@@ -657,9 +708,13 @@ fn find_quote(c: &Context<'_>, company: i64) -> Result<i64> {
 }
 
 fn find_note(c: &Context<'_>, company: i64) -> Result<crate::stock_notes::StockNote> {
+    note_named(c, company, c.text("note"))
+}
+
+fn note_named(c: &Context<'_>, company: i64, name: &str) -> Result<crate::stock_notes::StockNote> {
     let mut notes = c.store.stock_notes(company, None)?;
     let list: Vec<_> = notes.iter().map(|n| (n.id, n.reference.clone())).collect();
-    let id = by_number("note", c.text("note"), &list)?;
+    let id = by_number("note", name, &list)?;
     let at = notes.iter().position(|n| n.id == id).unwrap_or(0);
     Ok(notes.swap_remove(at))
 }
@@ -671,7 +726,7 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
         .list("line")
         .iter()
         .map(|value| {
-            let map = fields(value, "item", &["qty", "rate"])?;
+            let map = fields(value, "item", &["qty", "rate", "discount"])?;
             let need = |key: &str| {
                 field(&map, key)
                     .ok_or_else(|| Error::Validation(format!("A line needs {key}: {value}")))
@@ -682,7 +737,20 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
                 item_id: item,
                 quantity,
                 unit_price: match field(&map, "rate") {
-                    Some(rate) => amount(rate)?,
+                    // An order keeps the price after the discount.
+                    Some(rate) => match field(&map, "discount") {
+                        None => amount(rate)?,
+                        Some(text) => {
+                            let share = crate::gst::parse_percent(text.trim_end_matches('%'))?;
+                            if !(0..=100_000).contains(&share) {
+                                return Err(Error::Validation(
+                                    "A discount is between 0 and 100%".into(),
+                                ));
+                            }
+                            let left = i128::from(amount(rate)?) * i128::from(100_000 - share);
+                            i64::try_from((left + 50_000) / 100_000).unwrap_or(i64::MAX)
+                        }
+                    },
                     None => c
                         .store
                         .sale_price(

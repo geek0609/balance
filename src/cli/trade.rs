@@ -164,6 +164,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("payee", Text, "Name on the cheque. Defaults to the other ledger"),
             arg("class", Name, "Voucher class that fills in what is left out"),
             arg("centre-class", Name, "Share its income and expense out by this cost centre class"),
+            arg("bill", Fields, "Party; name=INV-5; amount=500; kind=new; due=2026-05-31. Without a kind it settles an open bill. new starts one and advance is money ahead of one").many(),
         ],
         run: voucher_post,
     },
@@ -420,6 +421,8 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
         .optional("centre-class")
         .map(|name| super::office::cost_class(c, company, name))
         .transpose()?;
+    check_kind(c, company, kind, &postings)?;
+    let bills = bill_lines(c, company, &postings, &date)?;
     let number = typed_number(c, company, kind, own.as_ref(), &date)?;
     let narration = c.text("narration").to_owned();
     let party_lines = party_lines(c, company, &postings)?;
@@ -434,6 +437,7 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
             party_lines: &party_lines,
         },
     )?;
+    c.store.add_bill_references(company, id, &bills)?;
     let label = match &own {
         Some(own) => {
             c.store.set_voucher_type(company, id, own.id)?;
@@ -466,6 +470,162 @@ fn voucher_post(c: &mut Context<'_>) -> Result<Output> {
     })))
 }
 
+/// A contra moves money between cash and banks, and a payment or receipt needs one of them.
+fn check_kind(
+    c: &Context<'_>,
+    company: i64,
+    kind: crate::VoucherKind,
+    postings: &[Posting],
+) -> Result<()> {
+    use crate::VoucherKind::{Payment, Receipt, Transfer};
+    if !matches!(kind, Payment | Receipt | Transfer) {
+        return Ok(());
+    }
+    let money = c.store.ledgers_under(company, MONEY)?;
+    let other = postings.iter().find(|p| !money.contains(&p.ledger_id));
+    let moves = |out: bool| {
+        postings
+            .iter()
+            .any(|p| money.contains(&p.ledger_id) && (p.amount < 0) == out)
+    };
+    let wrong = match kind {
+        Transfer => match other {
+            Some(other) => {
+                let name = c
+                    .store
+                    .ledgers(company)?
+                    .into_iter()
+                    .find(|l| l.id == other.ledger_id)
+                    .map(|l| l.name)
+                    .unwrap_or_default();
+                format!("A contra has only cash and bank ledgers, and {name} is neither. Use a payment, receipt or journal")
+            }
+            None => return Ok(()),
+        },
+        Payment if !moves(true) => {
+            "A payment needs a cash or bank ledger on the credit side. Use a journal for the rest"
+                .into()
+        }
+        Receipt if !moves(false) => {
+            "A receipt needs a cash or bank ledger on the debit side. Use a journal for the rest"
+                .into()
+        }
+        _ => return Ok(()),
+    };
+    Err(Error::Validation(wrong))
+}
+
+const MONEY: &[&str] = &[
+    "Bank Accounts",
+    "Cash-in-Hand",
+    "Bank OD A/c",
+    "Bank OCC A/c",
+];
+
+/// What a voucher does to the bills of its parties.
+fn bill_lines(
+    c: &Context<'_>,
+    company: i64,
+    postings: &[Posting],
+    date: &str,
+) -> Result<Vec<crate::details::BillReference>> {
+    let mut found: Vec<crate::details::BillReference> = Vec::new();
+    for line in c.list("bill") {
+        let map = fields(line, "ledger", &["name", "amount", "kind", "due"])?;
+        let need = |key: &str| {
+            field(&map, key).ok_or_else(|| Error::Validation(format!("A bill needs {key}: {line}")))
+        };
+        let (ledger_name, name) = (need("ledger")?, need("name")?.trim().to_owned());
+        let ledger = c.ledger_named(company, ledger_name)?;
+        let whole: i64 = postings
+            .iter()
+            .filter(|p| p.ledger_id == ledger)
+            .map(|p| p.amount)
+            .sum();
+        if whole == 0 {
+            return Err(Error::Validation(format!(
+                "The voucher has no amount for {ledger_name}"
+            )));
+        }
+        let used: i64 = found
+            .iter()
+            .filter(|b| b.ledger_id == ledger)
+            .map(|b| b.amount.abs())
+            .sum();
+        let left = whole.abs() - used;
+        let value = field(&map, "amount")
+            .map(amount)
+            .transpose()?
+            .unwrap_or(left);
+        if value <= 0 || value > left {
+            return Err(Error::Validation(format!(
+                "The bills of {ledger_name} come to more than its {}",
+                format_amount(whole.abs())
+            )));
+        }
+        // What lowers a receivable is a credit, and what lowers a payable a debit.
+        let side = if whole < 0 {
+            InvoiceKind::Sale
+        } else {
+            InvoiceKind::Purchase
+        };
+        let open = c.store.party_bills(company, ledger, side, date)?;
+        let bill = open
+            .iter()
+            .find(|bill| bill.number.trim().eq_ignore_ascii_case(&name));
+        let kind = match (field(&map, "kind").map(str::to_lowercase).as_deref(), bill) {
+            (Some("new"), _) => "New Ref",
+            (Some("advance"), _) => "Advance",
+            (None | Some("against"), Some(bill)) => {
+                if matches!(bill.source, crate::party_money::BillSource::Invoice(_)) {
+                    return Err(Error::Validation(format!(
+                        "{name} is an invoice. Settle it with party receive, party pay or party write-off, whose --bank may be any ledger"
+                    )));
+                }
+                if i128::from(value) > bill.outstanding {
+                    return Err(Error::Validation(format!(
+                        "Only {} of {name} is open",
+                        money(bill.outstanding)
+                    )));
+                }
+                "Agst Ref"
+            }
+            (None | Some("against"), None) => {
+                let names: Vec<&str> = open
+                    .iter()
+                    .map(|bill| bill.number.as_str())
+                    .take(10)
+                    .collect();
+                return Err(Error::Validation(format!(
+                    "{ledger_name} has no open bill {name}. {} For a new one add kind=new",
+                    if names.is_empty() {
+                        "None is open.".into()
+                    } else {
+                        format!("Open: {}.", names.join(", "))
+                    }
+                )));
+            }
+            _ => {
+                return Err(Error::Validation(
+                    "A bill is against, new or advance".into(),
+                ))
+            }
+        };
+        let due = field(&map, "due")
+            .map(|due| crate::parse_date(due).map(|day| day.to_string()))
+            .transpose()?;
+        found.push(crate::details::BillReference {
+            ledger_id: ledger,
+            kind: kind.into(),
+            name,
+            amount: value * whole.signum(),
+            bill_date: (kind != "Agst Ref").then(|| date.to_owned()),
+            due_date: due,
+        });
+    }
+    Ok(found)
+}
+
 fn find_voucher(c: &Context<'_>, company: i64) -> Result<crate::Voucher> {
     let id = voucher_id(c)?;
     c.store
@@ -483,6 +643,9 @@ fn voucher_update(c: &mut Context<'_>) -> Result<Output> {
     if lines.is_empty() {
         lines = old.postings;
         marks = old.party_lines;
+    }
+    if c.optional("type").is_some() || !c.list("debit").is_empty() || !c.list("credit").is_empty() {
+        check_kind(c, company, kind, &lines)?;
     }
     let reference = c.given("number").unwrap_or(&old.reference).to_owned();
     let narration = c.given("narration").unwrap_or(&old.narration).to_owned();

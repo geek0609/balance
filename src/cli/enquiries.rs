@@ -134,6 +134,57 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| Ok(Output::Table(c.store.check_books()?)),
     },
     Command {
+        name: "report balance-interest",
+        about: "Interest on the daily balance of a loan, deposit or party",
+        writes: false,
+        args: &[
+            arg("ledger", Name, "Ledger").must().bare(),
+            FROM,
+            TO,
+            arg("rate", Text, "Percent a year. Defaults to the rate of the ledger"),
+            arg("compound", Flag, "Add the interest to the balance at each month's end"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(balance_interest(c, company)?.0))
+        },
+    },
+    Command {
+        name: "interest post",
+        about: "Post the interest of report balance-interest as a journal on the last day",
+        writes: true,
+        args: &[
+            arg("ledger", Name, "Ledger").must().bare(),
+            arg("to-ledger", Name, "Interest expense or income ledger").must(),
+            FROM,
+            TO,
+            arg("rate", Text, "Percent a year. Defaults to the rate of the ledger"),
+            arg("compound", Flag, "Add the interest to the balance at each month's end"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let interest = balance_interest(c, company)?.1;
+            if interest == 0 {
+                return Err(Error::Validation("There is no interest to post".into()));
+            }
+            let number = c.store.next_voucher_number(company, crate::VoucherKind::Journal, &period.to)?;
+            let postings = [
+                crate::Posting { ledger_id: c.ledger(company, "ledger")?, amount: interest },
+                crate::Posting { ledger_id: c.ledger(company, "to-ledger")?, amount: -interest },
+            ];
+            let id = c.store.post_voucher_with_reference(
+                company,
+                crate::VoucherKind::Journal,
+                &number,
+                &period.to,
+                &format!("Interest from {} to {}", period.from, period.to),
+                &postings,
+            )?;
+            done(id, format!("Interest of {} posted in journal {number}", crate::format_amount(interest.abs())))
+        },
+    },
+    Command {
         name: "interest charge",
         about: "Post interest on overdue bills, one journal for each party. The next time it runs on from there. See report interest",
         writes: true,
@@ -345,4 +396,15 @@ pub(super) fn centre_detail(c: &mut Context<'_>, by_month: bool) -> Result<Outpu
     Ok(Output::Table(
         c.store.centre_detail(company, &period, centre, by_month)?,
     ))
+}
+
+fn balance_interest(c: &Context<'_>, company: i64) -> Result<(crate::tables::ReportTable, i64)> {
+    let ledger = c.ledger(company, "ledger")?;
+    let period = c.period(company)?;
+    let rate = c
+        .optional("rate")
+        .map(crate::gst::parse_percent)
+        .transpose()?;
+    c.store
+        .balance_interest(company, ledger, &period, rate, c.flag("compound"))
 }

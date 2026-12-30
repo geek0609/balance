@@ -357,7 +357,30 @@ fn section(c: &Context<'_>, company: i64, name: &str) -> Result<Section> {
         ));
     }
     let names: Vec<_> = all.iter().map(|s| (s.id, s.name.clone())).collect();
-    let id = pick("section", name, &names)?;
+    // 194I, 194-I and Sec 194I are the same section.
+    let plain = |text: &str| {
+        text.to_lowercase()
+            .replace("section", "")
+            .replace("sec", "")
+            .replace(|c: char| !c.is_alphanumeric(), "")
+    };
+    let wanted = plain(name);
+    let close: Vec<_> = names
+        .iter()
+        .filter(|one| {
+            plain(&one.1) == wanted || one.1.split_whitespace().any(|word| plain(word) == wanted)
+        })
+        .collect();
+    let id = match close[..] {
+        [only] => only.0,
+        _ => pick("section", name, &names).map_err(|_| {
+            let all: Vec<&str> = names.iter().map(|one| one.1.as_str()).collect();
+            Error::Validation(format!(
+                "There is no section {name}. There are {}",
+                all.join(", ")
+            ))
+        })?,
+    };
     let index = all.iter().position(|s| s.id == id).unwrap_or(0);
     Ok(all.swap_remove(index))
 }

@@ -330,6 +330,41 @@ impl Store {
         Ok(found)
     }
 
+    /// Cash above what income tax accepts.
+    fn cash_cautions(&self, company: i64, voucher: i64, found: &mut Vec<String>) -> Result<()> {
+        let cash = self.ledgers_under(company, &["Cash-in-Hand"])?;
+        let owed = self.ledgers_under(company, &["Sundry Creditors"])?;
+        let lines: Vec<(i64, i64, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT p.ledger_id, p.amount, l.category FROM postings p JOIN ledgers l ON l.id = p.ledger_id WHERE p.voucher_id = ?1",
+            )?
+            .query_map([voucher], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let moved: i64 = lines
+            .iter()
+            .filter(|line| cash.contains(&line.0))
+            .map(|line| line.1)
+            .sum();
+        let spent = lines
+            .iter()
+            .any(|line| line.1 > 0 && (line.2 == "Expense" || owed.contains(&line.0)));
+        if moved < -1_000_000 && spent {
+            found.push(format!(
+                "{} paid in cash. Above 10,000 a day to one person, income tax may not allow the expense",
+                money_text(-moved)
+            ));
+        }
+        let earned = self.ledgers_under(company, &["Sundry Debtors", "Sales Accounts"])?;
+        if moved >= 20_000_000 && lines.iter().any(|line| earned.contains(&line.0)) {
+            found.push(format!(
+                "{} received in cash. Income tax forbids 2,00,000 or more from one person in a day or for one sale",
+                money_text(moved)
+            ));
+        }
+        Ok(())
+    }
+
     fn voucher_cautions(
         &self,
         company: i64,
@@ -351,6 +386,7 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        self.cash_cautions(company, voucher, found)?;
         for (ledger, name, amount, date, balance, limit) in lines {
             if money.contains(&ledger) && amount < 0 && balance < 0 {
                 found.push(format!(

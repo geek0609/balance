@@ -1051,17 +1051,23 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "ledger terms",
-        about: "Set the credit period and limit of a customer or supplier",
+        about: "Set the credit period, credit limit, price list and interest rate of a customer, supplier or loan",
         writes: true,
         args: &[
             arg("ledger", Name, "Ledger").must().bare(),
             arg("credit-days", Number, "Credit period in days"),
             arg("credit-limit", Amount, "Highest amount outstanding"),
             arg("price-list", Text, "Price list for this party, or none"),
+            arg("interest-rate", Text, "Percent a year on overdue bills or a loan. 0 for none"),
         ],
         run: |c| {
             let company = c.company()?;
             let ledger = c.ledger(company, "ledger")?;
+            if let Some(rate) = c.optional("interest-rate").map(crate::gst::parse_percent).transpose()? {
+                let mut details = c.store.ledger_details(company, ledger)?;
+                details.interest_rate = Some(rate).filter(|rate| *rate > 0);
+                c.store.save_ledger_details(company, ledger, &details)?;
+            }
             let before = c.store.ledger_terms(company, ledger)?;
             let terms = LedgerTerms {
                 credit_days: match c.number("credit-days")? {
