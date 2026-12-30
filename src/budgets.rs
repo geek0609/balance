@@ -174,6 +174,8 @@ pub(crate) struct Planned {
     pub name: String,
     pub ledgers: HashMap<i64, i128>,
     pub groups: HashMap<i64, i128>,
+    /// What is allocated to the cost centre of the budget, when it has one.
+    pub allocated: Option<HashMap<i64, i128>>,
 }
 
 const VERSIONS: &str =
@@ -219,7 +221,10 @@ fn actual_amounts(
     let whole_company = "SELECT p.ledger_id, v.date, p.amount
         FROM postings p JOIN vouchers v ON v.id = p.voucher_id
         JOIN ledgers l ON l.id = p.ledger_id AND l.company_id = v.company_id
-        WHERE v.company_id = ?1 AND l.category IN ('Income','Expense')";
+        WHERE v.company_id = ?1 AND l.category IN ('Income','Expense')
+          AND NOT (v.date = ?2 AND EXISTS(
+                    SELECT 1 FROM postings o JOIN company_controls c ON c.opening_difference_ledger_id = o.ledger_id
+                    WHERE o.voucher_id = v.id AND c.company_id = v.company_id))";
     let centre_only = "WITH RECURSIVE scoped(id) AS (
             SELECT ?2 AS id
             UNION
@@ -245,7 +250,7 @@ fn actual_amounts(
         }
         stmt.query(params![company, centre, scope.include_children])?
     } else {
-        stmt.query([company])?
+        stmt.query(params![company, from.to_string()])?
     };
     let mut amounts = HashMap::<i64, i128>::new();
     while let Some(row) = rows.next()? {
@@ -426,7 +431,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// What a budget plans for a period within it, for the whole company.
+    /// What a budget plans for a period within it.
     pub(crate) fn planned_amounts(
         &self,
         company: i64,
@@ -438,12 +443,6 @@ impl Store {
             .into_iter()
             .find(|found| found.id == version)
             .ok_or_else(|| Error::Validation("Budget version not found in this company".into()))?;
-        if version.centre_id.is_some() {
-            return Err(Error::Validation(format!(
-                "Budget {} is for a cost centre only. Use budget report for it",
-                version.name
-            )));
-        }
         let (from, to) = checked_dates(&version.start_date, &version.end_date)?;
         let (first, last) = checked_dates(&period.from, &period.to)?;
         if first < from || last > to {
@@ -480,7 +479,14 @@ impl Store {
                  JOIN account_groups g ON g.id = t.group_id
                  WHERE g.company_id = ?1 AND t.version_id = ?2",
             )?,
-            name: version.name,
+            allocated: version
+                .centre_id
+                .map(|_| actual_amounts(&self.conn, company, &version, (first, last)))
+                .transpose()?,
+            name: match version.centre_id {
+                Some(_) => format!("{} for {}", version.name, version.scope_label()),
+                None => version.name,
+            },
         })
     }
 

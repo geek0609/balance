@@ -23,6 +23,8 @@ struct Entry {
     date: String,
     number: String,
     own: bool,
+    /// The type, or the series of the GSTIN it was made for.
+    series: VoucherType,
 }
 
 /// Where one run of numbers has got to.
@@ -54,17 +56,31 @@ impl Store {
         }
         let from = parse_date(from)?.to_string();
         let first = self.numbering_period(company, voucher_type, &from)?;
-        let begin = first.from.clone();
+        let year = self.financial_year(company, &from)?;
+        let begin = first.from.min(year.from);
         let end = if voucher_type.restart == "Never" {
             first.to
         } else {
-            self.financial_year(company, &from)?.to
+            year.to
         };
         let standard = base_name(kind).eq_ignore_ascii_case(&voucher_type.name);
+        let mut branches = HashMap::new();
+        if standard && kind == VoucherKind::Sales {
+            for r in self.gst_registrations(company)? {
+                if !r.invoice_prefix.is_empty() {
+                    let mut series = VoucherType::new("Sales", kind);
+                    series.prefix = r.invoice_prefix;
+                    branches.insert(r.id, series);
+                }
+            }
+        }
         let entries = self
             .conn
             .prepare(
-                "SELECT v.id, v.date, v.reference, t.name FROM vouchers v
+                "SELECT v.id, v.date, v.reference, t.name,
+                        COALESCE((SELECT g.registration_id FROM voucher_registrations g WHERE g.voucher_id = v.id), 0),
+                        EXISTS(SELECT 1 FROM opening_bills o JOIN invoices i ON i.id = o.invoice_id WHERE i.voucher_id = v.id)
+                 FROM vouchers v
                  LEFT JOIN voucher_details d ON d.voucher_id = v.id
                  LEFT JOIN voucher_types t ON t.id = d.voucher_type_id
                  WHERE v.company_id = ?1 AND v.kind = ?2 AND v.date BETWEEN ?3 AND ?4
@@ -78,36 +94,22 @@ impl Store {
                     id: r.get(0)?,
                     date: r.get(1)?,
                     number: r.get(2)?,
-                    own: name.map_or(standard, |name| name.eq_ignore_ascii_case(&voucher_type.name)),
+                    // Bills from before the books keep the number they had.
+                    own: !r.get::<_, bool>(5)?
+                        && name.map_or(standard, |name| name.eq_ignore_ascii_case(&voucher_type.name)),
+                    series: branches.get(&r.get::<_, i64>(4)?).unwrap_or(voucher_type).clone(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        // Branches with a series of their own keep their numbers.
-        let mut entries = entries;
-        if kind == VoucherKind::Sales {
-            let mut branches = self.gst_registrations(company)?;
-            branches.retain(|branch| !branch.invoice_prefix.is_empty());
-            for entry in &mut entries {
-                for branch in &branches {
-                    let year = self.financial_year(company, &entry.date)?;
-                    let prefix = fill(&branch.invoice_prefix, parse_date(&entry.date)?, &year);
-                    if entry
-                        .number
-                        .to_lowercase()
-                        .starts_with(&prefix.to_lowercase())
-                    {
-                        entry.own = false;
-                    }
-                }
-            }
-        }
-        let mut runs: HashMap<String, Run> = HashMap::new();
+        let mut runs: HashMap<(String, String), Run> = HashMap::new();
         let mut changes = Vec::new();
         for entry in entries.iter().filter(|e| e.own && e.date >= from) {
-            let period = self.numbering_period(company, voucher_type, &entry.date)?;
-            if !runs.contains_key(&period.from) {
+            let series = &entry.series;
+            let period = self.numbering_period(company, series, &entry.date)?;
+            let key = (period.from.clone(), series.prefix.clone());
+            if !runs.contains_key(&key) {
                 let mut run = Run {
-                    next: voucher_type.start,
+                    next: series.start,
                     taken: self
                         .cancelled_numbers(company, &voucher_type.name, &period.from, &period.to)?
                         .iter()
@@ -118,8 +120,8 @@ impl Store {
                     (!e.own || e.date < from) && e.date >= period.from && e.date <= period.to
                 }) {
                     run.taken.insert(other.number.to_lowercase());
-                    if other.own {
-                        let (prefix, suffix) = self.around(company, voucher_type, &other.date)?;
+                    if other.own && other.series == *series {
+                        let (prefix, suffix) = self.around(company, series, &other.date)?;
                         let number = other
                             .number
                             .to_lowercase()
@@ -129,13 +131,13 @@ impl Store {
                         run.next = run.next.max(number.map_or(0, |n| n.saturating_add(1)));
                     }
                 }
-                runs.insert(period.from.clone(), run);
+                runs.insert(key.clone(), run);
             }
-            let Some(run) = runs.get_mut(&period.from) else {
+            let Some(run) = runs.get_mut(&key) else {
                 continue;
             };
-            let (prefix, suffix) = self.around(company, voucher_type, &entry.date)?;
-            let width = voucher_type.width;
+            let (prefix, suffix) = self.around(company, series, &entry.date)?;
+            let width = series.width;
             let new = loop {
                 let number = format!("{prefix}{:0width$}{suffix}", run.next);
                 run.next = run.next.saturating_add(1);

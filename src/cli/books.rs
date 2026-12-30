@@ -395,11 +395,14 @@ pub(super) const COMMANDS: &[Command] = &[
         writes: true,
         args: &[
             LEDGER,
-            arg("bill", Fields, "Number; amount=500; date=2026-02-10; due=2026-03-12").must().many(),
+            arg("bill", Fields, "Number; amount=500; date=2026-02-10; due=2026-03-12. An advance is on the other side, such as amount=200 Cr for a customer").must().many(),
         ],
         run: |c| {
             let company = c.company()?;
             let ledger = c.ledger(company, "ledger")?;
+            let owes = c.store.ledgers(company)?.iter().any(|l| {
+                l.id == ledger && l.category == crate::Category::Liability
+            });
             let mut bills = Vec::new();
             for value in c.list("bill") {
                 let map = super::fields(value, "name", &["amount", "date", "due"])?;
@@ -408,6 +411,11 @@ pub(super) const COMMANDS: &[Command] = &[
                         Error::Validation(format!("Each bill needs its {key}"))
                     })
                 };
+                let text = need("amount")?.to_lowercase();
+                let mut amount = sided_amount(&text)?;
+                if owes && (text.ends_with("cr") || text.ends_with("dr")) {
+                    amount = -amount;
+                }
                 bills.push(crate::opening_bills::OpeningBillDraft {
                     kind: crate::inventory::InvoiceKind::Sale,
                     party_ledger_id: ledger,
@@ -416,11 +424,11 @@ pub(super) const COMMANDS: &[Command] = &[
                     opening_date: String::new(),
                     due_date: super::field(&map, "due").map(str::to_owned),
                     credit_days: None,
-                    amount: super::amount(&need("amount")?)?,
+                    amount,
                 });
             }
             let made = c.store.split_opening_balance(company, ledger, &bills)?;
-            done(ledger, format!("Opening balance split into {} bills", made.len()))
+            done(ledger, format!("Opening balance split into {} bills", made))
         },
     },
     Command {

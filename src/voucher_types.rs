@@ -147,6 +147,19 @@ impl Store {
                 "There is already a voucher type named {name}"
             )));
         }
+        // Locks are kept by name.
+        let locked: bool = self.conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM voucher_types t JOIN type_locks l
+                ON l.company_id = t.company_id AND l.voucher_type = t.name COLLATE NOCASE
+             WHERE t.id = ?1 AND t.company_id = ?2 AND t.name != ?3 COLLATE NOCASE)",
+            params![draft.id, company, name],
+            |r| r.get(0),
+        )?;
+        if locked {
+            return Err(Error::Validation(
+                "This voucher type is locked. Remove the lock before giving it another name".into(),
+            ));
+        }
         let values = params![
             company,
             name,

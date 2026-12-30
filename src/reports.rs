@@ -247,6 +247,9 @@ impl Tree {
     }
     /// The Schedule III head of a ledger, from the nearest group that has one.
     fn schedule_head(&self, ledger: i64) -> &'static str {
+        self.head_among(HEADS, ledger).unwrap_or(UNPLACED)
+    }
+    fn head_among(&self, heads: &[(&str, &'static str)], ledger: i64) -> Option<&'static str> {
         let mut next = self
             .ledgers
             .iter()
@@ -257,15 +260,15 @@ impl Tree {
             let Some(group) = self.groups.get(&group) else {
                 break;
             };
-            if let Some((_, head)) = HEADS
+            if let Some((_, head)) = heads
                 .iter()
                 .find(|(name, _)| group.name.eq_ignore_ascii_case(name))
             {
-                return head;
+                return Some(head);
             }
             next = group.parent_id;
         }
-        UNPLACED
+        None
     }
     fn total(&self, group: i64, figures: &Figures, width: usize) -> Vec<i128> {
         let mut total = vec![0; width];
@@ -325,6 +328,33 @@ impl Tree {
 const RESERVES: &str = "Reserves and surplus";
 const INVENTORIES: &str = "Inventories";
 const UNPLACED: &str = "Not under any head";
+
+const OPERATIONS: &str = "Revenue from operations";
+const OTHER_INCOME: &str = "Other income";
+const STOCK_CHANGE: &str = "Changes in inventories";
+const OTHER_EXPENSES: &str = "Other expenses";
+const TAX: &str = "Tax expense";
+
+const INCOME_HEADS: &[(&str, &str)] = &[
+    ("Sales Accounts", OPERATIONS),
+    ("Direct Incomes", OPERATIONS),
+];
+
+/// Expenses in the order of the schedule. The usual groups tell only purchases
+/// apart, so the others are for groups the user names after the head.
+const EXPENSE_HEADS: &[(&str, &str)] = &[
+    ("Cost of materials consumed", "Cost of materials consumed"),
+    ("Purchase Accounts", "Purchases of stock-in-trade"),
+    (STOCK_CHANGE, STOCK_CHANGE),
+    ("Employee benefits expense", "Employee benefits expense"),
+    ("Finance costs", "Finance costs"),
+    (
+        "Depreciation and amortisation expense",
+        "Depreciation and amortisation expense",
+    ),
+    (OTHER_EXPENSES, OTHER_EXPENSES),
+    (TAX, TAX),
+];
 
 /// The heads the usual account groups belong under.
 const HEADS: &[(&str, &str)] = &[
@@ -668,6 +698,12 @@ impl Store {
             for (id, values) in &mut figures {
                 let plan = planned.ledgers.get(id).copied().unwrap_or(0);
                 let moved = match tree.categories[id] {
+                    Category::Income | Category::Expense if planned.allocated.is_some() => planned
+                        .allocated
+                        .as_ref()
+                        .and_then(|amounts| amounts.get(id))
+                        .copied()
+                        .unwrap_or(0),
                     Category::Income | Category::Expense => values[1] - values[2],
                     _ => 0,
                 };
@@ -682,6 +718,12 @@ impl Store {
                 }
             }
             table.subtitle = format!("{}, with budget {}", table.subtitle, planned.name);
+            if planned.allocated.is_some() {
+                table.notes.push(
+                    "The last column compares the budget with what is allocated to its cost centre. The other columns are for the whole company."
+                        .into(),
+                );
+            }
         }
         let view = View {
             figures: &figures,
@@ -938,6 +980,109 @@ impl Store {
         Ok(profit_statement(table, &tree, &figures, &stock, detail))
     }
 
+    /// The statement of profit and loss under the heads of Schedule III,
+    /// Division I. It is made from the ordinary profit and loss.
+    pub fn schedule_three_profit_table(
+        &self,
+        company: i64,
+        periods: &[Period],
+        detail: Detail,
+    ) -> Result<ReportTable> {
+        let _steady = self.steady()?;
+        let mut table = self.profit_and_loss_table(company, periods, Detail::Ledgers)?;
+        let tree = Tree::load(self, company)?;
+        let width = table.columns.len() - 1;
+        let mut heads: HashMap<&str, Vec<(String, Vec<i128>, i64)>> = HashMap::new();
+        let mut net = vec![0_i128; width];
+        // What the ledgers leave of the profit is the change in stock.
+        let mut stock = vec![0_i128; width];
+        for row in std::mem::take(&mut table.rows) {
+            let values: Vec<i128> = row.cells[1..]
+                .iter()
+                .map(|cell| match cell {
+                    Cell::Number(value) => *value,
+                    _ => 0,
+                })
+                .collect();
+            let name = match &row.cells[0] {
+                Cell::Text(name) => name.clone(),
+                _ => String::new(),
+            };
+            let Some(ledger) = row.key else {
+                // The last total is the net profit.
+                if row.style == RowStyle::Total {
+                    net = values;
+                }
+                continue;
+            };
+            let income = tree.categories[&ledger] == Category::Income;
+            let head = if income {
+                tree.head_among(INCOME_HEADS, ledger)
+                    .unwrap_or(OTHER_INCOME)
+            } else {
+                tree.head_among(EXPENSE_HEADS, ledger)
+                    .unwrap_or(OTHER_EXPENSES)
+            };
+            for (sum, value) in stock.iter_mut().zip(&values) {
+                *sum += if income { *value } else { -value };
+            }
+            heads.entry(head).or_default().push((name, values, ledger));
+        }
+        for (sum, profit) in stock.iter_mut().zip(&net) {
+            *sum -= profit;
+        }
+        table.title = "Statement of profit and loss, Schedule III".into();
+        let print = |table: &mut ReportTable, head: &str| -> Vec<i128> {
+            let mut sum = if head == STOCK_CHANGE {
+                stock.clone()
+            } else {
+                vec![0; width]
+            };
+            let lines = heads.get(head);
+            for (_, values, _) in lines.into_iter().flatten() {
+                add(&mut sum, Some(values));
+            }
+            if lines.is_some() || sum.iter().any(|value| *value != 0) {
+                line(table, head, &sum, RowStyle::Group);
+            }
+            if detail == Detail::Ledgers {
+                for (name, values, ledger) in lines.into_iter().flatten() {
+                    let mut cells: Vec<Cell> = vec![name.as_str().into()];
+                    cells.extend(values.iter().map(|value| Cell::Number(*value)));
+                    table.push_styled(cells, RowStyle::Normal, 1, Some(*ledger));
+                }
+            }
+            sum
+        };
+        let mut income = vec![0; width];
+        for head in [OPERATIONS, OTHER_INCOME] {
+            let sum = print(&mut table, head);
+            add(&mut income, Some(&sum));
+        }
+        line(&mut table, "Total income", &income, RowStyle::Total);
+        let mut expenses = vec![0; width];
+        for (_, head) in EXPENSE_HEADS.iter().filter(|(_, head)| *head != TAX) {
+            let sum = print(&mut table, head);
+            add(&mut expenses, Some(&sum));
+        }
+        line(&mut table, "Total expenses", &expenses, RowStyle::Total);
+        let before: Vec<i128> = income.iter().zip(&expenses).map(|(a, b)| a - b).collect();
+        line(&mut table, "Profit before tax", &before, RowStyle::Total);
+        let tax = print(&mut table, TAX);
+        let profit: Vec<i128> = before.iter().zip(&tax).map(|(a, b)| a - b).collect();
+        line(
+            &mut table,
+            "Profit for the period",
+            &profit,
+            RowStyle::Total,
+        );
+        table.notes.push(
+            "Ledgers are placed by their account group. To show them apart from other expenses, put ledgers in groups named Cost of materials consumed, Employee benefits expense, Finance costs, Depreciation and amortisation expense or Tax expense. Changes in inventories take in all stock, also raw materials. Exceptional items and earnings per share are not shown."
+                .into(),
+        );
+        Ok(table)
+    }
+
     /// Profit and loss with a column for each GSTIN of the company. Stock is
     /// not kept by GSTIN, so its change has a column of its own.
     pub fn profit_by_registration_table(
@@ -1045,6 +1190,11 @@ impl Store {
         // The total of each side, and what is left of it after its ledgers.
         let mut totals = [vec![0; width], vec![0; width]];
         let mut left = totals.clone();
+        let mut moved = vec![0_i128; width];
+        let banks = tree
+            .named("Bank Accounts")
+            .map(|group| tree.members(group))
+            .unwrap_or_default();
         let mut assets = false;
         for row in &rows {
             let values = amounts(row);
@@ -1072,10 +1222,40 @@ impl Store {
             for (rest, value) in left[usize::from(assets)].iter_mut().zip(&values) {
                 *rest -= value;
             }
+            // Customers paid too much and suppliers owing money belong on the
+            // other side, which makes both sides larger by the same amount.
+            let other = match (assets, head) {
+                (true, _) if row.key.is_some_and(|id| banks.contains(&id)) => {
+                    Some((false, "Short-term borrowings"))
+                }
+                (true, "Trade receivables") => Some((false, "Other current liabilities")),
+                (false, "Trade payables") => Some((true, "Short-term loans and advances")),
+                _ => None,
+            };
+            let mut values = values;
+            if let Some(other) = other.filter(|_| values.iter().any(|value| *value < 0)) {
+                let over: Vec<i128> = values.iter().map(|value| (-value).max(0)).collect();
+                for value in &mut values {
+                    *value = (*value).max(0);
+                }
+                for (sum, value) in moved.iter_mut().zip(&over) {
+                    *sum += value;
+                }
+                heads
+                    .entry(other)
+                    .or_default()
+                    .push((name.clone(), over, row.key));
+                if values.iter().all(|value| *value == 0) {
+                    continue;
+                }
+            }
             heads
                 .entry((assets, head))
                 .or_default()
                 .push((name, values, row.key));
+        }
+        for total in &mut totals {
+            add(total, Some(&moved));
         }
         let [difference, stock] = left;
         for (key, name, values) in [
@@ -1144,9 +1324,15 @@ impl Store {
             }
         }
         table.notes.push(
-            "Ledgers are placed by their account group. Look over what is long-term and short-term, balances on the other side than usual, and dues to small enterprises, which are not shown apart."
+            "Ledgers are placed by their account group. Look over what is long-term and short-term, other balances on the other side than usual, and dues to small enterprises, which are not shown apart."
                 .into(),
         );
+        if moved.iter().any(|value| *value != 0) {
+            table.notes.push(
+                "Customers with a credit balance are under other current liabilities and suppliers with a debit balance under short-term loans and advances. Overdrawn bank accounts are under short-term borrowings. This makes both totals larger than in the usual balance sheet."
+                    .into(),
+            );
+        }
         if heads.keys().any(|(_, head)| *head == UNPLACED) {
             table.notes.push(
                 "Amounts without a head are in groups the schedule has no clear place for. Move those ledgers to another group."
@@ -2217,11 +2403,8 @@ impl Store {
         kind: crate::VoucherKind,
         date: &str,
     ) -> Result<String> {
-        let sales = kind == crate::VoucherKind::Sales;
-        if sales {
-            if let Some(series) = self.branch_series(company)? {
-                return self.next_type_number(company, &series, date);
-            }
+        if let Some(series) = self.branch_series(company, kind)? {
+            return self.next_type_number(company, &series, date);
         }
         if let Some(own) = self.customised_type(company, kind)? {
             return self.next_type_number(company, &own, date);
@@ -2229,13 +2412,11 @@ impl Store {
         let year = self.financial_year(company, date)?;
         // Branches with a series of their own do not move this one on.
         let mut branches = Vec::new();
-        if sales {
-            let day = parse_date(date)?;
-            for r in self.gst_registrations(company)? {
-                if !r.invoice_prefix.is_empty() {
-                    let prefix = crate::voucher_types::fill(&r.invoice_prefix, day, &year);
-                    branches.push(prefix.to_ascii_lowercase());
-                }
+        let day = parse_date(date)?;
+        for r in self.gst_registrations(company)? {
+            if !r.prefix(kind).is_empty() {
+                let prefix = crate::voucher_types::fill(r.prefix(kind), day, &year);
+                branches.push(prefix.to_ascii_lowercase());
             }
         }
         // Monthly journals and types with their own prefix are numbered apart.

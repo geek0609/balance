@@ -40,8 +40,18 @@ pub(super) const TYPE: Arg = arg(
 .must();
 pub(super) const DATE: Arg = arg("date", Date, "Defaults to today");
 pub(super) const NARRATION: Arg = arg("narration", Text, "Narration");
-pub(super) const DEBIT: Arg = arg("debit", Text, "Ledger=amount to debit").many();
-pub(super) const CREDIT: Arg = arg("credit", Text, "Ledger=amount to credit").many();
+pub(super) const DEBIT: Arg = arg(
+    "debit",
+    Text,
+    "Ledger=amount to debit, or a percentage of the other debits such as Freight=2%",
+)
+.many();
+pub(super) const CREDIT: Arg = arg(
+    "credit",
+    Text,
+    "Ledger=amount to credit, or a percentage of the other credits such as Freight=2%",
+)
+.many();
 pub(super) const NUMBER: Arg = arg("number", Text, "Voucher number. Defaults to the next one");
 const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
 
@@ -285,7 +295,11 @@ pub(super) const COMMANDS: &[Command] = &[
             } else {
                 crate::VoucherKind::DebitNote
             };
-            let number = number(c, company, kind, &date)?;
+            // A note belongs to the GSTIN of its invoice.
+            let branch = c.store.voucher_registration(invoice.voucher_id)?;
+            let number = c
+                .store
+                .under_registration(branch, |_| number(c, company, kind, &date))?;
             let reason = c.text("reason").to_owned();
             let voucher = c.store.reverse_invoice(company, invoice.id, &date, &number, &reason)?;
             done(voucher, format!("Invoice {} reversed", invoice.reference))
@@ -352,9 +366,21 @@ fn own_type(
 pub(super) fn postings(c: &Context<'_>, company: i64) -> Result<Vec<Posting>> {
     let mut postings = Vec::new();
     for (name, sign) in [("debit", 1), ("credit", -1)] {
+        // A percentage is of the plain amounts on its side.
+        let mut plain = 0_i128;
+        for entry in c.list(name) {
+            let (_, value) = pair(entry)?;
+            if !value.trim().ends_with('%') {
+                plain += i128::from(amount(&value)?);
+            }
+        }
         for entry in c.list(name) {
             let (ledger, value) = pair(entry)?;
-            let value = amount(&value)?;
+            let value = if value.trim().ends_with('%') {
+                charge(&value, plain)?
+            } else {
+                amount(&value)?
+            };
             if value <= 0 {
                 return Err(Error::Validation(format!(
                     "The amount for {ledger} must be more than zero"
@@ -591,7 +617,16 @@ fn bill_lines(
                         "{name} is an invoice. Settle it with party receive, party pay or party write-off, whose --bank may be any ledger"
                     )));
                 }
-                if i128::from(value) > bill.outstanding {
+                let taken: i128 = found
+                    .iter()
+                    .filter(|b| {
+                        b.ledger_id == ledger
+                            && b.kind == "Agst Ref"
+                            && b.name.eq_ignore_ascii_case(&name)
+                    })
+                    .map(|b| i128::from(b.amount.abs()))
+                    .sum();
+                if i128::from(value) + taken > bill.outstanding {
                     return Err(Error::Validation(format!(
                         "Only {} of {name} is open",
                         money(bill.outstanding)
@@ -916,6 +951,83 @@ pub(super) const LINE_FIELDS: &[&str] = &[
     "note",
 ];
 
+/// A unit an item is entered in and how much it holds, or none for its own.
+fn packing(c: &Context<'_>, company: i64, item: i64, unit: &str) -> Result<Option<(String, i64)>> {
+    let (own, unit_id) = c
+        .store
+        .stock_items(company)?
+        .into_iter()
+        .find(|one| one.id == item)
+        .map(|one| (one.unit, one.unit_id))
+        .unwrap_or_default();
+    if unit.eq_ignore_ascii_case(&own) {
+        Ok(None)
+    } else {
+        let mut units = c
+            .store
+            .item_units(company)?
+            .remove(&item)
+            .unwrap_or_default();
+        // The larger units of a compound unit, such as Box of 12 Nos.
+        let compound = c.store.invoice_price_units(company)?.remove(&unit_id);
+        units.extend(
+            compound
+                .into_iter()
+                .flatten()
+                .map(|basis| (basis.unit, basis.quantity)),
+        );
+        let known: Vec<String> = units
+            .iter()
+            .map(|unit| unit.0.clone())
+            .chain([own])
+            .collect();
+        Ok(Some(
+            units
+                .into_iter()
+                .find(|one| one.0.eq_ignore_ascii_case(unit))
+                .ok_or_else(|| {
+                    Error::Validation(format!(
+                        "The item has no unit {unit}, only {}. Add one with item unit",
+                        known.join(", ")
+                    ))
+                })?,
+        ))
+    }
+}
+
+/// "2 Box" in the item's own unit, and how much of that one Box holds.
+pub(super) fn packed_quantity(
+    c: &Context<'_>,
+    company: i64,
+    item: i64,
+    text: &str,
+) -> Result<(i64, i64)> {
+    let (count, holds) = match text.trim().split_once(char::is_whitespace) {
+        Some((count, unit)) => (
+            count,
+            packing(c, company, item, unit.trim())?.map_or(1000, |unit| unit.1),
+        ),
+        None => (text, 1000),
+    };
+    let quantity = i128::from(parse_quantity(count)?) * i128::from(holds) / 1000;
+    let quantity = i64::try_from(quantity)
+        .map_err(|_| Error::Validation("The quantity is too large".into()))?;
+    Ok((quantity, holds))
+}
+
+/// The price of the item's own unit, from that of a Box.
+pub(super) fn unit_price(price: i64, holds: i64) -> Result<i64> {
+    let whole = i128::from(price) * 1000;
+    if whole % i128::from(holds) != 0 {
+        return Err(Error::Validation(
+            "The rate does not divide evenly. Enter the quantity and rate in the item's own unit"
+                .into(),
+        ));
+    }
+    i64::try_from(whole / i128::from(holds))
+        .map_err(|_| Error::Validation("The price is too large".into()))
+}
+
 fn invoice_line(
     c: &Context<'_>,
     company: i64,
@@ -942,48 +1054,7 @@ fn invoice_line(
         _ => (need("qty")?, field(&map, "unit")),
     };
     let packed = match said {
-        Some(unit) => {
-            let (own, unit_id) = c
-                .store
-                .stock_items(company)?
-                .into_iter()
-                .find(|one| one.id == item)
-                .map(|one| (one.unit, one.unit_id))
-                .unwrap_or_default();
-            if unit.eq_ignore_ascii_case(&own) {
-                None
-            } else {
-                let mut units = c
-                    .store
-                    .item_units(company)?
-                    .remove(&item)
-                    .unwrap_or_default();
-                // The larger units of a compound unit, such as Box of 12 Nos.
-                let compound = c.store.invoice_price_units(company)?.remove(&unit_id);
-                units.extend(
-                    compound
-                        .into_iter()
-                        .flatten()
-                        .map(|basis| (basis.unit, basis.quantity)),
-                );
-                let known: Vec<String> = units
-                    .iter()
-                    .map(|unit| unit.0.clone())
-                    .chain([own])
-                    .collect();
-                Some(
-                    units
-                        .into_iter()
-                        .find(|one| one.0.eq_ignore_ascii_case(unit))
-                        .ok_or_else(|| {
-                            Error::Validation(format!(
-                                "The item has no unit {unit}, only {}. Add one with item unit",
-                                known.join(", ")
-                            ))
-                        })?,
-                )
-            }
-        }
+        Some(unit) => packing(c, company, item, unit)?,
         None => None,
     };
     let in_stock = |text: &str| -> Result<i64> {
@@ -1258,12 +1329,91 @@ pub(super) fn plain_line(item: i64, godown: i64, quantity: i64, rate: i64) -> In
     }
 }
 
+/// Write ledgers, items and godowns as their ids, which stay when a name changes.
+fn pin_names(
+    c: &Context<'_>,
+    company: i64,
+    values: &mut serde_json::Map<String, Value>,
+) -> Result<()> {
+    let pin = |values: &mut serde_json::Map<String, Value>, key: &str| -> Result<()> {
+        let name = values
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
+            let id = match key {
+                "item" => c.item_named(company, &name)?,
+                "godown" => c.godown(company, Some(&name))?,
+                _ => c.ledger_named(company, &name)?,
+            };
+            values.insert(key.into(), json!(format!("#{id}")));
+        }
+        Ok(())
+    };
+    for key in ["party", "ledger", "round-off"] {
+        pin(values, key)?;
+    }
+    for line in values
+        .get_mut("line")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let mut map = fields(line, "item", LINE_FIELDS)?;
+        for key in ["item", "ledger", "godown"] {
+            pin(&mut map, key)?;
+        }
+        *line = Value::Object(map);
+    }
+    for key in ["charge", "goods-cost", "tax"] {
+        for entry in values
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let (ledger, amount) = pair(entry)?;
+            let id = c.ledger_named(company, &ledger)?;
+            *entry = json!(format!("#{id}={amount}"));
+        }
+    }
+    Ok(())
+}
+
+/// Write the ledgers of charges by their names of today, as invoices show them.
+fn name_charges(
+    store: &crate::Store,
+    company: i64,
+    values: &mut serde_json::Map<String, Value>,
+) -> Result<()> {
+    let ledgers = store.ledgers(company)?;
+    for key in ["charge", "goods-cost", "tax"] {
+        for entry in values
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let (ledger, amount) = pair(entry)?;
+            let id = ledger
+                .strip_prefix('#')
+                .and_then(|id| id.parse::<i64>().ok());
+            if let Some(found) = ledgers.iter().find(|one| Some(one.id) == id) {
+                *entry = json!(format!("{}={amount}", found.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Try an invoice in the books, take it out again and keep it as held.
 fn hold_invoice(c: &mut Context<'_>, company: i64) -> Result<Output> {
     let hold = Hold::parse(c.text("hold"))?;
     let mut values = c.values.clone();
     values.remove("hold");
     values.insert("date".into(), json!(c.date_or_today("date")?));
+    pin_names(c, company, &mut values)?;
     let entry = Value::Object(values).to_string();
     let date = c.date_or_today("date")?;
     c.store.conn.execute_batch("SAVEPOINT held_invoice")?;
@@ -1316,6 +1466,7 @@ pub(crate) fn post_held_invoice(
     let Ok(Value::Object(mut values)) = serde_json::from_str(entry) else {
         return Err(bad());
     };
+    name_charges(store, company, &mut values)?;
     values.insert("date".into(), json!(date));
     if let Some(number) = number {
         values.insert("number".into(), json!(number));

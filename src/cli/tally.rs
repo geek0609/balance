@@ -495,7 +495,9 @@ fn migrate(c: &mut Context<'_>) -> Result<Output> {
     let listed = c.store.migration_exceptions(run)?.len();
     Ok(Output::Value(json!({
         "id": run,
-        "message": if differ + failed == 0 && listed > 0 {
+        "message": if checks.is_empty() && failed == 0 {
+            "Copied, but the files hold no closing balances, so nothing was compared. See tally exceptions".to_owned()
+        } else if differ + failed == 0 && listed > 0 {
             format!("Copied and every balance agrees, but {listed} things need a look. See tally exceptions")
         } else if differ + failed == 0 {
             "Copied. Every record and balance agrees".to_owned()

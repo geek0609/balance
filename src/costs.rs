@@ -600,6 +600,9 @@ impl Store {
                 "SELECT l.id, l.name, SUM(p.amount) FROM postings p
                  JOIN vouchers v ON v.id = p.voucher_id JOIN ledgers l ON l.id = p.ledger_id
                  WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 AND l.category = ?4
+                   AND NOT (v.date = ?2 AND EXISTS(
+                    SELECT 1 FROM postings o JOIN company_controls c ON c.opening_difference_ledger_id = o.ledger_id
+                    WHERE o.voucher_id = v.id AND c.company_id = v.company_id))
                  GROUP BY l.id ORDER BY l.name, l.id",
             )?;
             let mut rows = stmt.query(params![company, period.from, period.to, category])?;

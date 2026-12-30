@@ -171,10 +171,22 @@ pub(super) const COMMANDS: &[Command] = &[
         run: |c| {
             let company = c.company()?;
             let day = c.date_or_today("as-of")?;
-            let vouchers = c.store.post_due_vouchers(company, &day)?;
+            let (vouchers, failed) = c.store.post_due_vouchers(company, &day)?;
+            let why: Vec<String> = failed
+                .iter()
+                .map(|(id, error)| format!("Held voucher {id}: {error}"))
+                .collect();
+            if vouchers.is_empty() && !why.is_empty() {
+                return Err(Error::Validation(format!("None was posted. {}", why.join(". "))));
+            }
+            let mut message = format!("{} post-dated vouchers posted", vouchers.len());
+            if !why.is_empty() {
+                message += &format!(". {} were not. {}", why.len(), why.join(". "));
+            }
             Ok(Output::Value(json!({
                 "vouchers": vouchers,
-                "message": format!("{} post-dated vouchers posted", vouchers.len()),
+                "failed": failed.iter().map(|(id, error)| json!({"held": id, "error": error})).collect::<Vec<_>>(),
+                "message": message,
             })))
         },
     },

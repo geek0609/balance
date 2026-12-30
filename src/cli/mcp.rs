@@ -17,6 +17,7 @@ Use the command \"batch\" for many changes at once and \"query\" for one SELECT 
 Give propose: true when someone should look a change over first; the answer then has a proposal number and the books stay as they are. \
 Start with \"todo\" to see what needs doing; each line names the command for it. \
 Use \"find\" to look for a name, number or amount anywhere, \"enter\" for an entry in words, \"bill read\" and \"bill enter\" for a supplier's bill in a PDF or photo, and \"bank suggest\" after importing a bank statement. \
+Before \"voucher renumber\", use dry_run and show the new numbers. \
 The command \"undo\" takes back the last change while nothing else was changed since. \
 New books start with \"company create\". \
 Examples of args: a sale {\"kind\": \"sale\", \"party\": \"Asha\", \"line\": [{\"item\": \"Bolt\", \"qty\": 10, \"rate\": 50}]} for \"invoice create\"; \
@@ -171,6 +172,19 @@ fn brief(command: &Value) -> Value {
 
 /// Words people use for what the commands call otherwise.
 const MEANS: &[(&str, &str)] = &[
+    ("box", "unit create"),
+    ("boxe", "unit create"),
+    ("carton", "unit create"),
+    ("holiday", "leave"),
+    ("vacation", "leave"),
+    ("absence", "leave"),
+    ("memorandum", "held"),
+    ("optional", "held"),
+    ("variance", "budget report"),
+    ("bulk", "print-run"),
+    ("resequence", "renumber"),
+    ("iii", "balance-sheet"),
+    ("warehouse", "report stock"),
     ("change", "update"),
     ("modify", "update"),
     ("edit", "update"),
@@ -206,16 +220,14 @@ fn result(output: Output, limit: usize) -> Value {
         Output::Page(html) => json!({ "html": html }),
         Output::Mail(mail) => mail.to_json(),
         Output::Table(mut table) => {
+            // The totals at the end say more than one row in the middle, so
+            // they come along and do not count.
+            let end = table
+                .rows
+                .pop_if(|row| row.style == crate::tables::RowStyle::Total);
             let left_out = table.rows.len().saturating_sub(limit);
-            if left_out > 0 {
-                // The totals at the end say more than one row in the middle.
-                let end = table
-                    .rows
-                    .pop()
-                    .filter(|row| row.style == crate::tables::RowStyle::Total);
-                table.rows.truncate(limit);
-                table.rows.extend(end);
-            }
+            table.rows.truncate(limit);
+            table.rows.extend(end);
             let mut json = table.to_json();
             if left_out > 0 {
                 json["rows_left_out"] = json!(left_out);
@@ -387,6 +399,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn other_words_find_the_newer_commands() {
+        for (words, name) in [
+            ("boxes", "unit create"),
+            ("holiday", "leave set"),
+            ("memorandum", "held list"),
+            ("budget variance", "budget report"),
+            ("bulk invoices", "invoice print-run"),
+            ("resequence", "voucher renumber"),
+            ("schedule iii", "report balance-sheet"),
+            ("warehouse stock", "report stock"),
+        ] {
+            let found = find(words);
+            let best = found["commands"].as_array().unwrap();
+            assert!(
+                best.iter().any(|command| command["name"] == name)
+                    || found.to_string().contains(&format!("\"{name}\"")),
+                "{words}: {found}"
+            );
+        }
+    }
+
+    #[test]
     fn an_agent_finds_reads_and_changes() {
         let path = std::env::temp_dir().join(format!("balance-mcp-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -468,5 +502,25 @@ mod tests {
             guarded(request.clone(), || Ok(false)).ok().unwrap(),
             request
         );
+    }
+
+    #[test]
+    fn the_total_does_not_count_as_a_row_left_out() {
+        use crate::tables::{ColumnKind, ReportTable, RowStyle};
+        let answer = |limit: usize| {
+            let mut table = ReportTable::new("T", "", "", &[("Name", ColumnKind::Text)]);
+            for name in ["A", "B", "C"] {
+                table.push(vec![name.into()]);
+            }
+            table.push_styled(vec!["Total".into()], RowStyle::Total, 0, None);
+            result(Output::Table(table), limit)
+        };
+        let whole = answer(3);
+        assert_eq!(whole["rows"].as_array().unwrap().len(), 4);
+        assert!(whole.get("rows_left_out").is_none(), "{whole}");
+        let part = answer(2);
+        assert_eq!(part["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(part["rows"][2]["name"], "Total");
+        assert_eq!(part["rows_left_out"], 1);
     }
 }

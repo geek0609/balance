@@ -912,13 +912,10 @@ impl Store {
     ) -> Result<Vec<PaidChallan>> {
         let uses = self.head_uses(company)?;
         let mut months: BTreeMap<String, BTreeMap<i64, Party>> = BTreeMap::new();
-        for salary in self.payroll_register(
-            company,
-            Some(&first.to_string()),
-            Some(&last.to_string()),
-            None,
-        )? {
-            if salary.reversal.is_some() {
+        for salary in self.payroll_register(company, None, None, None)? {
+            if salary.reversal.is_some()
+                || !(first..=last).contains(&parse_date(&salary.period_end)?)
+            {
                 continue;
             }
             let (mut gross, mut tax) = (0, 0);

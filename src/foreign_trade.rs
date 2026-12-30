@@ -185,6 +185,120 @@ impl Store {
         self.attach_foreign_amount(company, note_voucher, rate, party, share)
     }
 
+    /// What the voucher that starts a named bill has for the party, in the
+    /// books' money and in the foreign currency.
+    pub fn reference_in_currency(
+        &self,
+        company: i64,
+        party: i64,
+        name: &str,
+        currency: i64,
+    ) -> Result<Option<(i64, i64)>> {
+        let (base, foreign): (Option<i64>, Option<i64>) = self.conn.read_row(
+            "SELECT ABS(SUM(p.amount)), ABS(SUM(a.foreign_amount)) FROM postings p
+             JOIN foreign_posting_amounts a ON a.posting_id = p.id
+             JOIN foreign_vouchers f ON f.voucher_id = p.voucher_id JOIN foreign_rates r ON r.id = f.rate_id
+             WHERE f.company_id = ?1 AND p.ledger_id = ?2 AND r.currency_id = ?4 AND p.voucher_id = (
+                SELECT b.voucher_id FROM bill_references b WHERE b.company_id = ?1 AND b.ledger_id = ?2
+                  AND b.kind = 'New Ref' AND lower(trim(b.name)) = lower(trim(?3)) ORDER BY b.voucher_id LIMIT 1)",
+            params![company, party, name, currency],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(base
+            .zip(foreign)
+            .filter(|(base, foreign)| *base > 0 && *foreign > 0))
+    }
+
+    /// Exchange gain or loss of each party: on money that has come or gone,
+    /// and on what is still open at the rate of the date.
+    pub fn exchange_difference_table(
+        &self,
+        company: i64,
+        as_of: &str,
+        parties: &[i64],
+    ) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            "Exchange differences",
+            &self.company_name(company)?,
+            &format!("Up to {as_of}. Losses are below zero"),
+            &[
+                ("Party", Column::Text),
+                ("Currency", Column::Text),
+                ("Realised", Column::Money),
+                ("Unrealised", Column::Money),
+                ("Total", Column::Money),
+                ("Not yet posted", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        let mut statement = self.conn.prepare(
+            "SELECT p.amount, a.foreign_amount, r.rate,
+                    EXISTS(SELECT 1 FROM invoices i WHERE i.voucher_id = v.id)
+             FROM foreign_vouchers f JOIN vouchers v ON v.id = f.voucher_id JOIN foreign_rates r ON r.id = f.rate_id
+             JOIN postings p ON p.voucher_id = v.id JOIN foreign_posting_amounts a ON a.posting_id = p.id
+             WHERE f.company_id = ?1 AND v.date <= ?2 AND p.ledger_id = ?3",
+        )?;
+        let mut sums = [0_i64; 4];
+        for balance in self.foreign_balances(company, as_of)? {
+            if !parties.contains(&balance.ledger_id) {
+                continue;
+            }
+            let entries = statement
+                .query_map(
+                    params![company, parse_date(as_of)?.to_string(), balance.ledger_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let (mut realised, mut base) = (0, 0);
+            for (amount, foreign, rate, invoice) in entries {
+                base += amount;
+                if !invoice {
+                    realised += amount - to_base(foreign, rate, balance.places)?;
+                }
+            }
+            let value = self.value_on(company, &balance, as_of)?.1.ok_or_else(|| {
+                Error::Validation(format!("There is no rate for {} on {as_of}", balance.code))
+            })?;
+            let open = value - base;
+            let amounts = [realised, open, realised + open, value - balance.base];
+            if amounts.iter().all(|amount| *amount == 0) {
+                continue;
+            }
+            let mut row = vec![balance.ledger.into(), balance.code.into()];
+            for (sum, amount) in sums.iter_mut().zip(amounts) {
+                *sum += amount;
+                row.push(amount.into());
+            }
+            table.push_styled(row, RowStyle::Normal, 0, Some(balance.ledger_id));
+        }
+        let mut total = vec!["Total".into(), "".into()];
+        total.extend(sums.map(|sum| sum.into()));
+        table.push_styled(total, RowStyle::Total, 0, None);
+        table.notes.push(
+            "Realised is what --exchange-ledger posted on receipts and payments. currency revalue posts what is not yet posted.".into(),
+        );
+        Ok(table)
+    }
+
+    /// Whether a ledger was brought to a new rate by a date.
+    pub fn was_revalued(&self, company: i64, ledger: i64, date: &str) -> Result<bool> {
+        Ok(self.conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM currency_revaluations c JOIN vouchers v ON v.id = c.voucher_id
+                JOIN postings p ON p.voucher_id = v.id
+                WHERE v.company_id = ?1 AND p.ledger_id = ?2 AND v.date <= ?3
+                  AND NOT EXISTS(SELECT 1 FROM voucher_reversals x WHERE x.original_voucher_id = v.id))",
+            params![company, ledger, date],
+            |r| r.get(0),
+        )?)
+    }
+
     /// What an invoice came to for the party, in the books' money and in the
     /// foreign currency. Nothing when it is not in that currency.
     pub fn bill_in_currency(

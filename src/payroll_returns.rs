@@ -461,13 +461,10 @@ impl Store {
         let (first, last) = month_days(month)?;
         let uses = self.head_uses(company)?;
         let mut found: Vec<MonthPay> = Vec::new();
-        for salary in self.payroll_register(
-            company,
-            Some(&first.to_string()),
-            Some(&last.to_string()),
-            None,
-        )? {
-            if salary.reversal.is_some() {
+        let people = self.employees(company)?;
+        // By the month it is for, as the voucher can be dated later.
+        for salary in self.payroll_register(company, None, None, None)? {
+            if salary.reversal.is_some() || !salary.period_end.starts_with(&format!("{month}-")) {
                 continue;
             }
             let lines = self.payroll_lines(company, salary.id)?;
@@ -502,16 +499,16 @@ impl Store {
                     let wages = capped(base, fund.ceiling, first);
                     (wages, legal_fund_wages(base, first).min(wages))
                 });
-            let days = i64::from(last.day()) * 100;
-            let (paid_days, of_days) = self
-                .conn
-                .read_row(
-                    "SELECT paid_days, of_days FROM attendance WHERE employee_id = ?1 AND month = ?2",
-                    params![salary.employee_id, month],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .unwrap_or((days, days));
+            let details = people
+                .iter()
+                .find(|one| one.id == salary.employee_id)
+                .map(|one| &one.details);
+            let day = |text: Option<&String>| text.map(|text| crate::parse_date(text)).transpose();
+            let joined =
+                day(details.and_then(|d| d.start_date.as_ref()))?.map_or(first, |on| on.max(first));
+            let left =
+                day(details.and_then(|d| d.end_date.as_ref()))?.map_or(last, |on| on.min(last));
+            let (paid_days, of_days) = self.days_paid(salary.employee_id, month, (joined, left))?;
             found.push(MonthPay {
                 details: self.employee_details(salary.employee_id)?,
                 salary,
@@ -662,17 +659,21 @@ impl Store {
         );
         let mut total = 0_i128;
         for pay in self.month_pay(company, month)? {
+            // Only what is still owed.
+            if pay.salary.outstanding <= 0 {
+                continue;
+            }
             if pay.details.account_number.is_empty() || pay.details.ifsc.is_empty() {
                 table
                     .notes
                     .push(format!("{} has no bank account", pay.salary.employee));
             }
-            total += i128::from(pay.salary.net);
+            total += pay.salary.outstanding;
             table.push(vec![
                 pay.salary.employee.into(),
                 pay.details.account_number.into(),
                 pay.details.ifsc.into(),
-                pay.salary.net.into(),
+                pay.salary.outstanding.into(),
                 format!("Salary {month}").into(),
             ]);
         }

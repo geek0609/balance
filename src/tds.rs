@@ -525,6 +525,13 @@ impl Store {
             ));
         }
         let tx = self.conn.transaction()?;
+        if crate::periods::cutoff(&tx, company)?
+            .is_some_and(|cutoff| parse_date(&d.date).is_ok_and(|day| day <= cutoff))
+        {
+            return Err(Error::Validation(
+                crate::periods::LOCKED_PERIOD_MESSAGE.into(),
+            ));
+        }
         if let Some(invoice) = d.invoice {
             let known: bool = tx.read_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM tds_entries e WHERE company_id = ?1 AND invoice_id = ?2 AND section_id = ?3 AND {LIVE})"),
@@ -606,6 +613,13 @@ impl Store {
     ) -> Result<i64> {
         let date = parse_date(date)?.to_string();
         let tx = self.conn.transaction()?;
+        if crate::periods::cutoff(&tx, company)?
+            .is_some_and(|cutoff| parse_date(&date).is_ok_and(|day| day <= cutoff))
+        {
+            return Err(Error::Validation(
+                crate::periods::LOCKED_PERIOD_MESSAGE.into(),
+            ));
+        }
         let found: Vec<(i64, i64)> = tx
             .prepare(
                 "SELECT id, base FROM tds_entries
@@ -645,7 +659,12 @@ impl Store {
         let tx = self.conn.transaction()?;
         let found: Vec<(i64, i64, i64)> = tx
             .prepare(&format!(
-                "SELECT e.id, s.ledger_id, e.tax FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id {DEPOSIT}
+                // The tax waits where the deduction put it, also when the section has another ledger since.
+                "SELECT e.id, COALESCE((SELECT p.ledger_id FROM postings p
+                        WHERE p.voucher_id = e.voucher_id AND p.amount = -e.tax AND p.ledger_id = s.ledger_id LIMIT 1),
+                    (SELECT p.ledger_id FROM postings p
+                        WHERE p.voucher_id = e.voucher_id AND p.amount = -e.tax AND p.ledger_id <> e.party_ledger_id ORDER BY p.id DESC LIMIT 1), s.ledger_id), e.tax
+                 FROM tds_entries e JOIN tds_sections s ON s.id = e.section_id {DEPOSIT}
                  WHERE e.company_id = ?1 AND (?2 IS NULL OR s.id = ?2) AND e.date <= ?3 AND (?4 IS NULL OR s.collected = ?4) AND e.tax > 0 AND d.id IS NULL AND {LIVE}"
             ))?
             .query_map(params![company, section, up_to, collected], |r| {
@@ -700,13 +719,11 @@ impl Store {
             })
             .collect();
         let mut postings: Vec<Posting> = Vec::new();
-        for salary in self.payroll_register(
-            company,
-            Some(&first.to_string()),
-            Some(&last.to_string()),
-            None,
-        )? {
-            if salary.reversal.is_some() {
+        // A salary belongs to the month it is for, whenever it was entered.
+        for salary in self.payroll_register(company, None, None, None)? {
+            if salary.reversal.is_some()
+                || !(first..=last).contains(&parse_date(&salary.period_end)?)
+            {
                 continue;
             }
             for line in self.payroll_lines(company, salary.id)? {

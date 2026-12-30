@@ -36,6 +36,32 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn migrate_pro_rata(conn: &Connection) -> Result<()> {
+    let known: bool = conn.read_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('leave_types') WHERE name = 'pro_rata')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !known {
+        conn.execute_batch(
+            "ALTER TABLE leave_types ADD COLUMN pro_rata INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn migrate_carry(conn: &Connection) -> Result<()> {
+    let known: bool = conn.read_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('leave_types') WHERE name = 'carry')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !known {
+        conn.execute_batch("ALTER TABLE leave_types ADD COLUMN carry INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
 /// Days are in hundredths, so that half days fit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaveType {
@@ -44,6 +70,11 @@ pub struct LeaveType {
     pub paid: bool,
     /// Days allowed in a year from April. None for no limit.
     pub yearly: Option<i64>,
+    /// The most unused days that go on to the next year.
+    pub carry: i64,
+    /// Whoever joins during a year is allowed only the part for the months
+    /// from joining.
+    pub pro_rata: bool,
 }
 
 fn days_text(days: i64) -> String {
@@ -69,11 +100,23 @@ impl Store {
         name: &str,
         paid: bool,
         yearly: Option<i64>,
+        carry: i64,
+        pro_rata: bool,
     ) -> Result<i64> {
         let name = required(name, "Name of the leave")?;
         if yearly.is_some_and(|days| days < 0) {
             return Err(Error::Validation(
                 "The days of a year must not be negative".into(),
+            ));
+        }
+        if carry < 0 || (carry > 0 && !(paid && yearly.is_some())) {
+            return Err(Error::Validation(
+                "Only paid leave with days allowed in a year can be carried forward".into(),
+            ));
+        }
+        if pro_rata && yearly.is_none() {
+            return Err(Error::Validation(
+                "Give the days allowed in a year, so that a part of them can be worked out".into(),
             ));
         }
         let old = self
@@ -94,17 +137,17 @@ impl Store {
             }
         }
         Ok(self.conn.read_row(
-            "INSERT INTO leave_types(company_id, name, name_key, paid, yearly) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(company_id, name_key) DO UPDATE SET paid = excluded.paid, yearly = excluded.yearly
+            "INSERT INTO leave_types(company_id, name, name_key, paid, yearly, carry, pro_rata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(company_id, name_key) DO UPDATE SET paid = excluded.paid, yearly = excluded.yearly, carry = excluded.carry, pro_rata = excluded.pro_rata
              RETURNING id",
-            params![company, name, name.to_lowercase(), paid, yearly],
+            params![company, name, name.to_lowercase(), paid, yearly, carry, pro_rata],
             |r| r.get(0),
         )?)
     }
 
     pub fn leave_types(&self, company: i64) -> Result<Vec<LeaveType>> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, name, paid, yearly FROM leave_types WHERE company_id = ?1 ORDER BY name_key",
+            "SELECT id, name, paid, yearly, carry, pro_rata FROM leave_types WHERE company_id = ?1 ORDER BY name_key",
         )?;
         let rows = statement.query_map([company], |r| {
             Ok(LeaveType {
@@ -112,9 +155,64 @@ impl Store {
                 name: r.get(1)?,
                 paid: r.get(2)?,
                 yearly: r.get(3)?,
+                carry: r.get(4)?,
+                pro_rata: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Days allowed in the year of a day, with what is left of earlier years.
+    /// Years before the company recorded any leave are unknown and add nothing.
+    fn leave_allowed(
+        &self,
+        company: i64,
+        person: &crate::payroll::Employee,
+        kind: &LeaveType,
+        day: NaiveDate,
+    ) -> Result<Option<i64>> {
+        let Some(yearly) = kind.yearly else {
+            return Ok(None);
+        };
+        let joined = person
+            .details
+            .start_date
+            .as_deref()
+            .map(parse_date)
+            .transpose()?;
+        // The part for the month of joining and those after it, to the nearest
+        // half day.
+        let allowed = |year: &str| match joined {
+            Some(on) if kind.pro_rata && year_of(on).0 == year => {
+                let months = 12 - i64::from((on.month() + 8) % 12);
+                (yearly * months + 300) / 600 * 50
+            }
+            _ => yearly,
+        };
+        let first: Option<String> = self.conn.read_row(
+            "SELECT MIN(month) FROM leave_records WHERE company_id = ?1",
+            [company],
+            |r| r.get(0),
+        )?;
+        let (this, _) = year_of(day);
+        let mut carried = 0;
+        if let Some(first) = first.filter(|_| kind.carry > 0) {
+            let mut at = parse_date(&format!("{first}-01"))?;
+            if let Some(joined) = joined {
+                at = at.max(joined);
+            }
+            loop {
+                let (from, to) = year_of(at);
+                if from >= this {
+                    break;
+                }
+                let taken = self.leave_taken(person.id, kind.id, &from, &to)?;
+                carried = (allowed(&from) + carried - taken).clamp(0, kind.carry);
+                let next = at.checked_add_months(chrono::Months::new(12));
+                at = next.ok_or_else(|| Error::Validation("The date is too late".into()))?;
+            }
+        }
+        Ok(Some(allowed(&this).saturating_add(carried)))
     }
 
     fn leave_taken(&self, employee: i64, type_id: i64, from: &str, to: &str) -> Result<i64> {
@@ -160,6 +258,30 @@ impl Store {
         Ok((paid, i64::from(last.day()) * 100))
     }
 
+    /// Whether the salary of a month is posted. A bonus paid apart is not one.
+    fn salary_posted(&self, company: i64, employee: i64, month: &str) -> Result<bool> {
+        let (first, last) = month_days(month)?;
+        let last = last.to_string();
+        let heads: Vec<i64> = self
+            .salary(company, employee, &last)?
+            .map(|(_, lines)| lines.iter().map(|line| line.head_id).collect())
+            .unwrap_or_default();
+        Ok(self.conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM payroll_accruals a WHERE company_id = ?1 AND employee_id = ?2
+                AND reversal_voucher_id IS NULL AND period_start <= ?4 AND period_end >= ?3
+                AND EXISTS(SELECT 1 FROM payroll_lines l WHERE l.accrual_id = a.id
+                    AND l.head_id IN (SELECT value FROM json_each(?5))))",
+            params![
+                company,
+                employee,
+                first.to_string(),
+                last,
+                serde_json::json!(heads).to_string()
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Record the days of one type of leave in a month. None removes them.
     pub fn set_leave(
         &self,
@@ -184,6 +306,11 @@ impl Store {
             return Err(Error::Validation(
                 "The days of leave must not be negative".into(),
             ));
+        }
+        if !kind.paid && self.salary_posted(company, employee, month)? {
+            return Err(Error::Validation(format!(
+                "The salary of {month} is already posted. Reverse it first, then change the leave"
+            )));
         }
         if days == 0 {
             self.conn.change(
@@ -221,7 +348,7 @@ impl Store {
                 )));
             }
         }
-        if let Some(yearly) = kind.yearly {
+        if let Some(yearly) = self.leave_allowed(company, &person, &kind, first)? {
             let (from, to) = year_of(first);
             let taken = self.leave_taken(employee, type_id, &from, &to)?
                 - self.leave_taken(employee, type_id, month, month)?;
@@ -272,22 +399,20 @@ impl Store {
             }
             for kind in &types {
                 let taken = self.leave_taken(person.id, kind.id, &from, &to)?;
+                let allowed = self.leave_allowed(company, &person, kind, day)?;
                 let mut cells = vec![
                     person.details.name.as_str().into(),
                     kind.name.as_str().into(),
                     if kind.paid { "Yes" } else { "No" }.into(),
                 ];
-                cells.push(kind.yearly.map_or_else(|| "".into(), |d| (d * 10).into()));
+                cells.push(allowed.map_or_else(|| "".into(), |d| (d * 10).into()));
                 cells.push((taken * 10).into());
-                cells.push(
-                    kind.yearly
-                        .map_or_else(|| "".into(), |d| ((d - taken) * 10).into()),
-                );
+                cells.push(allowed.map_or_else(|| "".into(), |d| ((d - taken) * 10).into()));
                 table.push(cells);
             }
         }
         table.notes.push(
-            "The year of leave starts in April. What is left is not carried to the next year."
+            "The year of leave starts in April. Allowed includes days carried forward, for types that allow it."
                 .into(),
         );
         Ok(table)

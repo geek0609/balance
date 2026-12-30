@@ -5432,7 +5432,7 @@ mod tests {
 
     #[test]
     fn a_company_starts_ready_and_users_have_limits() {
-        let desk = Desk::new("limits");
+        let desk = Desk::new("limits-2");
         let run = |line: &str| {
             let words = words(line);
             desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
@@ -5718,7 +5718,7 @@ mod tests {
 
     #[test]
     fn a_month_changed_after_payment_is_noticed() {
-        let desk = Desk::new("late");
+        let desk = Desk::new("late-2");
         let run = |line: &str| {
             let words = words(line);
             desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
@@ -7287,7 +7287,12 @@ mod tests {
         assert!(all.contains(&"3".to_owned()), "{all:?}");
         assert_eq!(all.len(), 6);
         let again = run("voucher renumber sales --from 2026-04-01 --dry-run");
-        assert_eq!(again["changes"].as_array().unwrap().len(), 0, "{again}");
+        // Every number stays in the series of its own GSTIN.
+        for change in again["changes"].as_array().unwrap() {
+            let main = change["voucher"] == 1 || change["voucher"] == 6;
+            let new = change["new"].as_str().unwrap();
+            assert_eq!(new.starts_with("MH/26-27/"), !main, "{again}");
+        }
         for (prefix, words) in [
             ("MH26", "End the invoice prefix"),
             ("MAHARASHTRA/{fy}/", "too long"),
@@ -7439,6 +7444,13 @@ mod tests {
         assert_eq!(worth(" --valued-at last-purchase"), "1000.00");
         let sheet = run("report balance-sheet --as-of 2026-05-31");
         assert!(sheet.to_string().contains("1050.00"), "{sheet}");
+        // Goods that come back bring their share of the cost.
+        run(
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-05 --line "Bolt;qty=50;rate=20""#,
+        );
+        assert_eq!(worth(""), "525.00");
+        run("invoice reverse S1 --reason Cancelled --date 2026-05-06");
+        assert_eq!(worth(""), "1050.00");
         // Half the goods leave with half of the cost.
         run("item adjust Bolt --qty -50 --reason Lost --date 2026-05-10");
         assert_eq!(worth(""), "525.00");
@@ -7472,6 +7484,17 @@ mod tests {
             r#"order create --kind sale --party Asha --number O2 --date 2026-05-03 --line "Bolt;qty=1;rate=20;godown=Shop""#,
         );
         run("order delete O2");
+        run(
+            r#"order create --kind sale --party Asha --number O3 --date 2026-05-03 --line "Bolt;qty=9;rate=20;godown=Shop""#,
+        );
+        run(
+            r#"note create --kind sale --order O3 --number N3 --date 2026-05-04 --line "Bolt;qty=4""#,
+        );
+        let shop = run("report stock --by godown --only Shop --from 2026-04-01 --to 2026-05-31");
+        assert_eq!(
+            crate::parse_amount(shop["rows"][1]["quantity"].as_str().unwrap()).unwrap(),
+            2600
+        );
     }
 
     #[test]
@@ -7513,6 +7536,14 @@ mod tests {
         run("leave set E1 --month 2026-05 --type Casual --days 1");
         let paid = run("payroll run 2026-05");
         assert_eq!(paid["salaries"][0]["gross"], "30000.00");
+        for days in ["0", "1"] {
+            for month in ["2026-04", "2026-05"] {
+                refused(
+                    &format!("leave set E1 --month {month} --type Absent --days {days}"),
+                    "is already posted",
+                );
+            }
+        }
         refused(
             "leave set E1 --month 2026-06 --type Casual --days 1.5",
             "1 days of Casual left",
@@ -8007,5 +8038,1108 @@ mod tests {
         assert_eq!(ledger("A1"), ledger("Asha"));
         let item = |name: &str| desk.ok(&[&["item", "movements", name][..], &period].concat());
         assert_eq!(item("B1"), item("Bolt"));
+    }
+
+    #[test]
+    fn profit_and_loss_has_the_heads_of_schedule_three() {
+        let desk = Desk::new("schedule-profit");
+        desk.traders();
+        for line in [
+            "group create Finance_costs --under Indirect_Expenses",
+            "group create Tax_expense --under Indirect_Expenses",
+            "ledger create Interest --under Finance_costs",
+            "ledger create Income_tax --under Tax_expense",
+            "ledger create Commission --under Indirect_Incomes",
+            "voucher post --type receipt --date 2026-05-01 --debit Bank=900 --credit Sales=900",
+            "voucher post --type receipt --date 2026-05-02 --debit Bank=100 --credit Commission=100",
+            "voucher post --type payment --date 2026-05-03 --debit Rent=200 --credit Bank=200",
+            "voucher post --type payment --date 2026-05-04 --debit Interest=50 --credit Bank=50",
+            "voucher post --type payment --date 2026-05-05 --debit Income_tax=70 --credit Bank=70",
+            "invoice create --kind purchase --party Metro --number M1 --date 2026-05-06 --line Bolt;qty=10;rate=12",
+            "invoice create --kind sale --party Asha --number S1 --date 2026-05-07 --line Bolt;qty=5;rate=30",
+        ] {
+            let words: Vec<String> = line.split(' ').map(|word| word.replace('_', " ")).collect();
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        let usual = [
+            "report",
+            "profit-loss",
+            "--from",
+            "2026-04-01",
+            "--to",
+            "2026-05-31",
+        ];
+        let layout = [&usual[..], &["--layout", "schedule-iii"]].concat();
+        let get = |name: &str| desk.row(&layout, "particulars", name)["amount"].clone();
+        for (name, amount) in [
+            ("Revenue from operations", "1050.00"),
+            ("Other income", "100.00"),
+            ("Total income", "1150.00"),
+            ("Purchases of stock-in-trade", "120.00"),
+            ("Finance costs", "50.00"),
+            ("Other expenses", "200.00"),
+            ("Tax expense", "70.00"),
+        ] {
+            assert_eq!(get(name), amount, "{name}");
+        }
+        assert_ne!(get("Changes in inventories"), "0.00");
+        let same = |usual: &[&str], layout: &[&str]| {
+            let mut a = desk.row(usual, "particulars", "Net profit");
+            let mut b = desk.row(layout, "particulars", "Profit for the period");
+            a["particulars"] = json!("");
+            b["particulars"] = json!("");
+            assert_eq!(a, b);
+        };
+        same(&usual, &layout);
+        for more in [&["--compare"][..], &["--by", "month"]] {
+            same(&[&usual[..], more].concat(), &[&layout[..], more].concat());
+        }
+    }
+
+    #[test]
+    fn boxes_and_order_godowns_reach_notes_and_stock_entries() {
+        let desk = Desk::new("boxes");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "unit create Box",
+            r#"unit create "Box of 12 Nos" --one Box --holds 12 --of Nos"#,
+            r#"item create Pin --unit "Box of 12 Nos""#,
+            "godown create Shop",
+            r#"item adjust Pin --qty "10 Box" --value 1200 --reason Found --date 2026-05-01"#,
+            r#"item adjust Pin --qty "-1 Box" --reason Lost --date 2026-05-01"#,
+            r#"item transfer Pin --from Main --to Shop --qty "5 Box" --reason Display --date 2026-05-02"#,
+            r#"order create --kind sale --party Asha --number O1 --date 2026-05-03 --line "Pin;qty=3 Box;rate=240;godown=Shop""#,
+        ] {
+            run(line);
+        }
+        let shown = run("order show O1");
+        assert_eq!(shown["total"], "720.00");
+        assert_eq!(shown["lines"][0]["rate"], "20.00");
+        let shop = || {
+            let table =
+                run("report stock --by godown --only Shop --from 2026-04-01 --to 2026-05-31");
+            crate::parse_amount(table["rows"][1]["quantity"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(shop(), 6000);
+        run(
+            r#"note create --kind sale --order O1 --number D1 --date 2026-05-04 --line "Pin;qty=1 Box""#,
+        );
+        assert_eq!(shop(), 4800);
+        run("note create --kind sale --order O1 --number D2 --date 2026-05-05");
+        assert_eq!(shop(), 2400);
+        desk.refused(
+            &[
+                "order",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                "Asha",
+                "--line",
+                "Pin;qty=1 Box;rate=100",
+            ],
+            1,
+            "divide evenly",
+        );
+    }
+
+    #[test]
+    fn freight_on_dispatches_and_arrivals_adds_to_the_stock_value() {
+        let desk = Desk::new("dispatch-cost");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let worth = |more: &str| {
+            let table = run(&format!(
+                "report stock --from 2026-04-01 --to 2026-05-31{more}"
+            ));
+            let last = table["rows"].as_array().unwrap().last().unwrap().clone();
+            last.get("closing_value")
+                .unwrap_or(&last["value"])
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        run("godown create Shop");
+        run("stock dispatch Bolt --from Main --to Shop --qty 40 --number L1 --reason Display --date 2026-05-02 --extra-cost 50");
+        assert_eq!(worth(""), "1050.00");
+        run("stock arrive L1 --date 2026-05-04 --extra-cost 10");
+        assert_eq!(worth(""), "1060.00");
+        assert_eq!(worth(" --by godown"), "1060.00");
+        let sent = run("stock dispatch Bolt --from Main --to Shop --qty 5 --number L2 --reason Display --date 2026-05-05 --extra-cost 7");
+        assert_eq!(worth(""), "1067.00");
+        run(&format!("stock delete dispatch {}", sent["id"]));
+        assert_eq!(worth(""), "1060.00");
+    }
+
+    #[test]
+    fn an_opening_balance_splits_into_bills_and_an_advance() {
+        let desk = Desk::new("splitsides");
+        desk.traders();
+        let balance = |name: &str| desk.row(&["ledger", "list"], "name", name)["balance"].clone();
+        desk.ok(&["ledger", "opening", "Asha", "300"]);
+        let bill = "A1; amount=500; date=2026-02-10";
+        desk.refused(
+            &[
+                "ledger",
+                "opening-bills",
+                "Asha",
+                "--bill",
+                bill,
+                "--bill",
+                "Adv1; amount=100 Cr; date=2026-03-01",
+            ],
+            1,
+            "add up to 400.00",
+        );
+        desk.ok(&[
+            "ledger",
+            "opening-bills",
+            "Asha",
+            "--bill",
+            bill,
+            "--bill",
+            "Adv1; amount=200 Cr; date=2026-03-01",
+        ]);
+        assert_eq!(balance("Asha"), "300.00");
+        desk.ok(&[
+            "party",
+            "receive",
+            "--party",
+            "Asha",
+            "--bank",
+            "Bank",
+            "--bill",
+            "A1=500",
+            "--date",
+            "2026-04-10",
+        ]);
+        assert_eq!(balance("Asha"), "-200.00");
+        desk.ok(&["ledger", "opening", "Metro", "100 Dr"]);
+        desk.ok(&[
+            "ledger",
+            "opening-bills",
+            "Metro",
+            "--bill",
+            "M1; amount=400; date=2026-02-10",
+            "--bill",
+            "Adv2; amount=500 Dr; date=2026-03-01",
+        ]);
+        assert_eq!(balance("Metro"), "100.00");
+    }
+
+    #[test]
+    fn a_voucher_class_adds_a_percentage() {
+        let desk = Desk::new("voucherpercent");
+        desk.traders();
+        desk.ok(&["ledger", "create", "Freight", "--under", "Indirect Incomes"]);
+        desk.ok(&[
+            "voucher-class",
+            "save",
+            "Carried",
+            "--for",
+            "voucher",
+            "--options",
+            "--credit Freight=2%",
+        ]);
+        desk.ok(&[
+            "voucher",
+            "post",
+            "--type",
+            "journal",
+            "--class",
+            "Carried",
+            "--date",
+            "2026-06-01",
+            "--debit",
+            "Asha=1020",
+            "--credit",
+            "Sales=1000",
+        ]);
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Freight")["balance"],
+            "-20.00"
+        );
+        desk.refused(
+            &[
+                "voucher",
+                "post",
+                "--type",
+                "journal",
+                "--class",
+                "Carried",
+                "--date",
+                "2026-06-01",
+                "--debit",
+                "Asha=1000",
+                "--credit",
+                "Sales=1000",
+            ],
+            1,
+            "differ by 20.00",
+        );
+    }
+
+    #[test]
+    fn changing_a_note_checks_the_credit_limit() {
+        let desk = Desk::new("noteupdate");
+        desk.traders();
+        desk.ok(&["ledger", "terms", "Asha", "--credit-limit", "1000"]);
+        let note = desk.ok(&[
+            "voucher",
+            "post",
+            "--type",
+            "debit-note",
+            "--date",
+            "2026-06-01",
+            "--debit",
+            "Asha=900",
+            "--credit",
+            "Sales=900",
+        ]);
+        let id = note["id"].to_string();
+        desk.ok(&[
+            "voucher",
+            "update",
+            &id,
+            "--debit",
+            "Asha=1000",
+            "--credit",
+            "Sales=1000",
+        ]);
+        let mut more = vec![
+            "voucher",
+            "update",
+            &id,
+            "--debit",
+            "Asha=1100",
+            "--credit",
+            "Sales=1100",
+        ];
+        desk.refused(&more, 1, "over the credit limit");
+        more.push("--over-limit");
+        desk.ok(&more);
+    }
+
+    #[test]
+    fn a_revalued_bill_is_settled_without_counting_the_gain_twice() {
+        let desk = Desk::new("revalued");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let balance = |name: &str| desk.row(&["ledger", "list"], "name", name)["balance"].clone();
+        run("currency create USD");
+        run("currency rate USD --rate 80 --date 2026-05-01");
+        run(r#"ledger create Exchange --under "Indirect Incomes""#);
+        run(
+            r#"invoice create --kind sale --party Asha --date 2026-05-02 --currency USD --line "Bolt;qty=1;rate=100" --no-gst"#,
+        );
+        run("currency rate USD --rate 85 --date 2026-05-31");
+        run("currency revalue --ledger Exchange --date 2026-05-31");
+        assert_eq!(balance("Exchange"), "-500.00");
+        run("party receive --party Asha --bank Bank --currency USD --exchange-rate 85 --date 2026-06-10 --bill 1=100 --exchange-ledger Exchange");
+        assert_eq!(balance("Exchange"), "-500.00");
+        assert_eq!(balance("Asha"), "0.00");
+        assert_eq!(balance("Bank"), "9500.00");
+    }
+
+    #[test]
+    fn parties_on_the_other_side_change_heads_in_schedule_three() {
+        let desk = Desk::new("schedule-parties");
+        desk.traders();
+        for line in [
+            "voucher post --type receipt --date 2026-05-01 --debit Bank=80 --credit Asha=80",
+            "voucher post --type payment --date 2026-05-02 --debit Metro=30 --credit Bank=30",
+        ] {
+            desk.ok(&line.split(' ').collect::<Vec<_>>());
+        }
+        let usual = ["report", "balance-sheet", "--as-of", "2026-05-31"];
+        let layout = [&usual[..], &["--layout", "schedule-iii"]].concat();
+        let cents = |args: &[&str], name: &str| -> i64 {
+            let amount = desk.row(args, "particulars", name)["amount"].clone();
+            amount.as_str().unwrap().replace('.', "").parse().unwrap()
+        };
+        assert_eq!(cents(&layout, "Other current liabilities"), 8000);
+        assert_eq!(cents(&layout, "Short-term loans and advances"), 3000);
+        let assets = cents(&layout, "Assets");
+        assert_eq!(assets, cents(&layout, "Equity and liabilities"));
+        assert_eq!(assets, cents(&usual, "Assets") + 11000);
+        assert!(!desk.ok(&layout).to_string().contains("Trade "));
+    }
+
+    #[test]
+    fn two_gstins_cannot_share_an_invoice_prefix() {
+        let desk = gst_company("gstin-prefix");
+        let set = ["gst", "set-registration"];
+        let mumbai = [
+            "Mumbai",
+            "--gstin",
+            "27AAGCB7383J1Z8",
+            "--invoice-prefix",
+            "MH/{fy}/",
+        ];
+        desk.ok(&[&set[..], &mumbai].concat());
+        // Its own prefix can be given again.
+        desk.ok(&[&set[..], &mumbai].concat());
+        let pune = ["Pune", "--gstin", "27AAPFU0939F1ZV", "--invoice-prefix"];
+        desk.refused(
+            &[&set[..], &pune, &["mh/{fy}/"]].concat(),
+            1,
+            "Another series has this invoice prefix",
+        );
+        desk.ok(&[&set[..], &pune, &["PN/{fy}/"]].concat());
+    }
+
+    #[test]
+    fn a_gstin_can_number_its_notes_apart() {
+        let desk = gst_company("gstin-notes");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        desk.refused(
+            &[
+                "gst",
+                "set-registration",
+                "Mumbai",
+                "--gstin",
+                "27AAGCB7383J1Z8",
+                "--invoice-prefix",
+                "MH/",
+                "--credit-note-prefix",
+                "MH/",
+            ],
+            1,
+            "prefix of their own",
+        );
+        run("gst set-registration Mumbai --gstin 27AAGCB7383J1Z8 --credit-note-prefix MHC/{fy}/");
+        for (number, more) in [
+            ("K1", ""),
+            ("M1", "--gst-registration Mumbai"),
+            ("M2", "--gst-registration Mumbai"),
+        ] {
+            run(&format!("invoice create --kind sale --party \"Mumbai Co\" --number {number} --date 2026-06-05 --line \"Lamp; qty=2; rate=500\" {more}"));
+        }
+        // The note goes by the GSTIN of its invoice, without asking for it.
+        let back = |number: &str| {
+            run(&format!(
+                "invoice return {number} --date 2026-06-20 --reason Broken --line \"Lamp; qty=1\""
+            ))["number"]
+                .clone()
+        };
+        assert_eq!(back("M1"), "MHC/26-27/1");
+        assert_eq!(back("K1"), "1");
+        run("invoice reverse M2 --reason Wrong --date 2026-06-21");
+        assert_eq!(back("M1"), "MHC/26-27/3");
+        assert_eq!(back("K1"), "2");
+    }
+
+    #[test]
+    fn a_used_invoice_prefix_stays() {
+        let desk = gst_company("gstin-kept-prefix");
+        let set = |prefix: &'static str| {
+            [
+                "gst",
+                "set-registration",
+                "Mumbai",
+                "--gstin",
+                "27AAGCB7383J1Z8",
+                "--invoice-prefix",
+                prefix,
+            ]
+        };
+        desk.ok(&set("MU/"));
+        // Nothing has it yet, so it can change.
+        desk.ok(&set("MH/{fy}/"));
+        let bill = |more: &[&str]| {
+            let line = [
+                "invoice",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                "Mumbai Co",
+                "--date",
+                "2026-06-05",
+                "--line",
+                "Lamp; qty=1; rate=500",
+            ];
+            desk.ok(&[&line[..], more].concat());
+        };
+        bill(&["--gst-registration", "Mumbai"]);
+        for prefix in ["", "MU/"] {
+            desk.refused(
+                &set(prefix),
+                1,
+                "Invoices use this prefix already, so it stays",
+            );
+        }
+        desk.ok(&set("MH/{fy}/"));
+        bill(&[]);
+        let rows = desk.ok(&[
+            "invoice",
+            "list",
+            "--from",
+            "2026-06-01",
+            "--to",
+            "2026-06-30",
+        ]);
+        let rows = rows["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["number"] == "1"), "{rows:?}");
+    }
+
+    #[test]
+    fn held_invoices_work_out_gst_and_survive_new_names() {
+        let desk = gst_company("heldgst");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("item create Wheat --unit Nos --hsn 100190 --gst-rate 5");
+        let sale = "invoice create --kind sale --party Local --date 2026-04-06 --line \"Wheat;qty=10;rate=100\" --charge Freight=40";
+        let books = |extra: &str| {
+            run(&format!("report trial-balance --as-of 2026-04-30{extra}"))["rows"].clone()
+        };
+        let empty = books("");
+        let held = run(&format!("{sale} --hold optional"))["id"].to_string();
+        assert_eq!(books(""), empty);
+        run("ledger update Local --rename Corner");
+        run("ledger update Freight --rename Carriage");
+        run("item update Wheat --rename Grain");
+        let asked = books(" --with-held");
+        let voucher = run(&format!("held post {held}"))["id"].to_string();
+        assert_eq!(books(""), asked);
+        // The same invoice entered in the usual way has the same tax and total.
+        let posted = run("invoice list")["rows"][0].clone();
+        let direct = run(
+            "invoice create --kind sale --party Corner --date 2026-04-06 --line \"Grain;qty=10;rate=100\" --charge Carriage=40",
+        );
+        assert!(!direct["taxes"].as_array().unwrap().is_empty());
+        assert!(
+            posted
+                .to_string()
+                .contains(direct["total"].as_str().unwrap()),
+            "{posted} {direct}"
+        );
+        // Deleting it leaves the held record as dropped, not to be posted again.
+        run(&format!("voucher delete {voucher}"));
+        let left = run("held list --all")["rows"].clone();
+        assert_eq!(left[0]["state"], "Dropped", "{left}");
+    }
+
+    #[test]
+    fn unused_leave_goes_on_to_the_next_year_up_to_its_limit() {
+        let desk = Desk::new("carry");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let refused = |line: &str, why: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                why,
+            );
+        };
+        run("ledger create Payable --under \"Current Liabilities\"");
+        run("employee create Ravi --code E1 --payable Payable --joined 2020-04-01");
+        refused(
+            "leave type Absent --pay unpaid --carry-forward 2",
+            "Only paid leave",
+        );
+        run("leave type Casual --pay paid --yearly 5 --carry-forward 2");
+        let allowed =
+            |day: &str| run(&format!("leave balance --as-of {day}"))["rows"][0]["allowed"].clone();
+        run("leave set E1 --month 2026-05 --type Casual --days 1");
+        assert_eq!(allowed("2026-06-30"), "5");
+        assert_eq!(allowed("2027-04-01"), "7");
+        refused(
+            "leave set E1 --month 2027-05 --type Casual --days 7.5",
+            "7 days of Casual left",
+        );
+        run("leave set E1 --month 2027-05 --type Casual --days 6");
+        assert_eq!(allowed("2028-04-01"), "6");
+    }
+
+    #[test]
+    fn leave_of_those_who_join_during_a_year_follows_the_months() {
+        let desk = Desk::new("prorata");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger create Payable --under \"Current Liabilities\"");
+        run("employee create Ravi --code E1 --payable Payable --joined 2026-10-15");
+        run("leave type Casual --pay paid --yearly 11 --carry-forward 3 --pro-rata");
+        let allowed =
+            |day: &str| run(&format!("leave balance --as-of {day}"))["rows"][0]["allowed"].clone();
+        // October to March is six months of twelve.
+        assert_eq!(allowed("2026-12-31"), "5.5");
+        run("leave set E1 --month 2026-11 --type Casual --days 4.5");
+        assert_eq!(allowed("2027-04-01"), "12");
+        run("leave type Casual --pay paid --yearly 11");
+        assert_eq!(allowed("2026-12-31"), "11");
+    }
+
+    #[test]
+    fn renumbering_keeps_branch_series_and_opening_bills() {
+        let desk = gst_company("renumber-branches");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("gst set-registration Mumbai --gstin 27AAGCB7383J1Z8 --invoice-prefix MH/{fy}/");
+        run("ledger create Old --under \"Sundry Debtors\" --opening 500");
+        run("ledger opening-bills Old --bill \"1;amount=500;date=2026-02-10\"");
+        let bill = |number: &str, day: &str, more: &str| {
+            run(&format!("invoice create --kind sale --party \"Mumbai Co\" --number {number} --date {day} --line \"Lamp; qty=2; rate=500\" {more}"));
+        };
+        bill("9", "2026-06-05", "");
+        bill("8", "2026-06-06", "");
+        bill("MH/26-27/5", "2026-06-07", "--gst-registration Mumbai");
+        bill("MH/26-27/4", "2026-06-08", "--gst-registration Mumbai");
+        let changes = run("voucher renumber sales --from 2026-04-01")["changes"].clone();
+        let new: Vec<_> = changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["new"].as_str().unwrap())
+            .collect();
+        // Each GSTIN keeps its own series, and the opening bill its number.
+        assert_eq!(new, ["1", "2", "MH/26-27/1", "MH/26-27/2"]);
+        let open = ["report", "outstanding", "--as-of", "2026-06-30"];
+        assert_eq!(desk.row(&open, "party", "Old")["bill"], "1");
+    }
+
+    #[test]
+    fn undo_puts_transfers_and_opening_bills_back() {
+        let desk = Desk::new("undo-new-features");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("godown create Shop");
+        let godowns = run("godown list").to_string();
+        let main = if godowns.contains("Main Location") {
+            "Main Location"
+        } else {
+            "Main"
+        };
+        let stock = || run("report stock --by godown --from 2026-04-01 --to 2026-05-31");
+        let sheet = || run("report balance-sheet --layout schedule-iii --as-of 2026-05-31");
+        let before = (stock(), sheet());
+        run(&format!("item transfer Bolt --from \"{main}\" --to Shop --qty 40 --reason Display --date 2026-05-02 --extra-cost 50"));
+        let after = (stock(), sheet());
+        assert!(after != before);
+        run("undo");
+        assert_eq!((stock(), sheet()), before);
+        run("redo");
+        assert_eq!((stock(), sheet()), after);
+
+        run("ledger create Old --under \"Sundry Creditors\" --opening \"300 Cr\"");
+        let open = || run("report outstanding --as-of 2026-05-31 --party Old");
+        let trial = || run("report trial-balance --from 2026-04-01 --to 2026-05-31");
+        let (bills, balances) = (open(), trial());
+        run("ledger opening-bills Old --bill \"A1;amount=100;date=2026-02-01\" --bill \"A2;amount=200;date=2026-02-02\"");
+        assert_eq!(trial(), balances);
+        assert!(open() != bills);
+        run("undo");
+        assert_eq!(open(), bills);
+        run("redo");
+        assert_eq!(trial(), balances);
+        run("audit verify");
+    }
+
+    #[test]
+    fn a_posted_held_voucher_can_be_deleted() {
+        let desk = Desk::new("delete-held");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let balances = || run("report trial-balance --from 2026-04-01 --to 2026-05-31");
+        let before = balances();
+        run(
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Bolt;qty=5;rate=20" --hold optional"#,
+        );
+        let voucher = run("held post 1")["id"].to_string();
+        let posted = balances();
+        assert!(posted != before);
+        run(&format!("voucher delete {voucher}"));
+        assert_eq!(balances(), before);
+        assert!(run("held list")["rows"].as_array().unwrap().is_empty());
+        assert_eq!(run("held list --all")["rows"].as_array().unwrap().len(), 1);
+        desk.refused(&["held", "post", "1"], 1, "");
+        run("undo");
+        assert_eq!(balances(), posted);
+    }
+
+    #[test]
+    fn unpaid_leave_waits_for_the_salary_to_be_deleted() {
+        let desk = Desk::new("leave-after-salary");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create Salaries --under "Indirect Expenses""#,
+            r#"ledger create Payable --under "Current Liabilities""#,
+            "pay-head create Basic --kind earning --ledger Salaries",
+            "employee create Ravi --code E1 --payable Payable --joined 2026-04-01",
+            r#"salary set E1 --from 2026-04-01 --line "Basic;amount=30000""#,
+            "leave type Absent --pay unpaid",
+            "payroll run 2026-04",
+        ] {
+            run(line);
+        }
+        let leave = "leave set E1 --month 2026-04 --type Absent --days 3";
+        let split = words(leave);
+        let split: Vec<_> = split.iter().map(String::as_str).collect();
+        desk.refused(&split, 1, "already posted");
+        // Another month is free, and so is this one without its salary.
+        run("leave set E1 --month 2026-05 --type Absent --days 1");
+        run("undo");
+        run("undo");
+        run(leave);
+        let paid = run("payroll run 2026-04");
+        assert_eq!(paid["salaries"][0]["gross"], "27000.00");
+    }
+
+    #[test]
+    fn boxes_reach_journals_arrivals_and_amended_orders() {
+        let desk = Desk::new("more-boxes");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "godown create Shop",
+            "item unit Bolt --unit Box --holds 12",
+            r#"stock journal --out "Bolt;qty=1 Box" --date 2026-05-01"#,
+            r#"stock dispatch Bolt --from Main --to Shop --qty "3 Box" --number L1 --reason Display --date 2026-05-02"#,
+            r#"stock arrive L1 --qty "2 Box" --date 2026-05-03"#,
+            r#"order create --kind sale --party Asha --number O1 --date 2026-05-03 --line "Bolt;qty=1;rate=20""#,
+            r#"order amend O1 --line "Bolt;qty=2 Box;rate=240" --reason More"#,
+        ] {
+            run(line);
+        }
+        let shown = run("order show O1");
+        assert_eq!(shown["total"], "480.00");
+        let table = run("report stock --by godown --only Shop --from 2026-04-01 --to 2026-05-31");
+        assert_eq!(
+            crate::parse_amount(table["rows"][1]["quantity"].as_str().unwrap()).unwrap(),
+            2400
+        );
+    }
+
+    #[test]
+    fn actual_cost_reports_include_freight_between_godowns() {
+        let desk = Desk::new("actual-freight");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("godown create Shop");
+        run("item transfer Bolt --from Main --to Shop --qty 40 --reason Display --date 2026-05-02 --extra-cost 50");
+        run("item adjust Bolt --qty 20 --value 260 --reason Found --date 2026-05-05");
+        run(
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Bolt;qty=30;rate=20""#,
+        );
+        let store = crate::Store::open(&desk.0).unwrap();
+        let day = "2026-05-31";
+        use crate::actual_cost::ActualCostMethod::{Fifo, WeightedAverage};
+        for (method, name) in [(Fifo, "fifo"), (WeightedAverage, "average")] {
+            let table = run(&format!(
+                "report stock --from 2026-04-01 --to {day} --valued-at {name}"
+            ));
+            let last = table["rows"].as_array().unwrap().last().unwrap().clone();
+            let whole =
+                i128::from(crate::parse_amount(last["closing_value"].as_str().unwrap()).unwrap());
+            let report = store
+                .stock_valuation_at_actual_cost(1, day, method)
+                .unwrap();
+            assert_eq!(report.known_value, whole, "{name}");
+            // What was sold took the rest of the cost.
+            let sold = store
+                .sales_at_actual_cost(1, None, Some(day), method)
+                .unwrap();
+            assert_eq!(sold.cost_of_sales + whole, 131_000, "{name}");
+        }
+        let fifo = store
+            .stock_valuation_at_actual_cost(1, day, Fifo)
+            .unwrap()
+            .known_value;
+        let aged = store.stock_ageing(1, day, [10, 20, 30]).unwrap();
+        let bands = aged.rows[0].breakdown.as_ref().unwrap().bands;
+        assert_eq!(
+            bands
+                .iter()
+                .map(|band| band.fifo_value.unwrap())
+                .sum::<i128>(),
+            fifo
+        );
+    }
+
+    #[test]
+    fn a_failing_held_voucher_does_not_stop_the_others() {
+        let desk = Desk::new("helddue");
+        desk.traders();
+        for date in ["2026-05-10", "2026-05-20"] {
+            desk.ok(&[
+                "held",
+                "create",
+                "--hold",
+                "post-dated",
+                "--type",
+                "payment",
+                "--debit",
+                "Metro=10",
+                "--credit",
+                "Bank=10",
+                "--date",
+                date,
+            ]);
+        }
+        desk.ok(&[
+            "company",
+            "lock",
+            "--through",
+            "2026-05-15",
+            "--reason",
+            "Filed",
+        ]);
+        let made = desk.ok(&["held", "post-due", "--as-of", "2026-05-31"]);
+        assert_eq!(made["vouchers"].as_array().unwrap().len(), 1, "{made}");
+        assert_eq!(made["failed"][0]["held"], 1, "{made}");
+        assert!(
+            made["message"]
+                .as_str()
+                .unwrap()
+                .contains("Held voucher 1: "),
+            "{made}"
+        );
+        assert_eq!(
+            desk.row(&["ledger", "list"], "name", "Metro")["balance"],
+            "10.00"
+        );
+        desk.refused(
+            &["held", "post-due", "--as-of", "2026-05-31"],
+            1,
+            "None was posted",
+        );
+    }
+
+    #[test]
+    fn a_foreign_bill_of_a_journal_is_settled_and_differences_are_listed() {
+        let desk = Desk::new("foreignref");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let balance = |name: &str| desk.row(&["ledger", "list"], "name", name)["balance"].clone();
+        run("currency create USD");
+        run("currency rate USD --rate 80 --date 2026-05-01");
+        run(r#"ledger create Exchange --under "Indirect Incomes""#);
+        run("currency post USD --type journal --date 2026-05-02 --debit Asha=100 --credit Sales=100 --bill Asha=J1");
+        run("party receive --party Asha --bank Bank --currency USD --exchange-rate 85 --date 2026-05-10 --bill J1=40 --exchange-ledger Exchange");
+        assert_eq!(balance("Exchange"), "-200.00");
+        assert_eq!(balance("Asha"), "4800.00");
+        run("currency rate USD --rate 82 --date 2026-05-31");
+        let row = || {
+            desk.row(
+                &["currency", "differences", "--as-of", "2026-05-31"],
+                "party",
+                "Asha",
+            )
+        };
+        assert_eq!(row()["realised"], "200.00");
+        assert_eq!(row()["unrealised"], "120.00");
+        assert_eq!(row()["not_yet_posted"], "120.00");
+        run("currency revalue --ledger Exchange --date 2026-05-31");
+        assert_eq!(row()["total"], "320.00");
+        assert_eq!(row()["not_yet_posted"], "0.00");
+        assert_eq!(balance("Exchange"), "-320.00");
+    }
+
+    #[test]
+    fn an_overdrawn_bank_is_a_borrowing_in_schedule_three() {
+        let desk = Desk::new("schedule-overdrawn");
+        desk.traders();
+        let pay =
+            "voucher post --type payment --date 2026-05-01 --debit Rent=1500 --credit Bank=1500";
+        desk.ok(&pay.split(' ').collect::<Vec<_>>());
+        let usual = ["report", "balance-sheet", "--as-of", "2026-05-31"];
+        let layout = [&usual[..], &["--layout", "schedule-iii"]].concat();
+        let cents = |args: &[&str], name: &str| -> i64 {
+            let amount = desk.row(args, "particulars", name)["amount"].clone();
+            amount.as_str().unwrap().replace('.', "").parse().unwrap()
+        };
+        assert_eq!(cents(&layout, "Short-term borrowings"), 50000);
+        let assets = cents(&layout, "Assets");
+        assert_eq!(assets, cents(&layout, "Equity and liabilities"));
+        assert_eq!(assets, cents(&usual, "Assets") + 50000);
+    }
+
+    #[test]
+    fn the_trial_balance_takes_a_budget_of_a_cost_centre() {
+        let desk = Desk::new("centre-budget");
+        desk.traders();
+        let ok = |line: &str| desk.ok(&line.split(' ').collect::<Vec<_>>());
+        ok("centre create Shop");
+        let rent =
+            ok("voucher post --type payment --date 2026-04-05 --debit Rent=500 --credit Bank=500");
+        let id = rent["id"].to_string();
+        ok(&format!(
+            "centre allocate {id} --ledger Rent --share Shop=250"
+        ));
+        ok("budget create Plan --from 2026-04-01 --to 2026-04-30 --target Rent=300 --centre Shop");
+        let table = "report trial-balance --from 2026-04-01 --to 2026-04-30 --budget Plan";
+        let table: Vec<&str> = table.split(' ').collect();
+        let rent = desk.row(&table, "particulars", "Rent");
+        assert_eq!(rent["debit"], "500.00");
+        assert_eq!(rent["budget"], "300.00");
+        assert_eq!(rent["better_or_worse"], "50.00");
+        let report = desk.row(&["budget", "report"], "ledger", "Rent");
+        assert_eq!(report["better_or_worse"], rent["better_or_worse"]);
+        assert_eq!(
+            desk.row(&table, "particulars", "Total")["better_or_worse"],
+            "50.00"
+        );
+    }
+
+    #[test]
+    fn companies_combine_under_the_heads_of_schedule_three() {
+        let desk = Desk::new("schedule-combined");
+        desk.traders();
+        let ok = |line: &str| {
+            let words: Vec<String> = line.split(' ').map(|word| word.replace('_', " ")).collect();
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        ok("voucher post --type payment --date 2026-05-01 --debit Rent=200 --credit Bank=200");
+        ok("company create South");
+        ok("--company South ledger create Till --under Cash-in-Hand");
+        ok("--company South ledger create Loan --under Secured_Loans");
+        ok("--company South ledger create Fees --under Indirect_Incomes");
+        ok("--company South voucher post --type receipt --date 2026-05-01 --debit Till=700 --credit Loan=700");
+        ok("--company South voucher post --type receipt --date 2026-05-02 --debit Till=50 --credit Fees=50");
+        let period = "--from 2026-04-01 --to 2026-05-31";
+        let find = |table: &Value, name: &str| -> (usize, Value) {
+            let rows = table["rows"].as_array().unwrap();
+            let at = rows
+                .iter()
+                .position(|row| row["particulars"] == name)
+                .unwrap_or_else(|| panic!("{name}: {table}"));
+            (at, rows[at]["total"].clone())
+        };
+        let usual = ok(&format!("combined report {period}"));
+        let sheet = ok(&format!("combined report {period} --layout schedule-iii"));
+        let (assets, total) = find(&sheet, "Assets");
+        assert_eq!(total, find(&usual, "Assets").1);
+        assert_eq!(total, find(&sheet, "Equity and liabilities").1);
+        let (loans, amount) = find(&sheet, "Long-term borrowings");
+        assert_eq!(amount, "700.00");
+        assert!(loans < assets && assets < find(&sheet, "Cash and cash equivalents").0);
+        let profit = format!("combined report --statement profit-loss {period}");
+        let usual = ok(&profit);
+        let heads = ok(&format!("{profit} --layout schedule-iii"));
+        assert_eq!(
+            find(&heads, "Profit for the period").1,
+            find(&usual, "Net profit").1
+        );
+        assert!(find(&heads, "Other income").0 < find(&heads, "Total income").0);
+        desk.refused(
+            &["combined", "report", "--cancel", "--layout", "schedule-iii"],
+            1,
+            "without --cancel",
+        );
+    }
+
+    #[test]
+    fn many_notes_print_as_one_document() {
+        let desk = Desk::new("note-run");
+        desk.traders();
+        for (number, date) in [
+            ("DN1", "2026-05-03"),
+            ("DN2", "2026-05-04"),
+            ("DN3", "2026-05-20"),
+        ] {
+            desk.ok(&[
+                "note",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                "Asha",
+                "--number",
+                number,
+                "--date",
+                date,
+                "--line",
+                "Bolt; qty=2; rate=50",
+            ]);
+        }
+        let print = |to: &str| {
+            let page = desk.ok(&[
+                "note",
+                "print-run",
+                "--from",
+                "2026-05-01",
+                "--to",
+                to,
+                "--format",
+                "html",
+            ]);
+            page.as_str().unwrap().to_owned()
+        };
+        let page = print("2026-05-10");
+        assert!(page.contains("DN1") && page.contains("DN2") && !page.contains("DN3"));
+        assert!(page.contains("border-collapse"), "the style is kept");
+        assert_eq!(page.matches("<body>").count(), 1);
+        assert_eq!(page.matches("break-after:page").count(), 1);
+        desk.ok(&[
+            "note",
+            "reverse",
+            "DN2",
+            "--date",
+            "2026-05-21",
+            "--reason",
+            "Wrong",
+        ]);
+        let page = print("2026-05-31");
+        assert!(page.contains("DN3") && !page.contains("DN2"));
+        desk.refused(
+            &[
+                "note",
+                "print-run",
+                "--kind",
+                "purchase",
+                "--from",
+                "2026-05-01",
+                "--to",
+                "2026-05-31",
+            ],
+            1,
+            "no notes",
+        );
+    }
+
+    #[test]
+    fn statements_of_all_customers_print_as_one_document() {
+        let desk = Desk::new("statement-run");
+        desk.traders();
+        for name in ["Ravi", "Quiet"] {
+            desk.ok(&["ledger", "create", name, "--under", "Sundry Debtors"]);
+        }
+        for (party, number, date, qty) in [
+            ("Asha", "S1", "2026-04-10", "3"),
+            ("Asha", "S2", "2026-05-10", "2"),
+            ("Ravi", "S3", "2026-05-11", "1"),
+        ] {
+            let line = format!("Bolt; qty={qty}; rate=50");
+            desk.ok(&[
+                "invoice", "create", "--kind", "sale", "--party", party, "--number", number,
+                "--date", date, "--line", &line,
+            ]);
+        }
+        let period = ["--from", "2026-05-01", "--to", "2026-05-31"];
+        let page = desk.ok(&[&["letter", "statement", "--format", "html"][..], &period].concat());
+        let page = page.as_str().unwrap();
+        assert_eq!(page.matches("break-after:page").count(), 1);
+        assert!(!page.contains("Quiet") && !page.contains("Metro"));
+        let sheets: Vec<_> = page
+            .split("<h1>Statement of account</h1>")
+            .skip(1)
+            .collect();
+        assert_eq!(sheets.len(), 2);
+        // Each closes with the balance of the ledger report.
+        for (sheet, (party, closing)) in sheets.iter().zip([("Asha", "250.00"), ("Ravi", "50.00")])
+        {
+            assert!(sheet.contains(party), "{sheet}");
+            assert!(sheet.contains(&format!("{closing} Dr")), "{sheet}");
+            let report = desk.ok(&[&["report", "ledger", party][..], &period].concat());
+            let report = report.to_string();
+            assert!(report.contains(closing), "{report}");
+        }
+        desk.refused(
+            &[&["letter", "statement", "--kind", "supplier"][..], &period].concat(),
+            1,
+            "no statements",
+        );
+    }
+
+    #[test]
+    fn payroll_returns_follow_the_month_the_leave_and_what_is_owed() {
+        let desk = Desk::new("returns-2");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create Salaries --under "Indirect Expenses""#,
+            r#"ledger create Payable --under "Current Liabilities""#,
+            r#"ledger create Insurance --under "Current Liabilities""#,
+            r#"ledger create Till --under "Cash-in-Hand""#,
+            "pay-head create Basic --kind earning --ledger Salaries",
+            "pay-head create ESI --kind deduction --ledger Insurance",
+            "pay-head use ESI --for esi",
+            "employee create Ravi --code E1 --payable Payable --joined 2026-04-01",
+            "employee details E1 --esi-number 1234567890",
+            r#"salary set E1 --from 2026-04-01 --line "Basic;amount=15000" --line "ESI;amount=100""#,
+            "leave type Absent --pay unpaid",
+            "leave set E1 --month 2026-04 --type Absent --days 2",
+            "payroll run 2026-04 --date 2026-05-03",
+        ] {
+            run(line);
+        }
+        let sheet = run("payroll esi 2026-04");
+        let days = sheet["rows"][0]["no_of_days"].to_string();
+        assert_eq!(days.trim_matches('"'), "28", "{sheet}");
+        run("payroll pay 1 --bank Till --amount 3900 --date 2026-05-04");
+        assert_eq!(
+            run("payroll transfer 2026-04")["rows"][0]["amount"],
+            "10000.00"
+        );
+        run("payroll pay --month 2026-04 --bank Till --date 2026-05-05");
+        let rows = run("payroll transfer 2026-04")["rows"].to_string();
+        assert!(!rows.contains("Ravi"), "{rows}");
+    }
+
+    #[test]
+    fn a_tds_deposit_goes_where_the_deduction_was_posted() {
+        let desk = Desk::new("tds-ledger-changed");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger create Before --under \"Duties & Taxes\"");
+        run("ledger create After --under \"Duties & Taxes\"");
+        run("tds setup --ledger Before");
+        run("ledger update Metro --pan AAAFM1234K");
+        run("tds deduct --section Contracts --party Metro --amount 40000 --date 2026-05-02");
+        let balance = |name: &str| desk.row(&["ledger", "list"], "name", name)["balance"].clone();
+        assert_ne!(balance("Before"), "0.00");
+        run("tds section Contracts --ledger After");
+        run("tds deposit --section Contracts --up-to 2026-05-31 --bank Bank --challan 34 --branch-code 0510001 --date 2026-06-06");
+        assert_eq!(balance("Before"), "0.00");
+        assert_eq!(balance("After"), "0.00");
     }
 }

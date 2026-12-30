@@ -276,6 +276,24 @@ impl Store {
         detail: Detail,
         cancelling: Option<&Cancelling>,
     ) -> Result<ReportTable> {
+        self.combined_with_layout(companies, statement, period, detail, cancelling, false)
+    }
+
+    /// The same, under the heads of Schedule III when asked.
+    pub fn combined_with_layout(
+        &self,
+        companies: &[i64],
+        statement: Statement,
+        period: &Period,
+        detail: Detail,
+        cancelling: Option<&Cancelling>,
+        schedule: bool,
+    ) -> Result<ReportTable> {
+        if schedule && (cancelling.is_some() || statement == Statement::TrialBalance) {
+            return Err(Error::Validation(
+                "--layout schedule-iii is for the balance sheet and the profit and loss, without --cancel".into(),
+            ));
+        }
         if companies.len() < 2 {
             return Err(Error::Validation("Choose at least two companies".into()));
         }
@@ -291,6 +309,14 @@ impl Store {
             tables.push(match statement {
                 Statement::TrialBalance => {
                     self.trial_balance_table(*company, period, detail, None)?
+                }
+                Statement::ProfitAndLoss if schedule => self.schedule_three_profit_table(
+                    *company,
+                    std::slice::from_ref(period),
+                    detail,
+                )?,
+                Statement::BalanceSheet if schedule => {
+                    self.schedule_three_table(*company, std::slice::from_ref(&period.to), detail)?
                 }
                 Statement::ProfitAndLoss => {
                     self.profit_and_loss_table(*company, std::slice::from_ref(period), detail)?

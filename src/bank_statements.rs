@@ -208,7 +208,8 @@ pub fn read_statement(bytes: &[u8]) -> Result<Vec<StatementRow>> {
         let amount = if c.amount.is_some() {
             let value = read(c.amount)?;
             let side = cell(c.side).to_lowercase();
-            if side.starts_with('d') || side.starts_with("wi") {
+            let deposit = side.starts_with("dep");
+            if side.starts_with('d') && !deposit || side.starts_with("wi") {
                 -value.abs()
             } else {
                 value
@@ -365,7 +366,7 @@ impl Store {
                 .filter_map(|(index, o)| {
                     // A cheque can clear months later, but not before its date.
                     let late = (day - o.date).num_days();
-                    (-3..=180).contains(&late).then(|| {
+                    (0..=180).contains(&late).then(|| {
                         let named = o.instrument.len() >= 4 && text.contains(&o.instrument);
                         let score =
                             usize::from(named) * 100 + o.words.intersection(&said).count() * 10;

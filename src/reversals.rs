@@ -61,6 +61,13 @@ impl Store {
         tx.change("INSERT INTO vouchers(company_id, kind, reference, date, narration) VALUES (?1, ?2, ?3, ?4, ?5)", params![company, VoucherKind::Journal.as_str(), reference, date_text, format!("Reversal of voucher {original}: {reason}")])?;
         let reversal = tx.last_insert_rowid();
         write_counter_postings(&tx, company, original, reversal, &reversed)?;
+        // Bills it settled are open again, and bills it started are closed.
+        tx.change(
+            "INSERT INTO bill_references(company_id, voucher_id, ledger_id, kind, name, amount)
+             SELECT company_id, ?1, ledger_id, CASE kind WHEN 'On Account' THEN kind ELSE 'Agst Ref' END, name, -amount
+             FROM bill_references WHERE company_id = ?2 AND voucher_id = ?3",
+            params![reversal, company, original],
+        )?;
         let orders =
             crate::invoice_returns::reverse_movements(&tx, company, original, date, reason)?;
         tx.change("INSERT INTO voucher_reversals(company_id, original_voucher_id, reversal_voucher_id, reason) VALUES (?1, ?2, ?3, ?4)", params![company, original, reversal, reason])?;

@@ -27,6 +27,25 @@ const JOURNAL: Arg = arg("journal", Name, "Stock journal number or id")
 const DISPATCH: Arg = arg("dispatch", Name, "Dispatch number or id").must().bare();
 const MOVES: &str = "Item; qty=10; godown=...; batch=...; amount=500";
 
+const EXTRA: Arg = arg(
+    "extra-cost",
+    Amount,
+    "Freight and the like, added to the value of the stock. Enter its payment as usual",
+);
+
+fn extra_cost(c: &Context<'_>) -> Result<Option<i64>> {
+    let extra = c
+        .optional("extra-cost")
+        .map(crate::parse_amount)
+        .transpose()?;
+    if extra.is_some_and(|extra| extra <= 0) {
+        return Err(Error::Validation(
+            "The extra cost must be more than zero".into(),
+        ));
+    }
+    Ok(extra)
+}
+
 pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "stock journal",
@@ -140,6 +159,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("to", Name, "Godown it is meant for").must(),
             arg("batch", Name, "Batch"),
             arg("number", Text, "Dispatch or lorry receipt number").must(),
+            EXTRA,
             REASON,
             DATE,
         ],
@@ -152,11 +172,15 @@ pub(super) const COMMANDS: &[Command] = &[
                 from_location_id: c.godown(company, Some(c.text("from")))?,
                 to_location_id: c.godown(company, Some(c.text("to")))?,
                 date: c.date_or_today("date")?,
-                quantity: parse_quantity(c.text("qty"))?,
+                quantity: super::trade::packed_quantity(c, company, item, c.text("qty"))?.0,
                 reference: c.text("number").to_owned(),
                 reason: c.text("reason").to_owned(),
             };
+            let extra = extra_cost(c)?;
             let id = c.store.dispatch_stock(company, &draft)?;
+            if let Some(extra) = extra {
+                c.store.set_stock_dispatch_cost(company, id, extra)?;
+            }
             done(id, format!("{} is on its way", draft.reference))
         },
     },
@@ -174,10 +198,17 @@ pub(super) const COMMANDS: &[Command] = &[
                 "Arrival number. Defaults to one made from the dispatch number",
             ),
             arg("reason", Text, "Reason"),
+            EXTRA,
             DATE,
         ],
         run: |c| {
             let company = c.company()?;
+            let extra = extra_cost(c)?;
+            if extra.is_some() && c.flag("returned") {
+                return Err(Error::Validation(
+                    "Goods that came back take no extra cost. Enter it as an expense".into(),
+                ));
+            }
             let sent = c.store.stock_dispatches(company, None)?;
             let list: Vec<_> = sent.iter().map(|d| (d.id, d.reference.clone())).collect();
             let id = by_number("dispatch", c.text("dispatch"), &list)?;
@@ -189,7 +220,10 @@ pub(super) const COMMANDS: &[Command] = &[
             let draft = StockArrivalDraft {
                 date: c.date_or_today("date")?,
                 quantity: match c.optional("qty") {
-                    Some(text) => parse_quantity(text)?,
+                    Some(text) => {
+                        let item = c.item_named(company, &on_way.item)?;
+                        super::trade::packed_quantity(c, company, item, text)?.0
+                    }
                     None => on_way.in_transit(),
                 },
                 returned,
@@ -206,6 +240,9 @@ pub(super) const COMMANDS: &[Command] = &[
                     .to_owned(),
             };
             let arrival = c.store.record_stock_arrival(company, id, &draft)?;
+            if let Some(extra) = extra {
+                c.store.set_stock_arrival_cost(company, arrival, extra)?;
+            }
             done(arrival, "Arrival saved")
         },
     },
@@ -437,14 +474,15 @@ fn journal(c: &mut Context<'_>) -> Result<Output> {
         for value in c.list(name) {
             let map = fields(value, "item", &["qty", "godown", "batch", "amount"])?;
             let item = c.item_named(company, field(&map, "item").unwrap_or_default())?;
-            let quantity = field(&map, "qty")
+            let text = field(&map, "qty")
                 .ok_or_else(|| Error::Validation(format!("A line needs qty: {value}")))?;
+            let (quantity, _) = super::trade::packed_quantity(c, company, item, text)?;
             lines.push(StockJournalLineDraft {
                 side,
                 item_id: item,
                 location_id: c.godown(company, field(&map, "godown"))?,
                 batch_id: batch(c, company, item, field(&map, "batch"))?,
-                quantity: parse_quantity(quantity)?,
+                quantity,
                 amount: field(&map, "amount").map(amount).transpose()?,
             });
         }
@@ -599,14 +637,15 @@ fn amend(c: &mut Context<'_>) -> Result<Output> {
                 let old = before.iter().find(|l| l.item_id == item);
                 let missing =
                     |key: &str| Error::Validation(format!("A new line needs {key}: {value}"));
+                let (quantity, holds) = match field(&map, "qty") {
+                    Some(text) => super::trade::packed_quantity(c, company, item, text)?,
+                    None => (old.map(|l| l.quantity).ok_or_else(|| missing("qty"))?, 1000),
+                };
                 Ok(OrderLine {
                     item_id: item,
-                    quantity: match field(&map, "qty") {
-                        Some(text) => parse_quantity(text)?,
-                        None => old.map(|l| l.quantity).ok_or_else(|| missing("qty"))?,
-                    },
+                    quantity,
                     unit_price: match field(&map, "rate") {
-                        Some(text) => amount(text)?,
+                        Some(text) => super::trade::unit_price(amount(text)?, holds)?,
                         None => old.map(|l| l.unit_price).ok_or_else(|| missing("rate"))?,
                     },
                 })

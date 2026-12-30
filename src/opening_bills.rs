@@ -188,14 +188,14 @@ pub(crate) fn clearing_postings(
 }
 
 impl Store {
-    /// Put bills in the place of a party's opening balance. They must add up
-    /// to it. Returns the invoices.
+    /// Put bills in the place of a party's opening balance. An amount below
+    /// zero is an advance. They must net to the balance. Returns how many.
     pub fn split_opening_balance(
         &mut self,
         company: i64,
         ledger: i64,
         bills: &[OpeningBillDraft],
-    ) -> Result<Vec<i64>> {
+    ) -> Result<usize> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -210,7 +210,11 @@ impl Store {
                 Error::Validation("Enter the opening balance first, then its bills".into())
             })?;
         let total: i128 = bills.iter().map(|bill| i128::from(bill.amount)).sum();
-        let owed = i128::from(balance).abs();
+        let (kind, sign) = match ledger_category(&tx, company, ledger)? {
+            Category::Liability => (InvoiceKind::Purchase, -1),
+            _ => (InvoiceKind::Sale, 1),
+        };
+        let owed = i128::from(balance) * sign;
         if total != owed {
             return Err(Error::Validation(format!(
                 "The bills add up to {} but the opening balance is {}",
@@ -218,24 +222,43 @@ impl Store {
                 crate::tables::grouped(owed, 2, true)
             )));
         }
-        let kind = if balance > 0 {
-            InvoiceKind::Sale
-        } else {
-            InvoiceKind::Purchase
-        };
         crate::masters::drop_opening(&tx, company, ledger)?;
-        let mut made = Vec::with_capacity(bills.len());
+        let control = opening::ensure_control(&tx, company)?;
         for bill in bills {
+            if bill.amount < 0 {
+                let reference = required(&bill.reference, "Reference of the advance")?;
+                crate::advances::insert_opening_party_advance(
+                    &tx,
+                    company,
+                    &crate::advances::AdvanceDraft {
+                        kind,
+                        party_ledger_id: ledger,
+                        bank_ledger_id: control,
+                        date: date.clone(),
+                        reference: reference.to_owned(),
+                        amount: -bill.amount,
+                        narration: "Opening advance".into(),
+                    },
+                    &crate::advances::AdvanceSourceBill {
+                        kind: "Advance".into(),
+                        reference: Some(reference.to_owned()),
+                        due_date: bill.due_date.clone(),
+                        credit_days: bill.credit_days,
+                    },
+                    parse_date(&bill.original_date)?,
+                )?;
+                continue;
+            }
             let bill = OpeningBillDraft {
                 kind,
                 party_ledger_id: ledger,
                 opening_date: date.clone(),
                 ..bill.clone()
             };
-            made.push(insert_opening_bill(&tx, company, &bill)?);
+            insert_opening_bill(&tx, company, &bill)?;
         }
         tx.commit()?;
-        Ok(made)
+        Ok(bills.len())
     }
 
     pub fn post_opening_bill(&mut self, company: i64, draft: &OpeningBillDraft) -> Result<i64> {

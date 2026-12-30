@@ -110,6 +110,23 @@ pub(crate) fn migrate_series(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The same for its credit and debit notes.
+pub(crate) fn migrate_note_series(conn: &Connection) -> Result<()> {
+    for column in ["credit_note_prefix", "debit_note_prefix"] {
+        let there: bool = conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gst_registrations') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            conn.execute_batch(&format!(
+                "ALTER TABLE gst_registrations ADD COLUMN {column} TEXT NOT NULL DEFAULT '';"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registration {
     pub id: i64,
@@ -124,6 +141,21 @@ pub struct Registration {
     pub opening: TaxTotals,
     /// Text before its sales invoice numbers. Blank shares the company's series.
     pub invoice_prefix: String,
+    /// The same for its credit and debit notes.
+    pub credit_note_prefix: String,
+    pub debit_note_prefix: String,
+}
+
+impl Registration {
+    /// Text before the numbers of a kind of voucher, or nothing.
+    pub(crate) fn prefix(&self, kind: VoucherKind) -> &str {
+        match kind {
+            VoucherKind::Sales => self.invoice_prefix.trim(),
+            VoucherKind::CreditNote => self.credit_note_prefix.trim(),
+            VoucherKind::DebitNote => self.debit_note_prefix.trim(),
+            _ => "",
+        }
+    }
 }
 
 pub(crate) fn mark_voucher(
@@ -156,12 +188,13 @@ pub(crate) fn registration_of(conn: &Connection, voucher: i64) -> Result<i64> {
 pub(crate) fn save_registration(conn: &Connection, company: i64, r: &Registration) -> Result<i64> {
     let state = state_code(&r.state).or_else(|| state_code(&r.gstin));
     Ok(conn.read_row(
-        "INSERT INTO gst_registrations(company_id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess, invoice_prefix)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "INSERT INTO gst_registrations(company_id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess, invoice_prefix, credit_note_prefix, debit_note_prefix)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(company_id, name) DO UPDATE SET gstin = excluded.gstin, region = excluded.region,
             address = excluded.address, postal_code = excluded.postal_code, registration_type = excluded.registration_type,
             igst = excluded.igst, cgst = excluded.cgst, sgst = excluded.sgst, cess = excluded.cess,
-            invoice_prefix = excluded.invoice_prefix
+            invoice_prefix = excluded.invoice_prefix,
+            credit_note_prefix = excluded.credit_note_prefix, debit_note_prefix = excluded.debit_note_prefix
          RETURNING id",
         params![
             company,
@@ -175,7 +208,9 @@ pub(crate) fn save_registration(conn: &Connection, company: i64, r: &Registratio
             r.opening.cgst,
             r.opening.sgst,
             r.opening.cess,
-            r.invoice_prefix.trim()
+            r.invoice_prefix.trim(),
+            r.credit_note_prefix.trim(),
+            r.debit_note_prefix.trim()
         ],
         |row| row.get(0),
     )?)
@@ -185,7 +220,7 @@ impl Store {
     /// Registrations besides the company's own.
     pub fn gst_registrations(&self, company: i64) -> Result<Vec<Registration>> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess, invoice_prefix
+            "SELECT id, name, gstin, region, address, postal_code, registration_type, igst, cgst, sgst, cess, invoice_prefix, credit_note_prefix, debit_note_prefix
              FROM gst_registrations WHERE company_id = ?1 ORDER BY name",
         )?;
         let rows = statement.query_map([company], |r| {
@@ -204,6 +239,8 @@ impl Store {
                     cess: r.get(10)?,
                 },
                 invoice_prefix: r.get(11)?,
+                credit_note_prefix: r.get(12)?,
+                debit_note_prefix: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -238,12 +275,73 @@ impl Store {
                 state_code(&gstin).map(state_name).unwrap_or_default()
             )));
         }
-        self.check_invoice_prefix(company, r)?;
+        let kinds = [
+            VoucherKind::Sales,
+            VoucherKind::CreditNote,
+            VoucherKind::DebitNote,
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            self.check_prefix(company, r, kind)?;
+            self.check_prefix_unused(company, r, kind)?;
+            let prefix = r.prefix(kind);
+            if !prefix.is_empty()
+                && kinds[..index]
+                    .iter()
+                    .any(|other| r.prefix(*other).eq_ignore_ascii_case(prefix))
+            {
+                return Err(Error::Validation(
+                    "Invoices, credit notes and debit notes each need a prefix of their own".into(),
+                ));
+            }
+        }
         save_registration(&self.conn, company, r)
     }
 
-    fn check_invoice_prefix(&self, company: i64, r: &Registration) -> Result<()> {
-        let prefix = r.invoice_prefix.trim();
+    /// A prefix stays once numbers have it. Without it the main series would
+    /// take those numbers for its own and go on from them.
+    fn check_prefix_unused(&self, company: i64, r: &Registration, kind: VoucherKind) -> Result<()> {
+        let Some(before) = self
+            .gst_registrations(company)?
+            .into_iter()
+            .find(|old| old.name.eq_ignore_ascii_case(r.name.trim()))
+        else {
+            return Ok(());
+        };
+        let old = before.prefix(kind);
+        if old.is_empty() || old.eq_ignore_ascii_case(r.prefix(kind)) {
+            return Ok(());
+        }
+        // Any year will do.
+        let like = old
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+            .replace("{FY}", "____-__")
+            .replace("{fy}", "__-__")
+            + "%";
+        let used: bool = self.conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM voucher_registrations m JOIN vouchers v ON v.id = m.voucher_id
+                    WHERE m.registration_id = ?1 AND v.kind = ?2 AND v.reference LIKE ?3 ESCAPE '\\')
+                 OR EXISTS(SELECT 1 FROM cancelled_vouchers
+                    WHERE registration_id = ?1 AND type_key = lower(?4) AND reference LIKE ?3 ESCAPE '\\')",
+            params![before.id, kind.as_str(), like, crate::voucher_types::base_name(kind)],
+            |row| row.get(0),
+        )?;
+        if used {
+            let what = if kind == VoucherKind::Sales {
+                "Invoices"
+            } else {
+                "Notes"
+            };
+            return Err(Error::Validation(format!(
+                "{what} use this prefix already, so it stays"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_prefix(&self, company: i64, r: &Registration, kind: VoucherKind) -> Result<()> {
+        let prefix = r.prefix(kind);
         if prefix.is_empty() {
             return Ok(());
         }
@@ -260,11 +358,11 @@ impl Store {
                 "The invoice prefix is too long. GST allows at most 16 characters in an invoice number",
             );
         }
-        let main = self.customised_type(company, VoucherKind::Sales)?;
+        let main = self.customised_type(company, kind)?;
         let taken = main.is_some_and(|t| t.prefix.trim().eq_ignore_ascii_case(prefix))
             || self.gst_registrations(company)?.iter().any(|other| {
                 !other.name.eq_ignore_ascii_case(r.name.trim())
-                    && other.invoice_prefix.eq_ignore_ascii_case(prefix)
+                    && other.prefix(kind).eq_ignore_ascii_case(prefix)
             });
         if taken {
             return refuse("Another series has this invoice prefix already");
@@ -272,8 +370,12 @@ impl Store {
         Ok(())
     }
 
-    /// The series of sales invoices of the chosen registration, if it has one.
-    pub(crate) fn branch_series(&self, company: i64) -> Result<Option<VoucherType>> {
+    /// The series of the chosen registration for a kind of voucher, if it has one.
+    pub(crate) fn branch_series(
+        &self,
+        company: i64,
+        kind: VoucherKind,
+    ) -> Result<Option<VoucherType>> {
         let id = self.current_registration();
         if id == MAIN {
             return Ok(None);
@@ -281,10 +383,10 @@ impl Store {
         Ok(self
             .gst_registrations(company)?
             .into_iter()
-            .find(|r| r.id == id && !r.invoice_prefix.is_empty())
+            .find(|r| r.id == id && !r.prefix(kind).is_empty())
             .map(|r| {
-                let mut series = VoucherType::new("Sales", VoucherKind::Sales);
-                series.prefix = r.invoice_prefix;
+                let mut series = VoucherType::new(crate::voucher_types::base_name(kind), kind);
+                series.prefix = r.prefix(kind).to_owned();
                 series
             }))
     }

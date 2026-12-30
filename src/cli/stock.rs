@@ -192,8 +192,8 @@ pub(super) const COMMANDS: &[Command] = &[
             let godown = c.godown(company, c.optional("godown"))?;
             let text = c.text("qty");
             let quantity = match text.strip_prefix('-') {
-                Some(lost) => -parse_quantity(lost)?,
-                None => parse_quantity(text)?,
+                Some(lost) => -super::trade::packed_quantity(c, company, item, lost)?.0,
+                None => super::trade::packed_quantity(c, company, item, text)?.0,
             };
             let date = c.date_or_today("date")?;
             let reason = c.text("reason").to_owned();
@@ -230,13 +230,14 @@ pub(super) const COMMANDS: &[Command] = &[
             if extra.is_some_and(|extra| extra <= 0) {
                 return Err(Error::Validation("The extra cost must be more than zero".into()));
             }
+            let (quantity, _) = super::trade::packed_quantity(c, company, item, c.text("qty"))?;
             let id = c.store.transfer_stock(
                 company,
                 item,
                 from,
                 to,
                 &c.date_or_today("date")?,
-                parse_quantity(c.text("qty"))?,
+                quantity,
                 c.text("reason"),
             )?;
             if let Some(extra) = extra {

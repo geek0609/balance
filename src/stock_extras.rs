@@ -5,7 +5,12 @@ use chrono::NaiveDate;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 
-pub(crate) const TABLES: &[&str] = &["stock_transfer_costs", "order_line_godowns"];
+pub(crate) const TABLES: &[&str] = &[
+    "stock_transfer_costs",
+    "order_line_godowns",
+    "stock_dispatch_costs",
+    "stock_arrival_costs",
+];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -25,6 +30,24 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn migrate_transit(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stock_dispatch_costs(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            dispatch_id INTEGER NOT NULL UNIQUE REFERENCES stock_transfer_dispatches(id),
+            amount INTEGER NOT NULL CHECK(amount > 0)
+        );
+        CREATE TABLE IF NOT EXISTS stock_arrival_costs(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            arrival_id INTEGER NOT NULL UNIQUE REFERENCES stock_transfer_arrivals(id),
+            amount INTEGER NOT NULL CHECK(amount > 0)
+        );",
+    )?;
+    Ok(())
+}
+
 /// What was spent on moving each item, by date.
 pub(crate) fn transfer_costs(
     conn: &Connection,
@@ -34,7 +57,17 @@ pub(crate) fn transfer_costs(
     let mut statement = conn.prepare_cached(
         "SELECT t.item_id, t.date, c.amount FROM stock_transfer_costs c
          JOIN stock_transfers t ON t.id = c.transfer_id
-         WHERE t.company_id = ?1 ORDER BY t.date, t.id",
+         WHERE t.company_id = ?1
+         UNION ALL
+         SELECT d.item_id, d.date, c.amount FROM stock_dispatch_costs c
+         JOIN stock_transfer_dispatches d ON d.id = c.dispatch_id
+         WHERE d.company_id = ?1
+         UNION ALL
+         SELECT d.item_id, a.date, c.amount FROM stock_arrival_costs c
+         JOIN stock_transfer_arrivals a ON a.id = c.arrival_id
+         JOIN stock_transfer_dispatches d ON d.id = a.dispatch_id
+         WHERE a.company_id = ?1
+         ORDER BY 2",
     )?;
     let mut rows = statement.query([company])?;
     let mut found: HashMap<_, Vec<_>> = HashMap::new();
@@ -51,6 +84,36 @@ pub(crate) fn transfer_costs(
 }
 
 impl Store {
+    /// Add freight to the value of goods that are sent on their way.
+    pub fn set_stock_dispatch_cost(
+        &mut self,
+        company: i64,
+        dispatch: i64,
+        amount: i64,
+    ) -> Result<()> {
+        self.conn.change(
+            "INSERT INTO stock_dispatch_costs(company_id, dispatch_id, amount)
+             SELECT company_id, id, ?3 FROM stock_transfer_dispatches WHERE company_id = ?1 AND id = ?2",
+            params![company, dispatch, amount],
+        )?;
+        Ok(())
+    }
+
+    /// The same for what is paid when they arrive.
+    pub fn set_stock_arrival_cost(
+        &mut self,
+        company: i64,
+        arrival: i64,
+        amount: i64,
+    ) -> Result<()> {
+        self.conn.change(
+            "INSERT INTO stock_arrival_costs(company_id, arrival_id, amount)
+             SELECT company_id, id, ?3 FROM stock_transfer_arrivals WHERE company_id = ?1 AND id = ?2",
+            params![company, arrival, amount],
+        )?;
+        Ok(())
+    }
+
     /// Add freight and the like to the value of the goods a transfer moved.
     pub fn set_stock_transfer_cost(
         &mut self,

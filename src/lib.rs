@@ -128,7 +128,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 160;
+const SCHEMA_VERSION: i64 = 164;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -1336,6 +1336,10 @@ impl Store {
                 (158, leave::migrate),
                 (159, held::migrate_entries),
                 (160, settlement_discounts::allow_gains),
+                (161, stock_extras::migrate_transit),
+                (162, gst::migrate_note_series),
+                (163, leave::migrate_carry),
+                (164, leave::migrate_pro_rata),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

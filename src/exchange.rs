@@ -1687,13 +1687,12 @@ fn parse_imported_settlement(
             match category {
                 Category::Asset if bank.is_none() => bank = Some((ledger, *existing_id, amount)),
                 Category::Income | Category::Expense => {
-                    if (amount > 0) != (kind == InvoiceKind::Sale) {
-                        return Err(Error::Validation("discount direction differs from the cash posting".into()));
-                    }
+                    // On the other side from the cash it is a gain, kept below zero.
+                    let sign = if (amount > 0) == (kind == InvoiceKind::Sale) { 1 } else { -1 };
                     discounts.push(ImportedInvoiceAdjustment {
                         ledger,
                         existing_ledger_id: *existing_id,
-                        amount: amount.checked_abs().ok_or_else(|| Error::Validation("discount amount is too large".into()))?,
+                        amount: sign * amount.checked_abs().ok_or_else(|| Error::Validation("discount amount is too large".into()))?,
                     });
                 }
                 _ => return Err(Error::Validation(
@@ -10854,7 +10853,7 @@ mod tests {
             ),
             (
                 xml(&deposit).replace("<AMOUNT>-3</AMOUNT>", "<AMOUNT>3</AMOUNT>"),
-                "discount direction",
+                "amounts or directions are inconsistent",
             ),
             (
                 xml(&deposit).replace("<AMOUNT>-3</AMOUNT>", "<AMOUNT>-4</AMOUNT>"),
@@ -10876,6 +10875,12 @@ mod tests {
             assert!(store.apply_xml_import(&plan).is_err());
         }
         assert!(store.vouchers(company).unwrap().is_empty());
+        // A gain on the other side is taken when the totals agree.
+        let gain = xml(&deposit)
+            .replace("<AMOUNT>-3</AMOUNT>", "<AMOUNT>3</AMOUNT>")
+            .replace("<AMOUNT>-85</AMOUNT>", "<AMOUNT>-91</AMOUNT>");
+        let plan = store.preview_xml_import(company, gain.as_bytes()).unwrap();
+        assert!(plan.can_apply(), "{:?}", plan.issues());
         let plan = store
             .preview_xml_import(company, xml(&deposit).as_bytes())
             .unwrap();

@@ -121,6 +121,8 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("pincode", Text, "Postal code"),
             arg("type", Choice(&["Regular", "Composition"]), "Defaults to Regular"),
             arg("invoice-prefix", Text, "Number its sales invoices apart, with this in front, such as MH/{fy}/"),
+            arg("credit-note-prefix", Text, "The same for its credit notes, such as MHC/{fy}/"),
+            arg("debit-note-prefix", Text, "The same for its debit notes"),
             arg("opening-igst", Amount, "IGST credit when the books were opened, out of the ledger's balance"),
             arg("opening-cgst", Amount, "The same for CGST"),
             arg("opening-sgst", Amount, "The same for SGST"),
@@ -1008,6 +1010,8 @@ fn set_registration(c: &mut Context<'_>) -> Result<Output> {
         ("pincode", &mut r.postal_code),
         ("type", &mut r.kind),
         ("invoice-prefix", &mut r.invoice_prefix),
+        ("credit-note-prefix", &mut r.credit_note_prefix),
+        ("debit-note-prefix", &mut r.debit_note_prefix),
     ] {
         if let Some(text) = c.given(name) {
             text.clone_into(value);

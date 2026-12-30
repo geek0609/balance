@@ -499,6 +499,82 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "note print-run",
+        about: "Print many delivery or receipt notes as one document, each on its own page. Add --output FILE.pdf or FILE.html",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg("kind", Choice(&["sale", "purchase"]), "Delivery notes of sales, which is the default, or receipt notes of purchases"),
+            arg("party", Name, "One party"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let kind = c.optional("kind").map_or(InvoiceKind::Sale, invoice_kind);
+            let party = c
+                .optional("party")
+                .map(|_| c.ledger(company, "party"))
+                .transpose()?;
+            let mut notes = c.store.stock_notes(company, None)?;
+            // Cancelled notes are left out.
+            notes.retain(|n| {
+                n.kind == kind
+                    && n.reversed_on.is_none()
+                    && party.is_none_or(|id| id == n.party_ledger_id)
+                    && (period.from.as_str()..=period.to.as_str()).contains(&n.date.as_str())
+            });
+            if notes.is_empty() {
+                return Err(Error::Validation("There are no notes to print".into()));
+            }
+            notes.sort_by(|a, b| (&a.date, a.id).cmp(&(&b.date, b.id)));
+            let pages = notes
+                .iter()
+                .map(|n| page_text(|path| c.store.export_stock_note_html(company, n.id, path)))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Output::Page(crate::print_setup::joined(&pages, "Notes")?))
+        },
+    },
+    Command {
+        name: "letter statement",
+        about: "Statements of account for all customers as one document, each on its own page. Add --output FILE.pdf or FILE.html",
+        writes: false,
+        args: &[
+            FROM,
+            TO,
+            arg("kind", Choice(&["customer", "supplier"]), "Defaults to customers"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            let (from, to) = (Some(period.from.as_str()), Some(period.to.as_str()));
+            let group = if c.optional("kind") == Some("supplier") {
+                "Sundry Creditors"
+            } else {
+                "Sundry Debtors"
+            };
+            let mut parties = Vec::new();
+            for id in c.store.ledgers_under(company, &[group])? {
+                let account = c.store.ledger_register(company, id, from, to)?;
+                // Parties with nothing to show get no page.
+                if account.opening_balance != 0 || !account.entries.is_empty() {
+                    parties.push((account.ledger.name.to_lowercase(), id));
+                }
+            }
+            if parties.is_empty() {
+                return Err(Error::Validation("There are no statements to print".into()));
+            }
+            parties.sort();
+            let pages = parties
+                .iter()
+                .map(|(_, id)| {
+                    page_text(|path| c.store.export_ledger_statement_html(company, *id, from, to, path))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Output::Page(crate::print_setup::joined(&pages, "Statements of account")?))
+        },
+    },
+    Command {
         name: "invoice print-run",
         about: "Print many invoices as one document, each on its own page. Add --output FILE.pdf or FILE.html",
         writes: false,
@@ -854,14 +930,14 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
                     .ok_or_else(|| Error::Validation(format!("A line needs {key}: {value}")))
             };
             let item = c.item_named(company, need("item")?)?;
-            let quantity = parse_quantity(need("qty")?)?;
+            let (quantity, holds) = super::trade::packed_quantity(c, company, item, need("qty")?)?;
             Ok(OrderLine {
                 item_id: item,
                 quantity,
                 unit_price: match field(&map, "rate") {
                     // An order keeps the price after the discount.
                     Some(rate) => match field(&map, "discount") {
-                        None => amount(rate)?,
+                        None => super::trade::unit_price(amount(rate)?, holds)?,
                         Some(text) => {
                             let share = crate::gst::parse_percent(text.trim_end_matches('%'))?;
                             if !(0..=100_000).contains(&share) {
@@ -870,7 +946,8 @@ fn order_draft(c: &Context<'_>, company: i64, papers: Papers) -> Result<OrderDra
                                 ));
                             }
                             let left = i128::from(amount(rate)?) * i128::from(100_000 - share);
-                            i64::try_from((left + 50_000) / 100_000).unwrap_or(i64::MAX)
+                            let net = i64::try_from((left + 50_000) / 100_000).unwrap_or(i64::MAX);
+                            super::trade::unit_price(net, holds)?
                         }
                     },
                     None => c
@@ -1025,6 +1102,10 @@ fn note_create(c: &mut Context<'_>) -> Result<Output> {
             return Err(Error::Validation("Give --party or --order".into()));
         }
     };
+    let named = match order {
+        Some(id) => c.store.order_godowns(company, id)?,
+        None => Default::default(),
+    };
     let mut lines = Vec::new();
     for value in c.list("line") {
         let map = fields(value, "item", &["qty", "rate", "godown", "batch"])?;
@@ -1032,16 +1113,19 @@ fn note_create(c: &mut Context<'_>) -> Result<Output> {
         let ordered = detail
             .as_ref()
             .and_then(|d| d.lines.iter().find(|l| l.line.item_id == item));
+        let text = field(&map, "qty")
+            .ok_or_else(|| Error::Validation(format!("A line needs qty: {value}")))?;
+        let (quantity, holds) = super::trade::packed_quantity(c, company, item, text)?;
         lines.push(StockNoteLineDraft {
             item_id: item,
-            location_id: c.godown(company, field(&map, "godown"))?,
+            location_id: match (field(&map, "godown"), named.get(&item)) {
+                (None, Some(id)) => *id,
+                (name, _) => c.godown(company, name)?,
+            },
             batch_id: batch(c, company, item, field(&map, "batch"))?,
-            quantity: parse_quantity(
-                field(&map, "qty")
-                    .ok_or_else(|| Error::Validation(format!("A line needs qty: {value}")))?,
-            )?,
+            quantity,
             unit_price: match (field(&map, "rate"), ordered) {
-                (Some(rate), _) => amount(rate)?,
+                (Some(rate), _) => super::trade::unit_price(amount(rate)?, holds)?,
                 (None, Some(line)) => line.line.unit_price,
                 (None, None) => 0,
             },
@@ -1049,7 +1133,6 @@ fn note_create(c: &mut Context<'_>) -> Result<Output> {
     }
     if let (true, Some(detail)) = (lines.is_empty(), &detail) {
         let godown = c.godown(company, None)?;
-        let named = c.store.order_godowns(company, detail.summary.id)?;
         for l in &detail.lines {
             let open = l.line.quantity - l.fulfilled - l.preclosed;
             if open > 0 {
@@ -1178,7 +1261,11 @@ fn invoice_return(c: &mut Context<'_>) -> Result<Output> {
             } else {
                 VoucherKind::DebitNote
             };
-            c.store.next_voucher_number(company, kind, &date)?
+            // A note belongs to the GSTIN of its invoice.
+            let branch = c.store.voucher_registration(invoice.voucher_id)?;
+            c.store.under_registration(branch, |store| {
+                store.next_voucher_number(company, kind, &date)
+            })?
         }
     };
     let reason = c.text("reason").to_owned();

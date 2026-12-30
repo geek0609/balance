@@ -136,6 +136,18 @@ pub(super) fn fill(c: &mut Context<'_>, company: i64, command: &str) -> Result<(
         .map(|class| class.options)
         .unwrap_or_default();
     for (name, value) in read(command, &options)? {
+        // A percentage of a voucher class goes with the amounts of the entry.
+        if command == "voucher post" && matches!(name.as_str(), "debit" | "credit") {
+            if let (Some(Value::Array(own)), Value::Array(kept)) = (c.values.get_mut(&name), &value)
+            {
+                own.extend(
+                    kept.iter()
+                        .filter(|one| one.as_str().is_some_and(|text| text.trim().ends_with('%')))
+                        .cloned(),
+                );
+                continue;
+            }
+        }
         c.values.entry(name).or_insert(value);
     }
     Ok(())

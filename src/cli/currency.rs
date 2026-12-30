@@ -7,7 +7,7 @@ use crate::{
     },
     foreign_trade::{to_base, to_foreign},
     format_amount,
-    inventory::{InvoiceDiscount, InvoiceDraft},
+    inventory::{InvoiceDiscount, InvoiceDraft, InvoiceKind},
     tables::{ColumnKind as Column, ReportTable},
     Error, Result, VoucherKind,
 };
@@ -129,8 +129,41 @@ pub(super) const COMMANDS: &[Command] = &[
             ),
             trade::NUMBER,
             trade::NARRATION,
+            arg(
+                "bill",
+                Text,
+                "Party=bill number the voucher starts, for the party's whole amount",
+            )
+            .many(),
         ],
         run: currency_post,
+    },
+    Command {
+        name: "currency differences",
+        about: "Exchange gain or loss of each customer and supplier, realised and unrealised",
+        writes: false,
+        args: &[AS_OF],
+        run: |c| {
+            let company = c.company()?;
+            let as_of = c.date_or_today("as-of")?;
+            let every: Vec<crate::Posting> = c
+                .store
+                .ledgers(company)?
+                .iter()
+                .map(|l| crate::Posting {
+                    ledger_id: l.id,
+                    amount: 1,
+                })
+                .collect();
+            let parties: Vec<i64> = trade::party_lines(c, company, &every)?
+                .into_iter()
+                .map(|at| every[at].ledger_id)
+                .collect();
+            Ok(Output::Table(
+                c.store
+                    .exchange_difference_table(company, &as_of, &parties)?,
+            ))
+        },
     },
     Command {
         name: "currency balances",
@@ -213,7 +246,46 @@ fn currency_post(c: &mut Context<'_>) -> Result<Output> {
         postings,
     };
     let plan = c.store.preview_foreign_voucher(company, &draft)?;
+    let mut bills: Vec<crate::details::BillReference> = Vec::new();
+    for entry in c.list("bill") {
+        let (party, name) = pair(entry)?;
+        let ledger_id = c.ledger_named(company, &party)?;
+        let whole: i64 = plan
+            .lines()
+            .iter()
+            .filter(|line| line.ledger_id == ledger_id)
+            .map(|line| line.base_amount)
+            .sum();
+        if whole == 0 || bills.iter().any(|bill| bill.ledger_id == ledger_id) {
+            return Err(Error::Validation(format!(
+                "Give one bill for {party}, with an amount in the voucher"
+            )));
+        }
+        let kind = if whole > 0 {
+            InvoiceKind::Sale
+        } else {
+            InvoiceKind::Purchase
+        };
+        if c.store
+            .party_bills(company, ledger_id, kind, "9999-12-31")?
+            .iter()
+            .any(|bill| bill.number.trim().eq_ignore_ascii_case(name.trim()))
+        {
+            return Err(Error::Validation(format!(
+                "{party} already has a bill {name}"
+            )));
+        }
+        bills.push(crate::details::BillReference {
+            ledger_id,
+            kind: "New Ref".into(),
+            name: name.trim().to_owned(),
+            amount: whole,
+            bill_date: None,
+            due_date: None,
+        });
+    }
     let id = c.store.post_foreign_voucher(company, &plan)?;
+    c.store.add_bill_references(company, id, &bills)?;
     done(id, format!("Voucher {} posted", draft.reference))
 }
 

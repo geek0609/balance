@@ -318,8 +318,12 @@ impl Store {
     }
 
     /// Post every post-dated voucher whose day has come. Returns the ids of
-    /// the new vouchers.
-    pub fn post_due_vouchers(&mut self, company: i64, today: &str) -> Result<Vec<i64>> {
+    /// the new vouchers, and why each of the others was refused.
+    pub fn post_due_vouchers(
+        &mut self,
+        company: i64,
+        today: &str,
+    ) -> Result<(Vec<i64>, Vec<(i64, String)>)> {
         let today = parse_date(today)?.to_string();
         let due: Vec<_> = self
             .held_vouchers(company)?
@@ -327,17 +331,14 @@ impl Store {
             .filter(|held| held.open() && held.hold == Hold::PostDated && held.date <= today)
             .collect();
         let mut posted = Vec::new();
+        let mut failed = Vec::new();
         for held in due {
-            let voucher = self.enter_held(company, &held, None, None).map_err(|e| {
-                Error::Validation(format!(
-                    "Held voucher {}: {e}. {} before it were posted",
-                    held.id,
-                    posted.len()
-                ))
-            })?;
-            posted.push(voucher);
+            match self.enter_held(company, &held, None, None) {
+                Ok(voucher) => posted.push(voucher),
+                Err(error) => failed.push((held.id, error.to_string())),
+            }
         }
-        Ok(posted)
+        Ok((posted, failed))
     }
 
     pub fn drop_held(&mut self, company: i64, id: i64) -> Result<()> {
@@ -511,17 +512,20 @@ mod tests {
         assert!(store
             .post_due_vouchers(company, "2026-06-09")
             .unwrap()
+            .0
             .is_empty());
         assert_eq!(
             store
                 .post_due_vouchers(company, "2026-06-10")
                 .unwrap()
+                .0
                 .len(),
             1
         );
         assert!(store
             .post_due_vouchers(company, "2026-06-11")
             .unwrap()
+            .0
             .is_empty());
         assert!(store.post_held(company, later, None, None).is_err());
         assert!(store.post_held(company, accrual, None, None).is_err());

@@ -1026,7 +1026,12 @@ impl Run<'_, '_> {
                     .date
                     .clone()
                     .filter(|date| *date <= self.opening_date)
-                    .unwrap_or_else(|| self.opening_date.clone());
+                    // A bill without a date is no later than the day it was due.
+                    .unwrap_or_else(|| {
+                        source::date(&bill.credit)
+                            .filter(|due| *due < self.opening_date)
+                            .unwrap_or_else(|| self.opening_date.clone())
+                    });
                 let days = bill
                     .credit
                     .split_whitespace()
@@ -1488,6 +1493,27 @@ impl Run<'_, '_> {
                 .unwrap_or((Base::Other, None));
             let count = slot(&mut counts, base);
             counts[count].found += 1;
+            // Also for notes that are here already: a bill for them that comes
+            // later must not move the goods again.
+            if !v.cancelled
+                && !v.optional
+                && matches!(
+                    base,
+                    Base::DeliveryNote
+                        | Base::ReceiptNote
+                        | Base::RejectionsIn
+                        | Base::RejectionsOut
+                )
+            {
+                for part in v.items.iter().flat_map(|item| &item.batches) {
+                    if !part.tracking.is_empty() {
+                        tracked.insert((
+                            base == Base::DeliveryNote || base == Base::RejectionsIn,
+                            key(&part.tracking),
+                        ));
+                    }
+                }
+            }
             // Entered here first and sent to Tally.
             if crate::tally_export::is_ours(ours.as_deref(), &v.guid) {
                 counts[count].present += 1;
@@ -1514,19 +1540,6 @@ impl Run<'_, '_> {
                 self.retain(v)?;
                 counts[count].retained += 1;
                 continue;
-            }
-            if matches!(
-                base,
-                Base::DeliveryNote | Base::ReceiptNote | Base::RejectionsIn | Base::RejectionsOut
-            ) {
-                for part in v.items.iter().flat_map(|item| &item.batches) {
-                    if !part.tracking.is_empty() {
-                        tracked.insert((
-                            base == Base::DeliveryNote || base == Base::RejectionsIn,
-                            key(&part.tracking),
-                        ));
-                    }
-                }
             }
             // Numbers restart each year and repeat across voucher types.
             let mut number = if v.number.is_empty() {

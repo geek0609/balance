@@ -390,6 +390,18 @@ enum Movement {
     JournalReceiptReversal(i64),
     AdjustmentOut,
 }
+impl Movement {
+    fn inward(&self) -> bool {
+        matches!(
+            self,
+            Self::Receipt(_)
+                | Self::JournalReceipt { .. }
+                | Self::Purchase(_)
+                | Self::IssueReversal(_)
+                | Self::SaleReturn { .. }
+        )
+    }
+}
 struct Event {
     date: NaiveDate,
     source_id: i64,
@@ -474,6 +486,8 @@ impl Layer {
 #[derive(Default)]
 struct Pool {
     available: Layer,
+    /// Extra cost of moving the goods, apart from what they cost to buy.
+    extra: i128,
     // Weighted average has a single combined layer, represented by None.
     fifo_layers: Option<VecDeque<(NaiveDate, Layer)>>,
     issue_layers: HashMap<IssueOrigin, Vec<Layer>>,
@@ -507,7 +521,39 @@ impl Pool {
         Ok(())
     }
 
+    /// Goods that leave take their share of the extra cost along.
     fn issue(&mut self, quantity: i128) -> Result<Vec<Layer>> {
+        let share = if self.available.quantity > 0 {
+            self.extra * quantity / self.available.quantity
+        } else {
+            0
+        };
+        self.extra -= share;
+        let mut portions = self.issue_goods(quantity)?;
+        if let Some(first) = portions.first_mut() {
+            first.value += share;
+        }
+        Ok(portions)
+    }
+
+    /// Put the extra cost that is left on the goods that are left.
+    fn settle_extra(&mut self) {
+        let whole = self.available.quantity;
+        if whole <= 0 {
+            return;
+        }
+        self.available.value += self.extra;
+        let (mut so_far, mut given) = (0, 0);
+        for (_, layer) in self.fifo_layers.iter_mut().flatten() {
+            so_far += layer.quantity;
+            let upto = self.extra * so_far / whole;
+            layer.value += upto - given;
+            given = upto;
+        }
+        self.extra = 0;
+    }
+
+    fn issue_goods(&mut self, quantity: i128) -> Result<Vec<Layer>> {
         let Some(layers) = &mut self.fifo_layers else {
             return Ok(vec![self.available.take(quantity)?]);
         };
@@ -533,6 +579,7 @@ impl Pool {
 
 fn calculate(
     events: &mut [Event],
+    costs: &[(NaiveDate, i128)],
     calculation: Calculation,
     mut reported_sale_costs: Option<&mut HashMap<SaleCostOrigin, i128>>,
 ) -> Result<std::result::Result<Pool, ActualCostIssue>> {
@@ -546,7 +593,16 @@ fn calculate(
         .then(VecDeque::new),
         ..Pool::default()
     };
+    let mut costs = costs.iter().peekable();
     for event in events {
+        let inward = event.movement.inward();
+        while let Some((_, amount)) =
+            costs.next_if(|cost| cost.0 < event.date || (cost.0 == event.date && !inward))
+        {
+            if pool.available.quantity > 0 {
+                pool.extra += amount;
+            }
+        }
         match &event.movement {
             Movement::Receipt(_) | Movement::JournalReceipt { .. } | Movement::Purchase(_) => {
                 let value = match (&event.movement, track_cost) {
@@ -668,6 +724,10 @@ fn calculate(
             }
         }
     }
+    if pool.available.quantity > 0 {
+        pool.extra += costs.map(|cost| cost.1).sum::<i128>();
+    }
+    pool.settle_extra();
     Ok(Ok(pool))
 }
 
@@ -1300,10 +1360,13 @@ fn average_worth(events: &mut [Event], year: impl Fn(NaiveDate) -> i32) -> Resul
 }
 
 /// What is left in stock of the extra cost of moving goods. Goods that leave
-/// take their share along. The events are in the order of their dates.
+/// take their share along and bring it back when they return. The events are
+/// in the order of their dates.
 fn carried_cost(events: &[Event], costs: &[(NaiveDate, i128)]) -> i128 {
     let mut costs = costs.iter().peekable();
     let (mut held, mut extra) = (0_i128, 0_i128);
+    // Quantity and cost that each issue took.
+    let mut taken: HashMap<IssueOrigin, (i128, i128)> = HashMap::new();
     for event in events {
         let inward = matches!(
             event.movement,
@@ -1322,11 +1385,30 @@ fn carried_cost(events: &[Event], costs: &[(NaiveDate, i128)]) -> i128 {
         }
         if inward {
             held += event.quantity;
-        } else {
-            if held > 0 {
-                extra -= extra * event.quantity.min(held) / held;
+            if let Movement::IssueReversal(origin) | Movement::SaleReturn { origin, .. } =
+                &event.movement
+            {
+                if let Some((quantity, cost)) = taken.get_mut(origin).filter(|t| t.0 > 0) {
+                    let back = event.quantity.min(*quantity);
+                    let share = *cost * back / *quantity;
+                    *quantity -= back;
+                    *cost -= share;
+                    extra += share;
+                }
             }
+        } else {
+            let share = if held > 0 {
+                extra * event.quantity.min(held) / held
+            } else {
+                0
+            };
+            extra -= share;
             held -= event.quantity;
+            if let Movement::Issue { origin, .. } = &event.movement {
+                let took = taken.entry(*origin).or_default();
+                took.0 += event.quantity;
+                took.1 += share;
+            }
         }
     }
     if held > 0 {
@@ -1560,6 +1642,7 @@ impl Store {
         let end = parse_date(date)?;
         let tx = crate::sharing::snapshot(&self.conn)?;
         let mut events = events(&tx, company, end)?;
+        let mut moving = crate::stock_extras::transfer_costs(&tx, company, end)?;
         let balances = self.stock_balances(company, Some(date))?;
         let mut report = ActualCostValuation {
             date: end,
@@ -1571,6 +1654,7 @@ impl Store {
         for balance in balances {
             let (value, issue) = match calculate(
                 &mut events.remove(&balance.item.id).unwrap_or_default(),
+                &moving.remove(&balance.item.id).unwrap_or_default(),
                 Calculation::Valuation(method),
                 None,
             )? {
@@ -1618,12 +1702,14 @@ impl Store {
         }
         let tx = crate::sharing::snapshot(&self.conn)?;
         let mut movements = events(&tx, company, date)?;
+        let mut moving = crate::stock_extras::transfer_costs(&tx, company, date)?;
         let balances = self.stock_balances(company, Some(as_of))?;
         let mut rows = Vec::new();
         for balance in balances {
             let mut item_events = movements.remove(&balance.item.id).unwrap_or_default();
             let (pool, issue, valued) = match calculate(
                 &mut item_events,
+                &moving.remove(&balance.item.id).unwrap_or_default(),
                 Calculation::Valuation(ActualCostMethod::Fifo),
                 None,
             )? {
@@ -1631,7 +1717,7 @@ impl Store {
                 Err(
                     cost_issue @ (ActualCostIssue::MissingReceiptCost { .. }
                     | ActualCostIssue::MissingJournalCost { .. }),
-                ) => match calculate(&mut item_events, Calculation::AgeingQuantities, None)? {
+                ) => match calculate(&mut item_events, &[], Calculation::AgeingQuantities, None)? {
                     Ok(pool) => (Some(pool), Some(cost_issue), false),
                     Err(quantity_issue) => (None, Some(quantity_issue), false),
                 },
@@ -1696,7 +1782,9 @@ impl Store {
             tx.commit()?;
             return Ok(report);
         }
-        let mut events = events(&tx, company, end.unwrap_or(NaiveDate::MAX))?;
+        let last = end.unwrap_or(NaiveDate::MAX);
+        let mut events = events(&tx, company, last)?;
+        let mut moving = crate::stock_extras::transfer_costs(&tx, company, last)?;
         let items = sales
             .iter()
             .map(|sale| sale.item_id)
@@ -1706,6 +1794,7 @@ impl Store {
         for item in items {
             if let Err(issue) = calculate(
                 &mut events.remove(&item).unwrap_or_default(),
+                &moving.remove(&item).unwrap_or_default(),
                 Calculation::Valuation(method),
                 Some(&mut costs),
             )? {

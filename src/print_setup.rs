@@ -195,16 +195,21 @@ pub(crate) fn copies(page: &str, count: u32) -> String {
 
 /// Pages of the same style one after the other, each on a new sheet.
 pub(crate) fn joined(pages: &[String], title: &str) -> Result<String> {
+    let cannot = || Error::Validation("Cannot join the pages".into());
+    // The first page brings the style, under a title for all of them.
+    let first = pages.first().ok_or_else(cannot)?;
+    let (head, _) = first.split_once("<body>").ok_or_else(cannot)?;
+    let (before, rest) = head.split_once("<title>").ok_or_else(cannot)?;
+    let (_, after) = rest.split_once("</title>").ok_or_else(cannot)?;
     let mut out = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head><body>",
-        crate::tables::escape(title),
-        crate::gst::STYLE
+        "{before}<title>{}</title>{after}<body>",
+        crate::tables::escape(title)
     );
     for (index, page) in pages.iter().enumerate() {
         let body = page
             .split_once("<body>")
             .and_then(|(_, rest)| rest.strip_suffix("</body></html>"))
-            .ok_or_else(|| Error::Validation("Cannot join the pages".into()))?;
+            .ok_or_else(cannot)?;
         let rule = if index + 1 < pages.len() {
             "break-after:page"
         } else {

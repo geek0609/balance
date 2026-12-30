@@ -127,7 +127,18 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "report profit-loss",
         about: "Trading and profit and loss account",
         writes: false,
-        args: &[FROM, TO, DETAIL, COMPARE, BY],
+        args: &[
+            FROM,
+            TO,
+            DETAIL,
+            COMPARE,
+            BY,
+            arg(
+                "layout",
+                Choice(&["usual", "schedule-iii"]),
+                "schedule-iii has the heads companies must use (Division I). Defaults to usual",
+            ),
+        ],
         run: |c| {
             let company = c.company()?;
             let mut periods = vec![c.period(company)?];
@@ -142,6 +153,13 @@ pub(super) const COMMANDS: &[Command] = &[
                     pieces.append(&mut periods);
                 }
                 periods = pieces;
+            }
+            if c.text("layout") == "schedule-iii" {
+                return Ok(Output::Table(c.store.schedule_three_profit_table(
+                    company,
+                    &periods,
+                    detail(c),
+                )?));
             }
             Ok(Output::Table(c.store.profit_and_loss_table(
                 company,
@@ -669,6 +687,11 @@ pub(super) const COMMANDS: &[Command] = &[
                 Amount,
                 "With --cancel: the same for the stock at the start",
             ),
+            arg(
+                "layout",
+                Choice(&["usual", "schedule-iii"]),
+                "schedule-iii has the heads companies must use (Division I). Defaults to usual",
+            ),
         ],
         run: |c| {
             let all: Vec<(i64, String)> = c
@@ -701,12 +724,13 @@ pub(super) const COMMANDS: &[Command] = &[
                 "trial-balance" => Statement::TrialBalance,
                 _ => Statement::BalanceSheet,
             };
-            Ok(Output::Table(c.store.combined_table(
+            Ok(Output::Table(c.store.combined_with_layout(
                 &chosen,
                 statement,
                 &period,
                 detail(c),
                 cancel.then_some(&cancelling),
+                c.text("layout") == "schedule-iii",
             )?))
         },
     },

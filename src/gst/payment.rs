@@ -236,6 +236,12 @@ impl Store {
         let mut paid = 0;
         for (index, head) in HEADS.into_iter().enumerate() {
             let exact = cash[index] + reverse[index];
+            if exact < 0 {
+                return Err(Error::Validation(
+                    "The reverse charge of this period is below zero. Adjust it in a later return"
+                        .into(),
+                ));
+            }
             let whole = if p.round_off.is_some() {
                 (exact + 50) / 100 * 100
             } else {

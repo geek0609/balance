@@ -160,6 +160,7 @@ const PARTS: &[(&str, &str)] = &[
     ("production_movements", "run_id"),
     ("stock_receipt_costs", "adjustment_id"),
     ("stock_transfer_costs", "transfer_id"),
+    ("stock_dispatch_costs", "dispatch_id"),
     ("order_line_godowns", "order_line_id"),
 ];
 
@@ -365,6 +366,19 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        if let Some(own) = &own {
+            let locked: bool = tx.read_row(
+                "SELECT EXISTS(SELECT 1 FROM type_locks
+                 WHERE company_id = ?1 AND voucher_type = ?2 COLLATE NOCASE AND through >= ?3)",
+                params![company, own, date],
+                |r| r.get(0),
+            )?;
+            if locked {
+                return Err(Error::Validation(format!(
+                    "{own} vouchers of {date} are locked"
+                )));
+            }
+        }
         let registration = crate::gst::registration_of(&tx, voucher)?;
         let party: Option<String> = tx
             .read_row(
@@ -390,6 +404,11 @@ impl Store {
         tx.change(
             "DELETE FROM tds_entries WHERE voucher_id IS NULL
                 AND invoice_id IN (SELECT id FROM invoices WHERE voucher_id = ?1)",
+            [voucher],
+        )?;
+        // A held voucher it came from stays listed as dropped, not to be posted again.
+        tx.change(
+            "UPDATE held_vouchers SET voucher_id = NULL, dropped = 1 WHERE voucher_id = ?1",
             [voucher],
         )?;
         let mut found = Vec::new();

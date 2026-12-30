@@ -86,6 +86,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("invoice_line_extras", "Note or cost of a line"),
     ("item_units", "Packing unit"),
     ("stock_transfer_costs", "Cost of a stock transfer"),
+    ("stock_dispatch_costs", "Cost of a dispatch"),
+    ("stock_arrival_costs", "Cost of an arrival"),
     ("order_line_godowns", "Godown of an order line"),
     ("msme_suppliers", "Micro or small enterprise"),
     ("company_ledgers", "Ledger of another company"),

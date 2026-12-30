@@ -584,12 +584,15 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("name", Text, "Such as Casual, Sick or Without pay").must().bare(),
             arg("pay", Choice(&["paid", "unpaid"]), "Unpaid leave is taken off the salary").must(),
             arg("yearly", Text, "Days allowed in a year, such as 12. Without it there is no limit"),
+            arg("carry-forward", Text, "The most unused days that go on to the next year. Without it none do"),
+            arg("pro-rata", Flag, "Allow those who join during a year only the part for the months from joining, to the nearest half day"),
         ],
         run: |c| {
             let company = c.company()?;
             let yearly = c.optional("yearly").map(parse_days).transpose()?;
+            let carry = c.optional("carry-forward").map(parse_days).transpose()?.unwrap_or(0);
             let (name, paid) = (c.text("name").to_owned(), c.text("pay") == "paid");
-            let id = c.store.save_leave_type(company, &name, paid, yearly)?;
+            let id = c.store.save_leave_type(company, &name, paid, yearly, carry, c.flag("pro-rata"))?;
             done(id, format!("Leave {name} saved"))
         },
     },

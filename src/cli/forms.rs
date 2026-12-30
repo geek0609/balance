@@ -40,10 +40,11 @@ pub enum Source {
     View,
     CostClass,
     VoucherClass,
+    LeaveType,
 }
 
 impl Source {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Company,
         Self::Ledger,
         Self::Party,
@@ -74,6 +75,7 @@ impl Source {
         Self::View,
         Self::CostClass,
         Self::VoucherClass,
+        Self::LeaveType,
     ];
 }
 
@@ -216,6 +218,8 @@ fn source(command: &str, arg: &str) -> Source {
         ("class", "centre") | ("centre-class", _) => Source::CostClass,
         ("class", _) => Source::VoucherClass,
         ("into" | "other-company", _) => Source::Company,
+        ("type", "leave") => Source::LeaveType,
+        ("one" | "of", "unit") => Source::Unit,
         ("type" | "voucher-type", _) => Source::VoucherType,
         ("line", "salary") => Source::PayHead,
         ("asset", _) => Source::Asset,
@@ -276,6 +280,7 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
         Source::View => names!(store.saved_views(company)),
         Source::CostClass => names!(store.cost_classes(company)),
         Source::VoucherClass => names!(store.voucher_classes(company)),
+        Source::LeaveType => names!(store.leave_types(company)),
         Source::Job => store
             .job_orders(company)?
             .into_iter()
@@ -424,6 +429,58 @@ pub fn submit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn newer_commands_have_a_menu_and_suggestions() {
+        use super::super::menus::{BANK, GST, REPORTS};
+        let forms = forms();
+        for name in [
+            "invoice print-run",
+            "gst profit-loss",
+            "report stock",
+            "report balance-sheet",
+            "report profit-loss",
+            "report trial-balance",
+            "budget report",
+            "centre report",
+            "ledger opening-bills",
+            "leave type",
+            "leave set",
+            "leave balance",
+            "held list",
+            "held post",
+            "voucher renumber",
+            "unit create",
+        ] {
+            assert!(forms.iter().any(|form| form.name == name), "{name}");
+            assert!(
+                [REPORTS, GST, BANK]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(_, items)| *items)
+                    .any(|(command, _)| *command == name),
+                "{name}"
+            );
+        }
+        assert_eq!(source("leave set", "type"), Source::LeaveType);
+        assert_eq!(source("unit create", "one"), Source::Unit);
+        assert_eq!(source("unit create", "of"), Source::Unit);
+        assert_eq!(source("voucher renumber", "type"), Source::VoucherType);
+        for (command, field) in [
+            ("report stock", "by"),
+            ("report balance-sheet", "layout"),
+            ("report profit-loss", "layout"),
+            ("report trial-balance", "budget"),
+            ("budget report", "to"),
+            ("centre report", "by"),
+        ] {
+            let form = forms.iter().find(|form| form.name == command).unwrap();
+            assert!(
+                form.fields.iter().any(|f| f.name == field),
+                "{command} {field}"
+            );
+        }
+    }
 
     #[test]
     fn every_form_has_usable_fields() {

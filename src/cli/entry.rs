@@ -238,12 +238,18 @@ fn realise(
     let mut open = open
         .into_iter()
         .filter_map(|bill| {
-            let crate::party_money::BillSource::Invoice(target) = bill.source else {
-                return None;
+            let known = match bill.source {
+                crate::party_money::BillSource::Invoice(target) => {
+                    c.store
+                        .bill_in_currency(company, target.invoice_id, currency.id)
+                }
+                crate::party_money::BillSource::Reference => {
+                    c.ledger(company, "party").and_then(|party| {
+                        c.store
+                            .reference_in_currency(company, party, &bill.number, currency.id)
+                    })
+                }
             };
-            let known = c
-                .store
-                .bill_in_currency(company, target.invoice_id, currency.id);
             match known {
                 Ok(Some((base, foreign))) => Some(
                     i64::try_from(bill.outstanding)
@@ -482,6 +488,24 @@ fn money(c: &mut Context<'_>, kind: InvoiceKind) -> Result<Output> {
         let word = if gain > 0 { "gain" } else { "loss" };
         message += &format!(" with an exchange {word} of {}", format_amount(gain.abs()));
     }
+    if let Some(ledger) = exchange {
+        // An earlier revaluation has part of this gain in the books already.
+        if c.store.was_revalued(company, party, &date)? {
+            let journal = c
+                .store
+                .next_voucher_number(company, VoucherKind::Journal, &date)?;
+            if let Some((_, change)) =
+                c.store
+                    .revalue_currencies(company, &date, ledger, &journal, Some(party))?
+            {
+                let word = if change > 0 { "gain" } else { "loss" };
+                message += &format!(
+                    ". Journal {journal} posts a {word} of {} to allow for the earlier revaluation",
+                    format_amount(change.abs())
+                );
+            }
+        }
+    }
     if let Some(cheque) = c.optional("cheque") {
         let cheque = Cheque {
             number: cheque.to_owned(),
@@ -532,9 +556,11 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
     if let Some(choices) = &mut choices {
         // What was chosen when the invoice was made still holds.
         let kept = c.store.voucher_details(company, saved.voucher_id)?;
-        choices.reverse_charge |= kept.reverse_charge;
-        choices.export_with_tax |= old.tax_amount != 0;
-        choices.no_credit |= c.store.is_blocked_credit(saved.voucher_id)?;
+        if party == old.party_ledger_id {
+            choices.reverse_charge |= kept.reverse_charge;
+            choices.export_with_tax |= old.tax_amount != 0;
+            choices.no_credit |= c.store.is_blocked_credit(saved.voucher_id)?;
+        }
         if choices.billed.is_none() && party == old.party_ledger_id && c.given("bill-to").is_none()
         {
             choices.billed = c.store.voucher_address(saved.voucher_id, "bill")?;
