@@ -7286,6 +7286,8 @@ mod tests {
         let all = bill("");
         assert!(all.contains(&"3".to_owned()), "{all:?}");
         assert_eq!(all.len(), 6);
+        let again = run("voucher renumber sales --from 2026-04-01 --dry-run");
+        assert_eq!(again["changes"].as_array().unwrap().len(), 0, "{again}");
         for (prefix, words) in [
             ("MH26", "End the invoice prefix"),
             ("MAHARASHTRA/{fy}/", "too long"),

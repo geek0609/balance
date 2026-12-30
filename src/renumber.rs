@@ -82,6 +82,25 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Branches with a series of their own keep their numbers.
+        let mut entries = entries;
+        if kind == VoucherKind::Sales {
+            let mut branches = self.gst_registrations(company)?;
+            branches.retain(|branch| !branch.invoice_prefix.is_empty());
+            for entry in &mut entries {
+                for branch in &branches {
+                    let year = self.financial_year(company, &entry.date)?;
+                    let prefix = fill(&branch.invoice_prefix, parse_date(&entry.date)?, &year);
+                    if entry
+                        .number
+                        .to_lowercase()
+                        .starts_with(&prefix.to_lowercase())
+                    {
+                        entry.own = false;
+                    }
+                }
+            }
+        }
         let mut runs: HashMap<String, Run> = HashMap::new();
         let mut changes = Vec::new();
         for entry in entries.iter().filter(|e| e.own && e.date >= from) {
