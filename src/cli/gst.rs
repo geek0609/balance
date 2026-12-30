@@ -34,10 +34,14 @@ pub(super) const TAXABILITY: Arg = arg(
     Choice(&["Taxable", "Exempt", "Nil Rated", "Non-GST"]),
     "Defaults to Taxable",
 );
-const DOCUMENTS: Arg = arg("invoice", Name, "Invoice or voucher number, or voucher id")
-    .must()
-    .bare()
-    .many();
+const DOCUMENTS: Arg = arg(
+    "invoice",
+    Name,
+    "Invoice or note number, #id of the invoice, or voucher 12 for a voucher id",
+)
+.must()
+.bare()
+.many();
 
 pub(super) const COMMANDS: &[Command] = &[
     Command {
@@ -741,7 +745,7 @@ pub(super) const COMMANDS: &[Command] = &[
         about: "Save the IRN or e-way bill number the portal gave to an invoice",
         writes: true,
         args: &[
-            arg("invoice", Name, "Invoice or voucher number, or voucher id")
+            arg("invoice", Name, "Invoice or note number, #id of the invoice, or voucher 12 for a voucher id")
                 .must()
                 .bare(),
             arg("irn", Text, "Invoice reference number"),
@@ -810,32 +814,58 @@ fn whole(value: &serde_json::Value) -> Option<i64> {
 }
 
 /// A sale, purchase or note by voucher number, or by id written as #12.
+/// The voucher of an invoice or note: its number, "#5" for the invoice with that
+/// id as everywhere else, "sale 5" and "purchase 5" when both have the number,
+/// or "voucher 12".
 pub(super) fn document(c: &Context<'_>, company: i64, text: &str) -> Result<i64> {
+    let text = text.trim();
+    let by_voucher = text
+        .to_lowercase()
+        .strip_prefix("voucher")
+        .and_then(|id| id.trim().trim_start_matches('#').parse::<i64>().ok());
     let vouchers = c.store.trade_vouchers(company)?;
+    let known = |id: i64| vouchers.iter().any(|(voucher, _)| *voucher == id);
+    if let Some(id) = by_voucher.filter(|id| known(*id)) {
+        return Ok(id);
+    }
+    if text.starts_with('#') || super::trade::of_kind(text).0.is_some() {
+        return Ok(super::trade::invoice_named(c, company, text)?.voucher_id);
+    }
     let found: Vec<i64> = vouchers
         .iter()
-        .filter(|(_, number)| number.eq_ignore_ascii_case(text.trim()))
+        .filter(|(_, number)| number.eq_ignore_ascii_case(text))
         .map(|(id, _)| *id)
         .collect();
     match found.as_slice() {
         [one] => Ok(*one),
         [] => {
-            if let Ok(id) = text.trim_start_matches('#').parse::<i64>() {
-                if vouchers.iter().any(|(known, _)| *known == id) {
-                    return Ok(id);
+            if let Some(id) = text.parse().ok().filter(|id| known(*id)) {
+                return Ok(id);
+            }
+            if let [one] = c.store.invoices_by_supplier_number(company, text)?[..] {
+                if let Some(invoice) = c.store.invoice(company, one)? {
+                    return Ok(invoice.voucher_id);
                 }
             }
             pick("invoice or note", text, &vouchers)
         }
-        several => Err(Error::Validation(format!(
-            "{text} is used by {} vouchers. Give the voucher id instead: {}",
-            several.len(),
-            several
-                .iter()
-                .map(|id| format!("#{id}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
+        several => {
+            let mut names = Vec::new();
+            for id in several {
+                let voucher = c.store.voucher(company, *id)?;
+                names.push(voucher.map_or_else(String::new, |v| {
+                    format!(
+                        "\"voucher {id}\" ({}, {})",
+                        crate::voucher_types::base_name(v.kind),
+                        v.date
+                    )
+                }));
+            }
+            Err(Error::Validation(format!(
+                "{text} is the number of {}. Name one of them",
+                names.join(" and ")
+            )))
+        }
     }
 }
 

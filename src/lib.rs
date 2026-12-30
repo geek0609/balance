@@ -140,7 +140,7 @@ impl From<rusqlite::Error> for Error {
             if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
                 && message == periods::LOCKED_PERIOD_MESSAGE
             {
-                return Self::Validation(message.clone());
+                return Self::Validation(periods::LOCKED.into());
             }
         }
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) {
@@ -427,9 +427,10 @@ impl Store {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if !path.is_absolute() || !path.is_file() {
-            return Err(Error::Validation(
-                "Choose an existing absolute database path".into(),
-            ));
+            return Err(Error::Validation(format!(
+                "There are no books at {}. Make them with balance-cli database create --database FILE",
+                path.display()
+            )));
         }
         let conn = encryption::open(
             path,
@@ -1628,7 +1629,7 @@ impl Store {
             || recurring::contains_voucher(&tx, company_id, voucher_id)?
         {
             return Err(Error::Validation(
-                "Linked postings cannot be edited from the voucher screen".into(),
+                "This voucher belongs to an invoice, settlement or other record. Change an invoice with invoice update; delete others with voucher delete and enter them again".into(),
             ));
         }
         banking::ensure_no_bank_clearance(&tx, company_id, voucher_id)?;

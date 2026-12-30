@@ -4,6 +4,7 @@ use crate::{parse_date, required, Error, Result, Store};
 use chrono::{Datelike, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+pub(crate) const LOCKED: &str = "Transaction date is in a locked period. Use a later date, or let an owner move the lock with company lock";
 pub(crate) const LOCKED_PERIOD_MESSAGE: &str =
     "Transaction date is in a locked period. See Companies for the cutoff.";
 

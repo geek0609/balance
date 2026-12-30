@@ -62,8 +62,8 @@ h2 { font-size: 16px; margin: 0 0 8px; font-weight: 600; }
 
 .menu { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 26px 28px; }
 .menu ul { list-style: none; margin: 0; padding: 0; }
-.menu li { border-top: 1px solid var(--border); }
-.menu li button { width: 100%; padding: 7px 0; }
+.menu li { border-top: 1px solid var(--border); display: flex; align-items: center; }
+.menu li button { flex: 1; padding: 7px 0; }
 
 .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); border: 1px solid var(--border); border-radius: 6px; background: var(--surface); margin-bottom: 18px; overflow: hidden; }
 .figures + .panel .sheet, .figures ~ .panel .sheet { max-height: 340px; }
@@ -89,6 +89,24 @@ form.fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(215
 .lines td { padding: 0 6px 6px 0; min-width: 96px; }
 .lines td:first-child { min-width: 230px; }
 .lines td:last-child { min-width: 0; }
+.lines .narrow .rare { display: none; }
+.lines + .link { font-size: 13px; }
+.field.day { position: relative; }
+.field.day > button { position: absolute; right: 1px; top: 23px; border: 0; background: none; padding: 6px 9px; color: var(--muted); }
+.field.day > input[type=date] { position: absolute; right: 20px; top: 40px; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
+.choices { position: fixed; z-index: 30; max-height: 250px; overflow: auto; margin: 0; padding: 4px; list-style: none; background: var(--surface); border: 1px solid var(--strong); border-radius: 6px; box-shadow: 0 6px 20px rgb(0 0 0 / .16); }
+.choices li { display: flex; justify-content: space-between; gap: 18px; padding: 5px 9px; border-radius: 4px; cursor: pointer; }
+.choices li[aria-selected=true] { background: var(--select); color: var(--on-select); }
+.choices li:hover:not([aria-selected=true]) { background: var(--hover); }
+.choices .create:not([aria-selected=true]) { color: var(--accent); }
+.choices [aria-selected=true] small { color: inherit; }
+.choices small, .keys { color: var(--muted); font-size: 12.5px; }
+.told { display: block; color: var(--text); font-size: 12.5px; margin-top: 3px; } .told:empty { display: none; }
+.sheet tr.leads:focus-visible td { background: var(--select); color: var(--on-select); } .sheet tr.leads:focus-visible { outline: 0; }
+.total { grid-column: 1 / -1; font-weight: 600; font-variant-numeric: tabular-nums; }
+.total:empty { display: none; }
+.menu kbd { margin-left: 8px; color: var(--muted); font-size: 12px; }
+
 
 .tools { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; margin-bottom: 10px; }
 .tools input { width: 220px; }
@@ -117,13 +135,16 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow
 
 dialog { border: 1px solid var(--strong); border-radius: 8px; padding: 0; width: min(560px, 94vw); margin-top: 12vh; background: var(--surface); color: var(--text); }
 dialog::backdrop { background: rgb(10 20 30 / .45); }
-dialog input { border: 0; border-bottom: 1px solid var(--border); border-radius: 0; padding: 14px 16px; }
-dialog input:focus-visible { outline: 0; }
+dialog > input { border: 0; border-bottom: 1px solid var(--border); border-radius: 0; padding: 14px 16px; }
+dialog > input:focus-visible { outline: 0; }
 dialog ul { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow: auto; }
 dialog li { padding: 7px 11px; border-radius: 5px; cursor: pointer; display: flex; gap: 14px; justify-content: space-between; }
 dialog li small { color: var(--muted); text-align: right; }
 dialog li[aria-selected=true] { background: var(--select); color: var(--on-select); }
 dialog li[aria-selected=true] small { color: inherit; }
+dialog.create { width: min(900px, 94vw); max-height: 88vh; overflow: auto; padding: 20px 22px; margin-top: 7vh; }
+dialog.create form.panel { border: 0; padding: 0; margin: 0; }
+dialog.create .choices { max-height: 250px; }
 #toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--good); color: var(--surface); padding: 9px 18px; border-radius: 6px; max-width: 90vw; }
 #toast:empty { display: none; }
 .wait { opacity: .5; pointer-events: none; }

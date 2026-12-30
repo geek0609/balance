@@ -129,7 +129,7 @@ impl Store {
                 if paid.is_some() && cash - went > 100 {
                     duties.push(Duty {
                         due,
-                        what: "Pay the rest of the GST: the month changed after it was paid".into(),
+                        what: "Correct GST in the next return or by DRC-03: the month changed after it was paid".into(),
                         period: label.clone(),
                         amount: Some(cash - went),
                         paid: None,
@@ -167,6 +167,8 @@ impl Store {
         let _steady = self.steady()?;
         let as_of = parse_date(&period.to)?;
         let start = parse_date(&period.from)?;
+        let books = self.company_profile(company)?.books_start;
+        let start = parse_date(&books).map_or(start, |books| start.max(books));
         let start = start.with_day(1).unwrap_or(start);
         // What falls due soon is worth knowing too.
         let horizon = as_of + Days::new(31);

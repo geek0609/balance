@@ -10,6 +10,10 @@ use std::path::Path;
 pub enum Source {
     Company,
     Ledger,
+    /// Ledgers, those of customers and suppliers first.
+    Party,
+    /// Ledgers, cash and banks first.
+    Money,
     AccountGroup,
     StockItem,
     StockGroup,
@@ -39,9 +43,11 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::Company,
         Self::Ledger,
+        Self::Party,
+        Self::Money,
         Self::AccountGroup,
         Self::StockItem,
         Self::StockGroup,
@@ -235,6 +241,8 @@ fn source(command: &str, arg: &str) -> Source {
         ("order", _) => Source::Order,
         ("quotation", _) => Source::Quotation,
         ("note", _) => Source::Note,
+        ("party" | "customer" | "supplier", _) => Source::Party,
+        ("bank", _) => Source::Money,
         _ => Source::Ledger,
     }
 }
@@ -288,6 +296,24 @@ pub fn suggestions(store: &Store, company: i64, source: Source) -> Result<Vec<(i
             batches
         }
         Source::Ledger => names!(store.ledgers(company)),
+        Source::Party | Source::Money => {
+            let first = store.ledgers_under(
+                company,
+                if source == Source::Party {
+                    &["Sundry Debtors", "Sundry Creditors"]
+                } else {
+                    &[
+                        "Bank Accounts",
+                        "Cash-in-Hand",
+                        "Bank OD A/c",
+                        "Bank OCC A/c",
+                    ]
+                },
+            )?;
+            let mut all: Vec<(i64, String)> = names!(store.ledgers(company));
+            all.sort_by_key(|(id, _)| !first.contains(id));
+            all
+        }
         Source::AccountGroup => names!(store.account_groups(company)),
         Source::StockItem => names!(store.stock_items(company)),
         Source::StockGroup => names!(store.stock_groups(company)),

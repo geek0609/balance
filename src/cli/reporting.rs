@@ -42,7 +42,8 @@ pub(super) const COMMANDS: &[Command] = &[
                 let side = &mut owed[usize::from(bill.kind == crate::InvoiceKind::Purchase)];
                 side.0 += bill.outstanding;
                 side.1 += 1;
-                if bill.overdue_days.is_some_and(|days| days > 0) {
+                // Without a due date a bill is due on its day, as in report ageing.
+                if *bill.due_date.as_ref().unwrap_or(&bill.date) < day {
                     side.2 += bill.outstanding;
                     side.3 += 1;
                 }

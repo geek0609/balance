@@ -52,6 +52,25 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The voucher after or before one in the order of the day book.
+    pub fn voucher_beside(
+        &self,
+        company: i64,
+        date: &str,
+        voucher: i64,
+        after: bool,
+    ) -> Result<Option<i64>> {
+        let (sign, order) = if after { (">", "ASC") } else { ("<", "DESC") };
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT id FROM vouchers WHERE company_id = ?1 AND (date, id) {sign} (?2, ?3)
+                 AND NOT EXISTS(SELECT 1 FROM opening_balances o WHERE o.voucher_id = vouchers.id) ORDER BY date {order}, id {order} LIMIT 1"
+            ))?
+            .query_row(params![company, date, voucher], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn ledger_facts(&self, company: i64, ledger: i64, as_of: &str) -> Result<LedgerFacts> {
         let as_of = parse_date(as_of)?.to_string();
         let balance = self

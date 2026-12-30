@@ -256,7 +256,7 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "invoice print",
         about: "Tax invoice, bill of supply or note as a page to print",
         writes: false,
-        args: &[arg("invoice", Name, "Invoice or note number, or voucher id").must().bare()],
+        args: &[arg("invoice", Name, "Invoice or note number, #id of the invoice, or voucher 12 for a voucher id").must().bare()],
         run: |c| {
             let company = c.company()?;
             let voucher = super::gst::document(c, company, c.text("invoice"))?;
@@ -692,24 +692,53 @@ fn voucher_show(c: &mut Context<'_>) -> Result<Output> {
         })).collect::<Vec<_>>(),
         "place_of_supply": d.place_of_supply,
         "party_gstin": d.party_gstin,
+        "previous": c.store.voucher_beside(company, &voucher.date, voucher.id, false)?,
+        "next": c.store.voucher_beside(company, &voucher.date, voucher.id, true)?,
         "reversed_by": reversal.map(|r| r.reversal_voucher_id),
         "earlier_versions": earlier,
     })))
 }
 
 pub(super) fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSummary> {
-    let wanted = c.text("invoice");
+    invoice_named(c, company, c.text("invoice"))
+}
+
+/// "sale 5" and "purchase 5" tell apart two invoices with one number.
+pub(super) fn of_kind(text: &str) -> (Option<InvoiceKind>, &str) {
+    for (word, kind) in [
+        ("sale ", InvoiceKind::Sale),
+        ("purchase ", InvoiceKind::Purchase),
+    ] {
+        if text
+            .get(..word.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(word))
+        {
+            return (Some(kind), text[word.len()..].trim());
+        }
+    }
+    (None, text.trim())
+}
+
+pub(super) fn invoice_named(c: &Context<'_>, company: i64, text: &str) -> Result<InvoiceSummary> {
+    let (kind, wanted) = of_kind(text);
     let filter = InvoiceFilter {
         reference: Some(wanted),
         ..InvoiceFilter::default()
     };
     let mut found = c.store.invoices_matching(company, &filter)?;
+    found.retain(|invoice| kind.is_none_or(|kind| kind == invoice.kind));
+    if found.is_empty() {
+        // The number on the supplier's own bill.
+        for id in c.store.invoices_by_supplier_number(company, wanted)? {
+            found.extend(c.store.invoice(company, id)?);
+        }
+    }
     if found.len() > 1 {
         return Err(Error::Validation(format!(
-            "Several invoices are numbered {wanted}. Use one of these ids: {}",
+            "Several invoices are numbered {wanted}. Write sale {wanted} or purchase {wanted}, or use one of these ids: {}",
             found
                 .iter()
-                .map(|i| format!("#{} ({}, {})", i.id, i.party, i.date))
+                .map(|i| format!("#{} ({}, {}, {})", i.id, i.kind.as_str().to_lowercase(), i.party, i.date))
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
@@ -721,7 +750,7 @@ pub(super) fn find_invoice(c: &Context<'_>, company: i64) -> Result<InvoiceSumma
     id.map(|id| c.store.invoice(company, id))
         .transpose()?
         .flatten()
-        .ok_or_else(|| Error::Validation(format!("There is no invoice {wanted}")))
+        .ok_or_else(|| Error::Validation(format!("There is no invoice {wanted}. See invoice list")))
 }
 
 fn invoice_list(c: &mut Context<'_>) -> Result<Output> {
@@ -802,8 +831,11 @@ fn invoice_show(c: &mut Context<'_>) -> Result<Output> {
         "supplier_number": i.external_reference.number,
         "lines": i.lines.iter().map(|l| json!({
             "item": l.item,
-            "quantity": format_quantity(l.quantity.into()),
-            "unit": l.unit,
+            "quantity": format_quantity(l.rate_basis.as_ref().map_or(l.quantity.into(), |basis| {
+                i128::from(l.quantity) * 1000 / i128::from(basis.quantity.max(1))
+            })),
+            "unit": l.rate_basis.as_ref().map_or(&l.unit, |basis| &basis.unit),
+            "in_stock_unit": l.rate_basis.as_ref().map(|_| format!("{} {}", format_quantity(l.quantity.into()), l.unit)),
             "rate": format_amount(l.unit_price),
             "discount": format_amount(l.discount_amount),
             "amount": format_amount(l.amount),
@@ -884,10 +916,16 @@ fn invoice_line(
 ) -> Result<InvoiceLine> {
     let map = fields(value, "item", LINE_FIELDS)?;
     let need = |key: &str| {
-        field(&map, key)
-            .ok_or_else(|| Error::Validation(format!("An invoice line needs {key}: {value}")))
+        field(&map, key).ok_or_else(|| {
+            let item = field(&map, "item").unwrap_or("An invoice line");
+            Error::Validation(format!("{item} needs {key}, such as Bolt; qty=10; rate=50"))
+        })
     };
-    let item = c.item_named(company, need("item")?)?;
+    let item = c.item_named(company, need("item")?).map_err(|error| {
+        Error::Validation(format!(
+            "{error}. For a service or expense use --charge with its ledger"
+        ))
+    })?;
     // "2 Box" and "qty=2; unit=Box" are the same.
     let (count, said) = match need("qty")?.split_once(char::is_whitespace) {
         Some((count, unit)) if field(&map, "unit").is_none() => (count, Some(unit.trim())),
@@ -1107,7 +1145,17 @@ pub(super) fn invoice_draft(
     let lines = c
         .list("line")
         .iter()
-        .map(|value| invoice_line(c, company, party, &date, kind == InvoiceKind::Sale, value))
+        .enumerate()
+        .map(|(at, value)| {
+            invoice_line(c, company, party, &date, kind == InvoiceKind::Sale, value).map_err(
+                |error| match error {
+                    Error::Validation(text) if c.list("line").len() > 1 => {
+                        Error::Validation(format!("Line {}: {text}", at + 1))
+                    }
+                    other => other,
+                },
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut taxes = Vec::new();
     for entry in c.list("tax") {

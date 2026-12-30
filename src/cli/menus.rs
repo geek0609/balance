@@ -314,6 +314,7 @@ pub fn follow(command: &str) -> Option<(&'static str, &'static str)> {
         "report stock" | "report reorder" | "item list" => Some(("item movements", "item")),
         "report columnar" | "report day-book" | "report ledger" | "voucher list"
         | "bank reconcile" => Some(("voucher show", "voucher")),
+        "invoice list" => Some(("invoice show", "invoice")),
         "proposal list" => Some(("proposal approve", "proposal")),
         _ => None,
     }

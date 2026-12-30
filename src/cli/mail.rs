@@ -35,7 +35,7 @@ pub(super) const COMMANDS: &[Command] = &[
         about: "Draft an email with an invoice or note as PDF. Add --output FILE.eml and open it to send",
         writes: false,
         args: &[
-            arg("invoice", Name, "Invoice or note number, or voucher id").must().bare(),
+            arg("invoice", Name, "Invoice or note number, #id of the invoice, or voucher 12 for a voucher id").must().bare(),
             EMAIL, CC, SUBJECT, MESSAGE,
         ],
         run: |c| {
@@ -258,7 +258,7 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "message invoice",
         about: "A WhatsApp message about an invoice, with a link that opens it ready to send. Nothing is sent by itself",
         writes: false,
-        args: &[arg("invoice", Name, "Invoice number, or voucher id").must().bare(), PHONE, MESSAGE],
+        args: &[arg("invoice", Name, "Invoice number, #id of the invoice, or voucher 12 for a voucher id").must().bare(), PHONE, MESSAGE],
         run: |c| {
             let company = c.company()?;
             let voucher = super::gst::document(c, company, c.text("invoice"))?;

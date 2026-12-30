@@ -598,7 +598,8 @@ pub fn discounted_line_amount_with_basis(
                 .checked_mul(rate)
                 .and_then(|value| value.checked_div(Decimal::from(100)))
                 .ok_or_else(|| Error::Validation("Discount is too large".into()))?
-                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
+                // Half a paisa goes to the amount, as Tally rounds the net.
+                .round_dp_with_strategy(0, RoundingStrategy::MidpointTowardZero)
                 .to_i64()
                 .ok_or_else(|| Error::Validation("Discount is too large".into()))?
         }

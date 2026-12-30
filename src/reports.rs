@@ -1008,7 +1008,8 @@ impl Store {
         );
         let mut statement = self.conn.prepare_cached(
             "SELECT v.id, v.date, COALESCE(t.name, CASE v.kind WHEN 'Transfer' THEN 'Contra' ELSE v.kind END), v.reference, v.narration,
-                    (SELECT SUM(p.amount) FROM postings p WHERE p.voucher_id = v.id AND p.amount > 0),
+                    COALESCE(NULLIF((SELECT ABS(SUM(p.amount)) FROM postings p JOIN invoices i ON i.voucher_id = p.voucher_id AND i.party_ledger_id = p.ledger_id
+                        WHERE p.voucher_id = v.id), 0), (SELECT SUM(p.amount) FROM postings p WHERE p.voucher_id = v.id AND p.amount > 0)),
                     (SELECT l.name FROM postings p JOIN ledgers l ON l.id = p.ledger_id
                      WHERE p.voucher_id = v.id ORDER BY p.id LIMIT 1),
                     v.kind

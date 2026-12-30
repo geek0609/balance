@@ -330,14 +330,24 @@ pub(crate) fn fields(value: &Value, first: &str, known: &[&str]) -> Result<Map<S
     let map = match value {
         Value::Object(map) => map
             .iter()
-            .map(|(key, value)| (key.clone(), scalar(value)))
+            .map(|(key, value)| {
+                // A form calls the first column item, whatever it holds.
+                let own = if key == "item" && !known.contains(&"item") {
+                    first
+                } else {
+                    key
+                };
+                (own.to_owned(), scalar(value))
+            })
             .collect(),
         _ => {
             let text = value.as_str().unwrap_or_default();
             let mut map = Map::new();
             for (index, part) in text.split(';').map(str::trim).enumerate() {
                 match part.split_once('=') {
-                    Some((key, value)) if index > 0 || known.contains(&key.trim()) => {
+                    Some((key, value))
+                        if index > 0 || key.trim() == first || known.contains(&key.trim()) =>
+                    {
                         map.insert(key.trim().to_lowercase(), json!(value.trim()));
                     }
                     _ if index == 0 => {
@@ -540,9 +550,16 @@ fn execute(args: &[String], globals: &mut Globals) -> std::result::Result<Vec<u8
         }
         _ => {}
     }
-    let (mut store, database) = open_books(globals, command.name == "database create")?;
+    let (mut store, database) = open_books(globals, starts(globals, command.name))?;
     let output = perform(command, values, &mut store, &database, globals)?;
     render(output, globals)
+}
+
+/// The first company makes its books, so that nothing has to be set up before.
+fn starts(globals: &Globals, command: &str) -> bool {
+    let fresh = |path: &PathBuf| path.is_absolute() && !path.exists();
+    command == "database create"
+        || command == "company create" && globals.database.as_ref().is_some_and(fresh)
 }
 
 /// The books the options and the environment name, with the user signed in.
@@ -757,7 +774,7 @@ fn take_globals(
                 .ok_or_else(|| usage(format!("{name} needs a value")))
         };
         match name {
-            "--database" => globals.database = Some(value()?.into()),
+            "--database" | "--db" => globals.database = Some(value()?.into()),
             "--company" => globals.company = Some(value()?),
             "--as-user" => globals.user = Some(value()?),
             "--output" => globals.output = Some(value()?.into()),
@@ -878,6 +895,10 @@ fn parse_json(
         let spec = spec(command, &name)?;
         let value = match (spec.many, spec.kind, value) {
             (_, _, Value::Null) => continue,
+            (true, Kind::Text, Value::Object(_)) => Value::Array(pairs(value)),
+            (true, Kind::Text, Value::Array(list)) => {
+                Value::Array(list.iter().flat_map(pairs).collect())
+            }
             (true, _, Value::Array(list)) => Value::Array(list.iter().map(scalar).collect()),
             (true, _, value) => json!([scalar(value)]),
             (false, Kind::Flag, Value::Bool(_)) => value.clone(),
@@ -888,6 +909,29 @@ fn parse_json(
     }
     check(command, &values)?;
     Ok(values)
+}
+
+/// Amounts by name may come as {"Rent": 500} or {"ledger": "Rent", "amount": 500}.
+fn pairs(value: &Value) -> Vec<Value> {
+    let Value::Object(map) = value else {
+        return vec![scalar(value)];
+    };
+    let text = |value: &Value| scalar(value).as_str().unwrap_or_default().to_owned();
+    let named = ["ledger", "name", "item", "bill", "head"]
+        .iter()
+        .find_map(|key| map.get(*key));
+    match (
+        named,
+        ["amount", "qty", "quantity"]
+            .iter()
+            .find_map(|key| map.get(*key)),
+    ) {
+        (Some(name), Some(amount)) => vec![json!(format!("{}={}", text(name), text(amount)))],
+        _ => map
+            .iter()
+            .map(|(name, amount)| json!(format!("{name}={}", text(amount))))
+            .collect(),
+    }
 }
 
 fn spec(command: &Command, name: &str) -> std::result::Result<&'static Arg, Failure> {
@@ -2815,7 +2859,10 @@ mod tests {
             "less than the 150.00",
         );
         no("invoice update A1 --date 2026-05-07", "first settled");
-        no("invoice update A1 --party Metro", "Give all the lines");
+        no(
+            "invoice update A1 --party Metro",
+            "with receipts or payments cannot be changed",
+        );
         let changed = run(
             r#"invoice update A1 --line "Bolt; qty=3; rate=100" --charge Rent=-20 --number A2"#,
         );
@@ -5696,6 +5743,136 @@ mod tests {
             "{}",
             due()
         );
+    }
+
+    #[test]
+    fn invoices_go_by_every_number_people_know() {
+        let desk = Desk::new("known-numbers");
+        desk.traders();
+        let line = "item=Bolt;qty=2;rate=50";
+        // A voucher first, so that voucher and invoice ids differ.
+        desk.ok(&[
+            "voucher",
+            "post",
+            "--type",
+            "payment",
+            "--date",
+            "2026-05-01",
+            "--debit",
+            "Rent=10",
+            "--credit",
+            "Bank=10",
+        ]);
+        let sale = desk.ok(&[
+            "invoice",
+            "create",
+            "--kind",
+            "sale",
+            "--party",
+            "Asha",
+            "--date",
+            "2026-05-02",
+            "--number",
+            "7",
+            "--line",
+            line,
+        ]);
+        let buy = [
+            "invoice",
+            "create",
+            "--kind",
+            "purchase",
+            "--party",
+            "Metro",
+            "--date",
+            "2026-05-03",
+            "--supplier-number",
+            "NC/118",
+            "--line",
+            line,
+        ];
+        let bought = desk.ok(&[&buy[..], &["--number", "7"]].concat());
+        assert_ne!(sale["id"], sale["voucher"]);
+
+        desk.refused(&["invoice", "show", "7"], 1, "sale 7");
+        assert_eq!(
+            desk.ok(&["invoice", "show", "purchase 7"])["party"],
+            "Metro"
+        );
+        assert_eq!(desk.ok(&["invoice", "show", "sale 7"])["party"], "Asha");
+        assert_eq!(desk.ok(&["invoice", "show", "nc/118"])["id"], bought["id"]);
+        for name in [
+            format!("#{}", sale["id"]),
+            format!("voucher {}", sale["voucher"]),
+            "sale 7".into(),
+        ] {
+            let page = desk
+                .ok(&["invoice", "print", &name, "--format", "html"])
+                .to_string();
+            assert!(page.contains("Asha"), "{name}");
+        }
+
+        // The number on the supplier's bill settles it, and entering it twice is told.
+        let again = desk
+            .ok(&[&buy[..], &["--number", "8"]].concat())
+            .to_string();
+        assert!(again.contains("already entered as purchase 7"), "{again}");
+        desk.refused(
+            &[
+                "party",
+                "pay",
+                "--party",
+                "Metro",
+                "--bank",
+                "Bank",
+                "--date",
+                "2026-05-04",
+                "--bill",
+                "XX=5",
+            ],
+            1,
+            "Open: ",
+        );
+        desk.ok(&[
+            "party",
+            "pay",
+            "--party",
+            "Metro",
+            "--bank",
+            "Bank",
+            "--date",
+            "2026-05-04",
+            "--bill",
+            "NC/118=40",
+        ]);
+        assert_eq!(
+            desk.ok(&["invoice", "show", "purchase 7"])["outstanding"],
+            "60.00"
+        );
+
+        // Another party takes over the same lines.
+        desk.ok(&["ledger", "create", "Ravi", "--under", "Sundry Debtors"]);
+        desk.ok(&["invoice", "update", "sale 7", "--party", "Ravi"]);
+        let moved = desk.ok(&["invoice", "show", "sale 7"]);
+        assert_eq!(
+            (moved["party"].as_str(), moved["total"].as_str()),
+            (Some("Ravi"), Some("100.00"))
+        );
+        let gone = desk
+            .ok(&["voucher", "delete", &sale["voucher"].to_string()])
+            .to_string();
+        assert!(gone.contains("Sales 7 of 2026-05-02 for 100.00"), "{gone}");
+    }
+
+    #[test]
+    fn agents_may_write_amounts_as_an_object() {
+        let list = |value: Value| pairs(&value);
+        assert_eq!(list(json!({"Rent": 500})), [json!("Rent=500")]);
+        assert_eq!(
+            list(json!({"ledger": "Rent", "amount": "5.50"})),
+            [json!("Rent=5.50")]
+        );
+        assert_eq!(list(json!("Rent=5")), [json!("Rent=5")]);
     }
 
     #[test]

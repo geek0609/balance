@@ -302,11 +302,16 @@ impl Store {
                 &date,
             ));
         }
+        let goods = lines.len();
+        let mut charged_to = Vec::new();
         let mut discount = 0_i128;
         for charge in &draft.adjustments {
             let line = charge_line(&book, charge.ledger_id, charge.amount, &date);
             if line.is_none() && charge.amount < 0 && book.is_discount(charge.ledger_id) {
                 discount -= i128::from(charge.amount);
+            }
+            if line.is_some() {
+                charged_to.push(charge.ledger_id);
             }
             lines.extend(line);
         }
@@ -383,11 +388,22 @@ impl Store {
         }
         spread_tax(&mut lines, tax);
         if charged && cost && tax.total() != 0 {
-            draft.adjustments.push(InvoiceAdjustment {
-                ledger_id: draft.trade_ledger_id,
-                amount: tax.total(),
-                description: "GST without input credit".into(),
-            });
+            // The tax on an expense belongs to that expense.
+            let mut owners: Vec<(i64, i64)> = vec![(draft.trade_ledger_id, tax.total())];
+            for (line, ledger) in lines[goods..].iter().zip(&charged_to) {
+                let part = line.cgst + line.sgst + line.igst + line.cess;
+                owners[0].1 -= part;
+                owners.push((*ledger, part));
+            }
+            draft
+                .adjustments
+                .extend(owners.into_iter().filter(|(_, amount)| *amount != 0).map(
+                    |(ledger_id, amount)| InvoiceAdjustment {
+                        ledger_id,
+                        amount,
+                        description: "GST without input credit".into(),
+                    },
+                ));
         }
         if !taxes.is_empty() {
             let mut taxes = taxes.into_iter().map(|(ledger_id, amount)| InvoiceTaxLine {

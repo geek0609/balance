@@ -714,13 +714,17 @@ fn respond(server: &Shared, request: Request) -> Reply {
         ("/api/forms", false) => Ok(Reply::json(&form_list())),
         ("/api/commands", false) => Ok(Reply::json(&super::catalogue())),
         ("/api/names", false) => names(server, &session, &request),
+        ("/api/facts", false) => facts(server, &session, &request),
+        ("/api/saved", false) => saved(server, &session, &request),
         ("/api/attachment", false) => attachment(server, &session, &request),
         ("/api/run", true) => run_call(server, &session, &request.body),
         ("/mcp", true) => Ok(agent(server, &session, &request.body)),
         ("/api/logout" | "/api/run" | "/mcp", false)
-        | ("/api/me" | "/api/forms" | "/api/commands" | "/api/names" | "/api/attachment", true) => {
-            Err(Reply::error(405, "This needs the other method"))
-        }
+        | (
+            "/api/me" | "/api/forms" | "/api/commands" | "/api/names" | "/api/facts" | "/api/saved"
+            | "/api/attachment",
+            true,
+        ) => Err(Reply::error(405, "This needs the other method")),
         _ => Err(Reply::error(404, "There is nothing here")),
     };
     reply.unwrap_or_else(|reply| reply)
@@ -902,6 +906,119 @@ fn names(server: &Shared, session: &Session, request: &Request) -> Result<Reply,
         .map(|(_, name)| name)
         .collect();
     Ok(Reply::json(&json!(names)))
+}
+
+/// What is worth knowing of a name just chosen: the balance and open bills of a
+/// ledger, or the stock and last rate of an item.
+fn facts(server: &Shared, session: &Session, request: &Request) -> Result<Reply, Reply> {
+    let mut store = open_books(server, session)?;
+    let given = |name: &str| request.query.get(name).map_or("", String::as_str);
+    let company = company(&store, given("company"))?;
+    let day = super::date(if given("date").is_empty() {
+        "today"
+    } else {
+        given("date")
+    })?;
+    let database = server.database.clone();
+    let c = super::Context::new(&mut store, &database, None, Map::new());
+    let sale = !given("kind").eq_ignore_ascii_case("purchase");
+    let money = |amount: i128| crate::tables::grouped(amount, 2, true);
+    if given("source") == "StockItem" {
+        let item = c.item_named(company, given("name"))?;
+        let kind = if sale {
+            crate::InvoiceKind::Sale
+        } else {
+            crate::InvoiceKind::Purchase
+        };
+        let party = c.ledger_named(company, given("party")).ok();
+        let rate = c.store.last_rate(company, kind, party, item)?;
+        let worth = c.store.stock_worth(company, &day)?;
+        let on_hand = worth.get(&item).map_or(0, |worth| worth.quantity);
+        let unit = c
+            .store
+            .stock_items(company)?
+            .into_iter()
+            .find(|one| one.id == item)
+            .map(|one| one.unit)
+            .unwrap_or_default();
+        let mut text = format!("{} {unit} in stock", crate::format_quantity(on_hand));
+        if let Some(rate) = rate {
+            text += &format!(
+                ", last {} at {}",
+                if sale { "sold" } else { "bought" },
+                money(rate.into())
+            );
+        }
+        return Ok(Reply::json(
+            &json!({ "text": text, "rate": rate.map(crate::format_amount) }),
+        ));
+    }
+    let ledger = c.ledger_named(company, given("name"))?;
+    let known = c.store.ledger_facts(company, ledger, &day)?;
+    let mut text = format!(
+        "Balance {} {}",
+        money(i128::from(known.balance).abs()),
+        if known.balance < 0 { "Cr" } else { "Dr" }
+    );
+    let mut open = Vec::new();
+    if let Some(kind) = known.party {
+        let bills = c.store.party_bills(company, ledger, kind, &day)?;
+        open = bills
+            .iter()
+            .take(6)
+            .map(|bill| format!("{} ({})", bill.number, money(bill.outstanding)))
+            .collect();
+        if bills.len() > open.len() {
+            open.push(format!("{} more", bills.len() - open.len()));
+        }
+    }
+    if !open.is_empty() {
+        text += &format!(". Open bills: {}", open.join(", "));
+    }
+    Ok(Reply::json(&json!({ "text": text })))
+}
+
+/// A saved voucher with the command and values that change it.
+fn saved(server: &Shared, session: &Session, request: &Request) -> Result<Reply, Reply> {
+    use super::entry::SavedEntry;
+    let mut store = open_books(server, session)?;
+    let given = |name: &str| request.query.get(name).map_or("", String::as_str);
+    let company = company(&store, given("company"))?;
+    let voucher: i64 = given("voucher").parse().unwrap_or(0);
+    Ok(Reply::json(&match super::entry::saved_entry(&mut store, company, voucher)? {
+        SavedEntry::Invoice(mut values) => {
+            let id = store
+                .invoices_matching(company, &crate::invoice_reads::InvoiceFilter { voucher: Some(voucher), brief: true, ..Default::default() })?
+                .first()
+                .map_or(0, |invoice| invoice.id);
+            values.insert("invoice".into(), json!(format!("#{id}")));
+            json!({ "command": "invoice update", "args": values })
+        }
+        SavedEntry::Voucher(old) => {
+            let names: HashMap<i64, String> = store.ledgers(company)?.into_iter().map(|l| (l.id, l.name)).collect();
+            let side = |debit: bool| -> Vec<String> {
+                old.postings
+                    .iter()
+                    .filter(|p| (p.amount > 0) == debit)
+                    .map(|p| {
+                        format!("{}={}", names.get(&p.ledger_id).map_or("", String::as_str), crate::format_amount(p.amount.abs()))
+                    })
+                    .collect()
+            };
+            json!({ "command": "voucher update", "args": {
+                "voucher": voucher.to_string(),
+                "type": crate::voucher_types::base_name(old.kind),
+                "date": old.date,
+                "narration": old.narration,
+                "number": old.reference,
+                "debit": side(true),
+                "credit": side(false),
+            }})
+        }
+        SavedEntry::Detailed(_) => {
+            return Err(Reply::error(422, "This invoice has details the browser does not show, such as bills split by due date. Change it in the desktop app"))
+        }
+    }))
 }
 
 /// A file name for a header, without anything that could end it.

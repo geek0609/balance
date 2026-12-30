@@ -196,6 +196,18 @@ impl Store {
         Ok(())
     }
 
+    /// Purchases by the number on the supplier's bill.
+    pub fn invoices_by_supplier_number(&self, company: i64, number: &str) -> Result<Vec<i64>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM invoices i WHERE company_id = ?1 AND external_reference = ?2 COLLATE NOCASE
+                 AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = i.id) ORDER BY id",
+            )?
+            .query_map(params![company, number.trim()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The note under every line of an invoice, in order.
     pub fn invoice_notes(&self, voucher: i64) -> Result<Vec<String>> {
         Ok(self

@@ -252,10 +252,15 @@ pub(super) const COMMANDS: &[Command] = &[
             let company = c.company()?;
             let voucher = c.number("voucher")?.unwrap_or(0);
             let keep = c.flag("keep-number");
+            let old = c.store.voucher(company, voucher)?;
             c.store.delete_voucher(company, voucher, keep)?;
+            let what = old.map_or_else(String::new, |old| {
+                let amount: i64 = old.postings.iter().map(|p| p.amount.max(0)).sum();
+                format!(": {} {} of {} for {}", crate::voucher_types::base_name(old.kind), old.reference, old.date, crate::format_amount(amount))
+            });
             done(
                 voucher,
-                if keep { "Voucher cancelled" } else { "Voucher deleted" },
+                format!("Voucher {}{what}", if keep { "cancelled" } else { "deleted" }),
             )
         },
     },

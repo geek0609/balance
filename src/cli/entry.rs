@@ -123,13 +123,27 @@ fn chosen_bills(
     let mut bills = Vec::new();
     for entry in c.list("bill") {
         let (name, value) = pair(entry)?;
+        let company = c.company()?;
+        let theirs = c.store.invoices_by_supplier_number(company, &name)?;
         let at = open
             .iter()
             .position(|bill| bill.number.eq_ignore_ascii_case(&name))
+            // The number on the supplier's bill does as well.
+            .or_else(|| {
+                open.iter().position(|bill| {
+                    matches!(bill.source, crate::party_money::BillSource::Invoice(target) if theirs.contains(&target.invoice_id))
+                })
+            })
             .ok_or_else(|| {
+                let known: Vec<String> = open
+                    .iter()
+                    .take(10)
+                    .map(|bill| format!("{} ({})", bill.number, crate::tables::grouped(bill.outstanding, 2, true)))
+                    .collect();
                 Error::Validation(format!(
-                    "{} has no open bill {name} on {date}",
-                    c.text("party")
+                    "{} has no open bill {name} on {date}. {}",
+                    c.text("party"),
+                    if known.is_empty() { "None is open".into() } else { format!("Open: {}", known.join(", ")) }
                 ))
             })?;
         let bill = open.remove(at);
@@ -356,12 +370,30 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
         }
     }
     let mut draft = if anew {
-        if c.list("line").is_empty() && c.list("charge").is_empty() {
+        let same = c.list("line").is_empty() && c.list("charge").is_empty();
+        if same && (choices.is_none() || !c.list("tax").is_empty()) {
             return Err(Error::Validation(
                 "Give all the lines and charges again".into(),
             ));
         }
-        let mut draft = invoice_draft(c, company, old.kind, party)?;
+        let mut draft = if same {
+            // The same goods for another party. The tax is worked out again.
+            let mut draft = old.clone();
+            draft.party_ledger_id = party;
+            draft.tax_ledger_id = None;
+            draft.tax_amount = 0;
+            draft.additional_taxes = Vec::new();
+            draft.tax_calculation = None;
+            draft.adjustments.retain(|one| {
+                !matches!(
+                    one.description.as_str(),
+                    "Round off" | "GST without input credit"
+                )
+            });
+            draft
+        } else {
+            invoice_draft(c, company, old.kind, party)?
+        };
         if c.optional("ledger").is_none() {
             draft.trade_ledger_id = old.trade_ledger_id;
         }

@@ -248,6 +248,10 @@ impl Store {
                     let mut left = i128::from(line.amount);
                     let mut mine: Vec<usize> = (0..open.len())
                         .filter(|at| open[*at].party_id == ledger)
+                        .filter(|at| {
+                            let day = open[*at].date.as_deref();
+                            day.is_none_or(|day| day <= line.date.as_str())
+                        })
                         .collect();
                     mine.sort_by_key(|at| (open[*at].amount != left, open[*at].date.clone()));
                     for at in mine {

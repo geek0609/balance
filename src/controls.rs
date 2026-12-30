@@ -387,6 +387,27 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         self.cash_cautions(company, voucher, found)?;
+        let begins = self.company_profile(company)?.books_start;
+        if let Some((_, _, _, date, ..)) = lines.first().filter(|line| line.3 < begins) {
+            found.push(format!("{date} is before the books begin on {begins}"));
+        }
+        let again: Option<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT i.external_reference, w.reference || ' of ' || w.date FROM invoices i
+                 JOIN invoices o ON o.company_id = i.company_id AND o.party_ledger_id = i.party_ledger_id AND o.id <> i.id
+                      AND o.kind = i.kind AND o.external_reference = i.external_reference COLLATE NOCASE
+                 JOIN vouchers w ON w.id = o.voucher_id
+                 WHERE i.voucher_id = ?1 AND i.kind = 'Purchase' AND TRIM(i.external_reference) <> ''
+                       AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = o.id) LIMIT 1",
+            )?
+            .query_row([voucher], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((number, other)) = again {
+            found.push(format!(
+                "The supplier's bill {number} is already entered as purchase {other}"
+            ));
+        }
         for (ledger, name, amount, date, balance, limit) in lines {
             if money.contains(&ledger) && amount < 0 && balance < 0 {
                 found.push(format!(
