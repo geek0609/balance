@@ -5,6 +5,21 @@ use crate::{parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const TABLES: &[&str] = &["material_by_products"];
+
+pub(crate) fn add_by_products(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS material_by_products(
+            revision_id INTEGER NOT NULL REFERENCES material_revisions(id),
+            item_id INTEGER NOT NULL REFERENCES stock_items(id),
+            quantity INTEGER NOT NULL CHECK(quantity > 0),
+            share INTEGER NOT NULL CHECK(share BETWEEN 0 AND 100000),
+            PRIMARY KEY(revision_id, item_id)
+        );",
+    )?;
+    Ok(())
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE bills_of_materials(
@@ -55,6 +70,15 @@ pub struct ComponentDraft {
     pub quantity: i64,
 }
 
+/// Something else that comes out: a by-product, a second product or scrap.
+#[derive(Debug, Clone)]
+pub struct ByProduct {
+    pub item_id: i64,
+    pub quantity: i64,
+    /// Part of the cost it takes, in thousandths of a percent.
+    pub share: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct MaterialDraft {
     pub output_item_id: i64,
@@ -62,6 +86,7 @@ pub struct MaterialDraft {
     pub output_quantity: i64,
     pub reason: String,
     pub components: Vec<ComponentDraft>,
+    pub by_products: Vec<ByProduct>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +126,9 @@ pub struct ProductionDraft {
     pub quantity: i64,
     pub output: StockBucket,
     pub components: HashMap<i64, StockBucket>,
+    /// What was really used or came out, where it differs from the recipe.
+    pub actual: HashMap<i64, i64>,
+    /// Cost of everything that is made, by-products included.
     pub acquisition_cost: Option<i64>,
 }
 
@@ -206,6 +234,38 @@ fn requirements(
     Ok(requirements)
 }
 
+fn by_products(
+    conn: &Connection,
+    company: i64,
+    revision: &MaterialRevision,
+    quantity: i64,
+) -> Result<Vec<ByProduct>> {
+    let mut found: Vec<ByProduct> = conn
+        .prepare_cached("SELECT item_id, quantity, share FROM material_by_products WHERE revision_id = ?1 ORDER BY rowid")?
+        .query_map([revision.id], |row| {
+            Ok(ByProduct {
+                item_id: row.get(0)?,
+                quantity: row.get(1)?,
+                share: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let made = i128::from(revision.output_quantity);
+    for other in &mut found {
+        let scaled = i128::from(other.quantity) * i128::from(quantity);
+        other.quantity = i64::try_from(scaled / made)
+            .map_err(|_| Error::Validation("The quantity of a by-product is too large".into()))?;
+        if scaled % made != 0
+            || check_quantity_precision(conn, company, other.item_id, other.quantity).is_err()
+        {
+            return Err(Error::Validation(
+                "Production quantity gives an inexact quantity of a by-product".into(),
+            ));
+        }
+    }
+    Ok(found)
+}
+
 fn check_bucket(conn: &Connection, company: i64, item: i64, bucket: StockBucket) -> Result<()> {
     let location_exists: bool = conn.read_row(
         "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE company_id = ?1 AND id = ?2)",
@@ -275,6 +335,24 @@ impl Store {
             }
             check_quantity_precision(&tx, company, component.item_id, component.quantity)?;
         }
+        let mut shares = 0;
+        for other in &draft.by_products {
+            if other.item_id == draft.output_item_id
+                || other.quantity <= 0
+                || !items.insert(other.item_id)
+            {
+                return Err(Error::Validation(
+                    "A by-product must be another item, given once with a positive quantity".into(),
+                ));
+            }
+            check_quantity_precision(&tx, company, other.item_id, other.quantity)?;
+            shares += other.share;
+        }
+        if draft.by_products.iter().any(|other| other.share < 0) || shares > 100_000 {
+            return Err(Error::Validation(
+                "By-products can take 0 to 100 percent of the cost together".into(),
+            ));
+        }
         let key = name.to_lowercase();
         tx.change(
             "INSERT INTO bills_of_materials(company_id, item_id, name, name_key) VALUES (?1, ?2, ?3, ?4)
@@ -294,6 +372,12 @@ impl Store {
             tx.change(
                 "INSERT INTO material_components(revision_id, item_id, quantity) VALUES (?1, ?2, ?3)",
                 params![version, component.item_id, component.quantity],
+            )?;
+        }
+        for other in &draft.by_products {
+            tx.change(
+                "INSERT INTO material_by_products(revision_id, item_id, quantity, share) VALUES (?1, ?2, ?3, ?4)",
+                params![version, other.item_id, other.quantity, other.share],
             )?;
         }
         tx.commit()?;
@@ -318,6 +402,17 @@ impl Store {
         requirements(&self.conn, company, &revision, quantity)
     }
 
+    /// The by-products of making this much, with their part of the cost.
+    pub fn material_by_products(
+        &self,
+        company: i64,
+        revision_id: i64,
+        quantity: i64,
+    ) -> Result<Vec<ByProduct>> {
+        let revision = revision(&self.conn, company, revision_id)?;
+        by_products(&self.conn, company, &revision, quantity)
+    }
+
     pub fn post_production_run(&mut self, company: i64, draft: &ProductionDraft) -> Result<i64> {
         let date = parse_date(&draft.date)?;
         let reference = required(&draft.reference, "Production reference")?;
@@ -330,7 +425,28 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = revision(&tx, company, draft.revision_id)?;
-        let requirements = requirements(&tx, company, &revision, draft.quantity)?;
+        let mut requirements = requirements(&tx, company, &revision, draft.quantity)?;
+        let mut others = by_products(&tx, company, &revision, draft.quantity)?;
+        for (item, quantity) in &draft.actual {
+            let planned = requirements
+                .iter_mut()
+                .filter(|need| need.item_id == *item)
+                .map(|need| &mut need.quantity)
+                .chain(
+                    others
+                        .iter_mut()
+                        .filter(|other| other.item_id == *item)
+                        .map(|other| &mut other.quantity),
+                )
+                .next();
+            let Some(planned) = planned.filter(|_| *quantity >= 0) else {
+                return Err(Error::Validation(
+                    "An item with its own quantity is not in the recipe".into(),
+                ));
+            };
+            check_quantity_precision(&tx, company, *item, *quantity)?;
+            *planned = *quantity;
+        }
         if draft.components.len() != requirements.len() {
             return Err(Error::Validation(
                 "Choose a stock bucket for each component".into(),
@@ -370,7 +486,7 @@ impl Store {
         }
         let run = tx.last_insert_rowid();
         let reason = format!("Production {reference}");
-        for component in requirements {
+        for component in requirements.into_iter().filter(|need| need.quantity > 0) {
             insert_movement(
                 &tx,
                 company,
@@ -392,7 +508,31 @@ impl Store {
             draft.output,
             &reason,
         )?;
-        if let Some(amount) = draft.acquisition_cost {
+        let mut left = draft.acquisition_cost;
+        for other in others.iter().filter(|other| other.quantity > 0) {
+            let movement = insert_movement(
+                &tx,
+                company,
+                run,
+                other.item_id,
+                &date,
+                other.quantity,
+                draft.output,
+                &reason,
+            )?;
+            if let (Some(cost), Some(left)) = (draft.acquisition_cost, &mut left) {
+                let part = (i128::from(cost) * i128::from(other.share) + 50_000) / 100_000;
+                let part = i64::try_from(part).unwrap_or(0).min(*left);
+                *left -= part;
+                crate::actual_cost::insert_receipt_cost(
+                    &tx,
+                    movement,
+                    part,
+                    "Part of the production cost",
+                )?;
+            }
+        }
+        if let Some(amount) = left {
             crate::actual_cost::insert_receipt_cost(
                 &tx,
                 output,

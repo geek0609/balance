@@ -36,6 +36,58 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "find",
+        about: "Find a text or an amount anywhere: ledgers with their GSTIN, phone and account, items, barcodes, vouchers, bills, cheques, statement lines, orders and notes",
+        writes: false,
+        args: &[
+            arg("text", Text, "Part of a name, number or note, or an amount").must().many().bare(),
+            arg("limit", Number, "Most of each kind to show. Defaults to 50"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let text: Vec<&str> = c.list("text").iter().filter_map(|word| word.as_str()).collect();
+            let limit = usize::try_from(c.number("limit")?.unwrap_or(50)).unwrap_or(50);
+            Ok(Output::Table(c.store.find_table(company, &text.join(" "), limit)?))
+        },
+    },
+    Command {
+        name: "voucher copy",
+        about: "Enter a voucher or invoice again, with a new number and today's date or the one given",
+        writes: true,
+        args: &[
+            arg("voucher", Number, "Voucher id").must().bare(),
+            arg("date", Date, "Defaults to today"),
+            arg("number", Text, "Defaults to the next one"),
+            arg("narration", Text, "Defaults to the same"),
+            arg("supplier-number", Text, "The supplier's own number, for a purchase"),
+        ],
+        run: copy,
+    },
+    Command {
+        name: "report receipts-payments",
+        about: "Receipts and payments by group and ledger, from the cash and bank at the start to that at the end",
+        writes: false,
+        args: &[FROM, TO],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(c.store.receipts_payments_table(company, &period)?))
+        },
+    },
+    Command {
+        name: "report payment-days",
+        about: "How many days each customer takes to pay, or suppliers are kept waiting, and how much was late",
+        writes: false,
+        args: &[FROM, TO, arg("suppliers", Flag, "Suppliers instead of customers")],
+        run: |c| {
+            let company = c.company()?;
+            let period = c.period(company)?;
+            Ok(Output::Table(
+                c.store.payment_days_table(company, &period, !c.flag("suppliers"))?,
+            ))
+        },
+    },
+    Command {
         name: "report statistics",
         about: "Number of vouchers of each type and of masters",
         writes: false,
@@ -176,6 +228,75 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
 ];
+
+fn copy(c: &mut Context<'_>) -> Result<Output> {
+    use super::entry::{saved_entry, SavedEntry};
+    let company = c.company()?;
+    let id = c.number("voucher")?.unwrap_or(0);
+    let mut args = match saved_entry(c.store, company, id)? {
+        SavedEntry::Invoice(values) => values,
+        SavedEntry::Detailed(_) => {
+            return Err(Error::Validation(
+                "This invoice has bills or tax given by hand, so it cannot be copied".into(),
+            ))
+        }
+        SavedEntry::Voucher(voucher) => {
+            let names: std::collections::HashMap<i64, String> = c
+                .store
+                .ledgers(company)?
+                .into_iter()
+                .map(|ledger| (ledger.id, ledger.name))
+                .collect();
+            let side = |sign: i64| -> Vec<String> {
+                voucher
+                    .postings
+                    .iter()
+                    .filter(|posting| posting.amount.signum() == sign)
+                    .map(|posting| {
+                        let name = names.get(&posting.ledger_id).map_or("", String::as_str);
+                        format!("{name}={}", crate::format_amount(posting.amount.abs()))
+                    })
+                    .collect()
+            };
+            let own = c.store.voucher_details(company, id)?.voucher_type_id;
+            let own = c
+                .store
+                .voucher_types(company)?
+                .into_iter()
+                .find(|kind| Some(kind.id) == own);
+            let kind = own.map_or_else(
+                || crate::voucher_types::base_name(voucher.kind).to_owned(),
+                |own| own.name,
+            );
+            let mut args = serde_json::Map::new();
+            args.insert("type".into(), json!(kind));
+            args.insert("debit".into(), json!(side(1)));
+            args.insert("credit".into(), json!(side(-1)));
+            args.insert("narration".into(), json!(voucher.narration));
+            args
+        }
+    };
+    let command = if args.contains_key("kind") {
+        "invoice create"
+    } else {
+        "voucher post"
+    };
+    args.insert("date".into(), json!(c.date_or_today("date")?));
+    // A due date belongs to the old date, and numbers are never used twice.
+    for name in ["number", "due", "supplier-number", "supplier-date"] {
+        args.remove(name);
+    }
+    for name in ["number", "narration", "supplier-number"] {
+        if let Some(value) = c.optional(name) {
+            args.insert(name.into(), json!(value));
+        }
+    }
+    let made =
+        super::play_all(c, &[json!({"command": command, "args": args})]).map_err(|error| {
+            Error::Validation(error.to_string().trim_start_matches("Entry 1: ").to_owned())
+        })?;
+    Ok(Output::Value(made.into_iter().next().unwrap_or_default()))
+}
 
 /// Used by the cost centre report when more than totals is wanted.
 pub(super) fn centre_detail(c: &mut Context<'_>, by_month: bool) -> Result<Output> {

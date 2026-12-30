@@ -45,6 +45,7 @@ impl BillForm {
             output_quantity: parse_quantity(&self.quantity)?,
             reason: self.reason.clone(),
             components,
+            by_products: Vec::new(),
         })
     }
 }
@@ -105,6 +106,7 @@ impl RunForm {
             quantity: parse_quantity(&self.quantity)?,
             output: self.output.bucket("the finished item")?,
             components,
+            actual: HashMap::new(),
             acquisition_cost: (!self.cost.trim().is_empty())
                 .then(|| parse_amount(&self.cost))
                 .transpose()?,

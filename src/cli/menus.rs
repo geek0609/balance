@@ -14,6 +14,7 @@ pub const REPORTS: Menu = &[
             ("report cash-flow", "Cash flow"),
             ("report funds-flow", "Funds flow"),
             ("report cash-projection", "Cash projection"),
+            ("report receipts-payments", "Receipts and payments"),
             ("report ratios", "Ratios"),
             ("view run", "Saved views"),
             ("view save", "Save a view"),
@@ -29,6 +30,7 @@ pub const REPORTS: Menu = &[
             ("report ledger", "Ledger statement"),
             ("report register", "Registers by month"),
             ("report statistics", "Statistics"),
+            ("find", "Find anything"),
             ("ledger list", "Ledger balances"),
             ("report exceptions", "Exceptions"),
             ("held list", "Held vouchers"),
@@ -39,6 +41,7 @@ pub const REPORTS: Menu = &[
         "Money owed",
         &[
             ("report outstanding", "Outstanding bills"),
+            ("report payment-days", "How soon parties pay"),
             ("report ageing", "Ageing"),
             ("report interest", "Interest on late bills"),
             ("advance list", "Advances"),
@@ -285,6 +288,8 @@ pub fn follow(command: &str) -> Option<(&'static str, &'static str)> {
         | "report profit-loss"
         | "report balance-sheet"
         | "report outstanding"
+        | "report payment-days"
+        | "report receipts-payments"
         | "report ageing"
         | "budget report"
         | "ledger list" => Some(("report ledger", "ledger")),

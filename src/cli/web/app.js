@@ -724,6 +724,8 @@ function palette() {
     found = all.filter((item) => fits(item.title));
     found.push(...all.filter((item) => !found.includes(item) && fits(item.title + " " + item.note)));
     found = found.slice(0, 40);
+    const wanted = input.value.trim();
+    if (wanted.length > 1) found.push({ title: `Find “${wanted}” in the books`, note: "Ledgers, vouchers, amounts, cheques", act: () => open("find", { text: [wanted] }) });
     marked = 0;
     clearTimeout(waiting);
     if (spoken(input.value)) {

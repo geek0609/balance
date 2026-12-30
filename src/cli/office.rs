@@ -8,7 +8,7 @@ use crate::{
     budgets::{BudgetDraft, BudgetTarget, GroupTarget},
     costs::CostShare,
     format_amount, format_quantity,
-    manufacturing::{ComponentDraft, MaterialDraft, ProductionDraft, StockBucket},
+    manufacturing::{ByProduct, ComponentDraft, MaterialDraft, ProductionDraft, StockBucket},
     parse_quantity,
     payroll::{EmployeeDraft, PayAmount, PayHeadDraft, PayHeadKind, PayrollDraft},
     payroll_payments::PayrollPaymentDraft,
@@ -1233,6 +1233,7 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("item", Name, "Finished item").must(),
             arg("makes", Text, "Quantity one batch makes. Defaults to 1"),
             arg("component", Text, "Item=quantity").must().many(),
+            arg("by-product", Fields, "By-product, second product or scrap: Item; qty=2; share=5, its part of the cost in percent").many(),
             arg("reason", Text, "Why this version was made"),
         ],
         run: |c| {
@@ -1249,9 +1250,17 @@ pub(super) const COMMANDS: &[Command] = &[
                 output_item_id: c.item_named(company, c.text("item"))?,
                 name: c.optional("name").unwrap_or(c.text("item")).to_owned(),
                 output_quantity: parse_quantity(c.optional("makes").unwrap_or("1"))?,
-                reason: c.optional("reason").unwrap_or("Recipe").to_owned(),
-                components,
-            };
+                reason: c.optional("reason").unwrap_or("Recipe").to_owned(), components, by_products: c.list("by-product").iter().map(|entry| {
+                    let map = fields(entry, "item", &["qty", "share"])?;
+                    let need = |key: &str| {
+                        field(&map, key).ok_or_else(|| Error::Validation(format!("A by-product needs {key}")))
+                    };
+                    Ok(ByProduct {
+                        item_id: c.item_named(company, need("item")?)?,
+                        quantity: parse_quantity(need("qty")?)?,
+                        share: field(&map, "share").map_or(Ok(0), crate::gst::parse_percent)?,
+                    })
+                }).collect::<Result<_>>()?, };
             let id = c.store.save_material_revision(company, &draft)?;
             done(id, format!("Recipe {} saved", draft.name))
         },
@@ -1265,7 +1274,9 @@ pub(super) const COMMANDS: &[Command] = &[
             arg("qty", Text, "Quantity to make").must(),
             DATE,
             arg("number", Text, "Production number").must(),
-            arg("godown", Name, "Defaults to the first godown"),
+            arg("godown", Name, "Where the item goes to and the components come from. Defaults to the first godown"),
+            arg("batch", Name, "Batch of what is made"),
+            arg("use", Fields, "Another quantity, godown or batch than the recipe has, also for a by-product: Item; qty=5; godown=...; batch=...").many(),
             arg("cost", Amount, "Total cost of what is made. Defaults to the average cost of the components and the charges"),
             arg("charges", Amount, "Wages, power and other costs to add"),
             arg("narration", Text, "Narration"),
@@ -1283,14 +1294,32 @@ pub(super) const COMMANDS: &[Command] = &[
             let quantity = parse_quantity(c.text("qty"))?;
             let godown = c.godown(company, c.optional("godown"))?;
             let place = || StockBucket { location_id: godown, batch_id: None };
-            let needs: Vec<_> = c
-                .store
-                .material_requirements(company, revision, quantity)?
+            let mut needs: Vec<_> = c .store .material_requirements(company, revision, quantity)?
                 .into_iter()
                 .map(|need| (need.item_id, need.quantity))
                 .collect();
-            let components: HashMap<i64, StockBucket> =
-                needs.iter().map(|(item, _)| (*item, place())).collect();
+            let mut components: HashMap<i64, StockBucket> = needs.iter().map(|(item, _)| (*item, place())).collect();
+            let mut actual = HashMap::new();
+            for entry in c.list("use") {
+                let map = fields(entry, "item", &["qty", "godown", "batch"])?;
+                let item = c.item_named(company, field(&map, "item").unwrap_or_default())?;
+                if let Some(quantity) = field(&map, "qty") {
+                    let quantity = parse_quantity(quantity)?;
+                    actual.insert(item, quantity);
+                    if let Some(need) = needs.iter_mut().find(|(known, _)| *known == item) {
+                        need.1 = quantity;
+                    }
+                }
+                if let Some(bucket) = components.get_mut(&item) {
+                    if let Some(name) = field(&map, "godown") {
+                        bucket.location_id = c.godown(company, Some(name))?;
+                    }
+                    bucket.batch_id = super::documents::batch(c, company, item, field(&map, "batch"))?;
+                }
+            }
+            needs.retain(|(_, quantity)| *quantity > 0);
+            let made = c.store.material_revisions(company)?.into_iter().find(|r| r.id == revision).map_or(0, |r| r.output_item_id);
+            let output = StockBucket { location_id: godown, batch_id: super::documents::batch(c, company, made, c.optional("batch"))? };
             let date = c.date_or_today("date")?;
             let charges = c.amount("charges")?;
             let cost = match c.amount("cost")? {
@@ -1314,9 +1343,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 reference: c.text("number").to_owned(),
                 narration: c.text("narration").to_owned(),
                 quantity,
-                output: place(),
-                components,
-                acquisition_cost: cost,
+                output, components, actual, acquisition_cost: cost,
             };
             let id = c.store.post_production_run(company, &draft)?;
             done(id, format!("Production {} posted", draft.reference))

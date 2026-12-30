@@ -1009,6 +1009,335 @@ impl Store {
         table.notes.push(format!("{left} left, {issued} issued."));
         Ok(table)
     }
+
+    /// Everything that has this text or amount: masters, vouchers, bills,
+    /// cheques, orders and notes.
+    pub fn find_table(&self, company: i64, text: &str, limit: usize) -> Result<ReportTable> {
+        let text = required(text, "What to look for")?;
+        let mut table = ReportTable::new(
+            &format!("Found for \"{text}\""),
+            &self.company_name(company)?,
+            "",
+            &[
+                ("What", Column::Text),
+                ("Name", Column::Text),
+                ("Date", Column::Date),
+                ("Amount", Column::Money),
+                ("Found in", Column::Text),
+                ("Voucher", Column::Count),
+            ],
+        );
+        table.indian_digits = true;
+        let like = format!(
+            "%{}%",
+            text.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let amount = crate::parse_amount(&text.replace(',', ""))
+            .ok()
+            .filter(|amount| *amount > 0);
+        // What it is, its name, date, amount, where the text is, and the
+        // voucher.
+        let searches = [
+            "SELECT 'Ledger', l.name, NULL, NULL, CASE WHEN l.name LIKE ?2 ESCAPE '\\' THEN 'Name' WHEN d.alias LIKE ?2 ESCAPE '\\' THEN 'Alias ' || d.alias
+                WHEN p.tax_id LIKE ?2 ESCAPE '\\' THEN 'GSTIN ' || p.tax_id WHEN d.pan LIKE ?2 ESCAPE '\\' THEN 'PAN ' || d.pan
+                WHEN d.account_number LIKE ?2 ESCAPE '\\' THEN 'Account ' || d.account_number WHEN p.email LIKE ?2 ESCAPE '\\' THEN 'Email ' || p.email
+                WHEN p.phone LIKE ?2 ESCAPE '\\' THEN 'Phone ' || p.phone WHEN p.mobile LIKE ?2 ESCAPE '\\' THEN 'Mobile ' || p.mobile ELSE 'Address' END, NULL
+             FROM ledgers l LEFT JOIN ledger_details d ON d.ledger_id = l.id LEFT JOIN ledger_profiles p ON p.ledger_id = l.id
+             WHERE l.company_id = ?1 AND ?3 IS NOT 0 AND (l.name LIKE ?2 ESCAPE '\\' OR d.alias LIKE ?2 ESCAPE '\\' OR p.tax_id LIKE ?2 ESCAPE '\\' OR d.pan LIKE ?2 ESCAPE '\\'
+                OR d.account_number LIKE ?2 ESCAPE '\\' OR p.email LIKE ?2 ESCAPE '\\' OR p.phone LIKE ?2 ESCAPE '\\' OR p.mobile LIKE ?2 ESCAPE '\\' OR p.address LIKE ?2 ESCAPE '\\')
+             ORDER BY l.name LIMIT ?4",
+            "SELECT 'Stock item', i.name, NULL, NULL, CASE WHEN i.name LIKE ?2 ESCAPE '\\' THEN 'Name' WHEN c.code LIKE ?2 ESCAPE '\\' THEN 'Barcode ' || c.code ELSE 'Description' END, NULL
+             FROM stock_items i LEFT JOIN stock_item_codes c ON c.item_id = i.id AND c.code LIKE ?2 ESCAPE '\\'
+             WHERE i.company_id = ?1 AND ?3 IS NOT 0 AND (i.name LIKE ?2 ESCAPE '\\' OR i.description LIKE ?2 ESCAPE '\\' OR c.id IS NOT NULL) GROUP BY i.id ORDER BY i.name LIMIT ?4",
+            "SELECT 'Batch', i.name || ', ' || b.name, b.expires_on, NULL, 'Batch', NULL FROM stock_batches b JOIN stock_items i ON i.id = b.item_id
+             WHERE b.company_id = ?1 AND ?3 IS NOT 0 AND b.name LIKE ?2 ESCAPE '\\' LIMIT ?4",
+            "SELECT 'Employee', e.name, e.start_date, NULL, CASE WHEN e.name LIKE ?2 ESCAPE '\\' THEN 'Name' ELSE 'Code ' || e.code END, NULL FROM payroll_employees e
+             WHERE e.company_id = ?1 AND ?3 IS NOT 0 AND (e.name LIKE ?2 ESCAPE '\\' OR e.code LIKE ?2 ESCAPE '\\') LIMIT ?4",
+            "SELECT 'Cost centre', name, NULL, NULL, 'Name', NULL FROM cost_centres WHERE company_id = ?1 AND ?3 IS NOT 0 AND name LIKE ?2 ESCAPE '\\' LIMIT ?4",
+            "SELECT v.kind, v.reference, v.date, (SELECT SUM(MAX(p.amount, 0)) FROM postings p WHERE p.voucher_id = v.id),
+                CASE WHEN v.reference LIKE ?2 ESCAPE '\\' THEN 'Number' ELSE v.narration END, v.id FROM vouchers v
+             WHERE v.company_id = ?1 AND ?3 IS NOT 0 AND (v.reference LIKE ?2 ESCAPE '\\' OR v.narration LIKE ?2 ESCAPE '\\') ORDER BY v.date DESC, v.id DESC LIMIT ?4",
+            "SELECT v.kind, v.reference, v.date, ABS(p.amount), l.name, v.id FROM postings p JOIN vouchers v ON v.id = p.voucher_id JOIN ledgers l ON l.id = p.ledger_id
+             WHERE v.company_id = ?1 AND ?3 > 0 AND p.amount IN (?3, -?3) GROUP BY v.id ORDER BY v.date DESC, v.id DESC LIMIT ?4",
+            "SELECT 'Supplier bill', i.external_reference, v.date, (SELECT SUM(MAX(p.amount, 0)) FROM postings p WHERE p.voucher_id = v.id), x.name, v.id FROM invoices i
+             JOIN vouchers v ON v.id = i.voucher_id JOIN ledgers x ON x.id = i.party_ledger_id
+             WHERE i.company_id = ?1 AND ?3 IS NOT 0 AND i.external_reference LIKE ?2 ESCAPE '\\' ORDER BY v.date DESC LIMIT ?4",
+            "SELECT 'Cheque or transfer', b.instrument_number, v.date, ABS(b.amount), b.payee, v.id FROM bank_instruments b JOIN vouchers v ON v.id = b.voucher_id
+             WHERE b.company_id = ?1 AND ?3 IS NOT 0 AND (b.instrument_number LIKE ?2 ESCAPE '\\' OR b.payee LIKE ?2 ESCAPE '\\') ORDER BY v.date DESC LIMIT ?4",
+            "SELECT 'Statement line', s.description, s.date, s.amount, l.name, NULL FROM bank_statement_entries s JOIN ledgers l ON l.id = s.ledger_id
+             WHERE s.company_id = ?1 AND ((?3 IS NOT 0 AND s.description LIKE ?2 ESCAPE '\\') OR (?3 > 0 AND s.amount IN (?3, -?3))) ORDER BY s.date DESC LIMIT ?4",
+            "SELECT o.kind || ' order', o.reference, o.date, NULL, x.name, NULL FROM orders o JOIN ledgers x ON x.id = o.party_ledger_id
+             WHERE o.company_id = ?1 AND ?3 IS NOT 0 AND (o.reference LIKE ?2 ESCAPE '\\' OR o.notes LIKE ?2 ESCAPE '\\') ORDER BY o.date DESC LIMIT ?4",
+            "SELECT 'Quotation', q.reference, q.date, NULL, x.name, NULL FROM quotations q JOIN ledgers x ON x.id = q.party_ledger_id
+             WHERE q.company_id = ?1 AND ?3 IS NOT 0 AND (q.reference LIKE ?2 ESCAPE '\\' OR q.notes LIKE ?2 ESCAPE '\\') ORDER BY q.date DESC LIMIT ?4",
+            "SELECT CASE n.kind WHEN 'Sale' THEN 'Delivery note' ELSE 'Receipt note' END, n.reference, n.date, NULL, x.name, NULL FROM stock_notes n JOIN ledgers x ON x.id = n.party_ledger_id
+             WHERE n.company_id = ?1 AND ?3 IS NOT 0 AND (n.reference LIKE ?2 ESCAPE '\\' OR n.narration LIKE ?2 ESCAPE '\\') ORDER BY n.date DESC LIMIT ?4",
+        ];
+        let most = i64::try_from(limit).unwrap_or(50);
+        let mut seen = std::collections::HashSet::new();
+        for search in searches {
+            for (what, name, date, sum, place, voucher) in rows(
+                &self.conn,
+                search,
+                params![company, like, amount, most],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )? {
+                if voucher.is_some_and(|id| !seen.insert((id, what.clone()))) {
+                    continue;
+                }
+                table.push_styled(
+                    vec![
+                        what.into(),
+                        name.into(),
+                        date.into(),
+                        sum.into(),
+                        place.into(),
+                        voucher.into(),
+                    ],
+                    RowStyle::Normal,
+                    0,
+                    voucher,
+                );
+            }
+        }
+        Ok(table)
+    }
+
+    /// Receipts and payments by group and ledger, from the cash and bank at
+    /// the start to that at the end.
+    pub fn receipts_payments_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
+        let money = self.ledgers_under(
+            company,
+            &[
+                "Bank Accounts",
+                "Cash-in-Hand",
+                "Bank OD A/c",
+                "Bank OCC A/c",
+            ],
+        )?;
+        let at = |from: Option<&str>, to: Option<&str>| -> Result<i128> {
+            Ok(self
+                .balances_in_period(company, from, to)?
+                .iter()
+                .filter(|balance| money.contains(&balance.ledger.id))
+                .map(|balance| i128::from(balance.amount))
+                .sum())
+        };
+        let closing = at(None, Some(&period.to))?;
+        let ids = serde_json::json!(money).to_string();
+        let mut table = ReportTable::new(
+            "Receipts and payments",
+            &self.company_name(company)?,
+            &period.label(),
+            &[
+                ("Particulars", Column::Text),
+                ("Receipts", Column::Money),
+                ("Payments", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        // Between two of the company's own accounts no money comes or goes.
+        let lines = rows(
+            &self.conn,
+            "SELECT COALESCE(g.name, l.category), l.name, SUM(MAX(-p.amount, 0)), SUM(MAX(p.amount, 0)), l.id FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+             JOIN ledgers l ON l.id = p.ledger_id LEFT JOIN account_groups g ON g.id = l.group_id
+             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 AND p.ledger_id NOT IN (SELECT value FROM json_each(?4))
+             AND EXISTS(SELECT 1 FROM postings m WHERE m.voucher_id = v.id AND m.ledger_id IN (SELECT value FROM json_each(?4)))
+             GROUP BY l.id ORDER BY 1, l.name",
+            params![company, period.from, period.to, ids],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    i128::from(r.get::<_, i64>(2)?),
+                    i128::from(r.get::<_, i64>(3)?),
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
+        let received: i128 = lines.iter().map(|line| line.2).sum();
+        let paid: i128 = lines.iter().map(|line| line.3).sum();
+        let opening = closing - received + paid;
+        table.push_styled(
+            vec![
+                "Cash and bank at the start".into(),
+                opening.into(),
+                Cell::Empty,
+            ],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        let some = |amount: i128| (amount != 0).then_some(amount);
+        let mut last = String::new();
+        for (group, ledger, received, paid, id) in &lines {
+            if *group != last {
+                let part = |pick: fn(&(String, String, i128, i128, i64)) -> i128| {
+                    lines
+                        .iter()
+                        .filter(|line| line.0 == *group)
+                        .map(pick)
+                        .sum::<i128>()
+                };
+                table.push_styled(
+                    vec![
+                        group.as_str().into(),
+                        some(part(|line| line.2)).into(),
+                        some(part(|line| line.3)).into(),
+                    ],
+                    RowStyle::Group,
+                    0,
+                    None,
+                );
+                last.clone_from(group);
+            }
+            table.push_styled(
+                vec![
+                    ledger.as_str().into(),
+                    some(*received).into(),
+                    some(*paid).into(),
+                ],
+                RowStyle::Normal,
+                1,
+                Some(*id),
+            );
+        }
+        table.push_styled(
+            vec![
+                "Cash and bank at the end".into(),
+                Cell::Empty,
+                closing.into(),
+            ],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        table.push_styled(
+            vec![
+                "Total".into(),
+                (opening + received).into(),
+                (paid + closing).into(),
+            ],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        Ok(table)
+    }
+
+    /// How many days each party takes to pay, weighted by amount.
+    pub fn payment_days_table(
+        &self,
+        company: i64,
+        period: &Period,
+        sale: bool,
+    ) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            if sale {
+                "How soon customers pay"
+            } else {
+                "How soon suppliers are paid"
+            },
+            &self.company_name(company)?,
+            &period.label(),
+            &[
+                ("Party", Column::Text),
+                ("Payments", Column::Count),
+                ("Settled", Column::Money),
+                ("Average days", Column::Count),
+                ("Longest", Column::Count),
+                ("Days allowed", Column::Count),
+                ("Paid late", Column::Money),
+                ("Late %", Column::Percent),
+            ],
+        );
+        table.indian_digits = true;
+        let mut all = (0_i64, 0_i128, 0_i128, 0_i64, 0_i128);
+        for (party, id, count, settled, weighted, longest, allowed, late) in rows(
+            &self.conn,
+            "WITH paid AS (
+                SELECT i.party_ledger_id AS party, s.amount, i.due_date, w.date AS paid_on, COALESCE(o.original_date, v.date) AS billed
+                FROM invoice_settlements s JOIN invoices i ON i.id = s.invoice_id JOIN vouchers v ON v.id = i.voucher_id
+                JOIN vouchers w ON w.id = s.voucher_id LEFT JOIN opening_bills o ON o.invoice_id = i.id
+                WHERE s.company_id = ?1 AND i.kind = ?4 AND w.date BETWEEN ?2 AND ?3
+                AND NOT EXISTS(SELECT 1 FROM settlement_reversals r WHERE r.settlement_voucher_id = s.voucher_id))
+             SELECT l.name, l.id, COUNT(*), SUM(amount), SUM(amount * (julianday(paid_on) - julianday(billed))),
+                CAST(MAX(julianday(paid_on) - julianday(billed)) AS INTEGER),
+                CAST(ROUND(AVG(julianday(due_date) - julianday(billed))) AS INTEGER), SUM(CASE WHEN paid_on > due_date THEN amount ELSE 0 END)
+             FROM paid JOIN ledgers l ON l.id = paid.party GROUP BY l.id ORDER BY l.name",
+            params![company, period.from, period.to, if sale { "Sale" } else { "Purchase" }],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    i128::from(r.get::<_, i64>(3)?),
+                    r.get::<_, f64>(4)?.round() as i128,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    i128::from(r.get::<_, i64>(7)?),
+                ))
+            },
+        )? {
+            all.0 += count;
+            all.1 += settled;
+            all.2 += weighted;
+            all.3 = all.3.max(longest);
+            all.4 += late;
+            table.push_styled(
+                vec![
+                    party.into(),
+                    count.into(),
+                    settled.into(),
+                    average(weighted, settled).into(),
+                    longest.into(),
+                    allowed.into(),
+                    late.into(),
+                    average(late * 100_000, settled).into(),
+                ],
+                RowStyle::Normal,
+                0,
+                Some(id),
+            );
+        }
+        if all.0 > 0 {
+            table.push_styled(
+                vec![
+                    "All".into(),
+                    all.0.into(),
+                    all.1.into(),
+                    average(all.2, all.1).into(),
+                    all.3.into(),
+                    Cell::Empty,
+                    all.4.into(),
+                    average(all.4 * 100_000, all.1).into(),
+                ],
+                RowStyle::Total,
+                0,
+                None,
+            );
+        }
+        table.notes.push(
+            "Days run from the date of the bill to each payment against it, counting larger payments for more.".into(),
+        );
+        Ok(table)
+    }
+}
+
+fn average(sum: i128, parts: i128) -> i64 {
+    let parts = parts.max(1);
+    i64::try_from((sum + sum.signum() * parts / 2) / parts).unwrap_or(i64::MAX)
 }
 
 struct UsedCheque {

@@ -4733,6 +4733,135 @@ mod tests {
     }
 
     #[test]
+    fn by_products_share_the_cost_of_production() {
+        let desk = Desk::new("by-products");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "item create Wood --unit Nos",
+            "item create Table --unit Nos",
+            "item create Sawdust --unit Nos",
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Wood;qty=100;rate=10""#,
+            r#"recipe create Table --item Table --component Wood=8 --by-product "Sawdust; qty=2; share=10""#,
+            "recipe make Table --qty 5 --number M1 --date 2026-05-02 --charges 100",
+        ] {
+            run(line);
+        }
+        let row = |item: &str| {
+            let stock = run("report stock --to 2026-05-31");
+            let rows = stock["rows"].as_array().unwrap().clone();
+            rows.into_iter()
+                .find(|row| row["item"] == item)
+                .unwrap_or_else(|| panic!("{stock}"))
+        };
+        // 40 of wood at 10 and 100 of charges: a tenth is the sawdust's.
+        assert_eq!(row("Table")["closing_value"], "450.00");
+        assert_eq!(
+            (&row("Sawdust")["closing_value"], &row("Sawdust")["closing"]),
+            (&json!("50.00"), &json!("10"))
+        );
+        // More wood than planned, and no sawdust.
+        run(
+            r#"recipe make Table --qty 1 --number M2 --date 2026-05-03 --use "Wood;qty=10" --use "Sawdust;qty=0""#,
+        );
+        assert_eq!(row("Wood")["closing"], "50");
+        assert_eq!(row("Sawdust")["closing"], "10");
+        let cost = run("recipe cost Table --as-of 2026-05-31");
+        assert!(cost.to_string().contains("80.00"), "{cost}");
+        desk.refused(
+            &[
+                "recipe",
+                "make",
+                "Table",
+                "--qty",
+                "1",
+                "--number",
+                "M3",
+                "--use",
+                "Bolt;qty=1",
+            ],
+            1,
+            "not in the recipe",
+        );
+    }
+
+    #[test]
+    fn anything_is_found_and_vouchers_are_copied() {
+        let desk = Desk::new("find");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger update Asha --phone 9876543210");
+        let sale = run(
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-01 --credit-days 10 --line "Bolt;qty=5;rate=20""#,
+        );
+        run(
+            r#"invoice create --kind sale --party Asha --number S2 --date 2026-05-02 --credit-days 10 --line "Bolt;qty=5;rate=30""#,
+        );
+        let rent = run(
+            r#"voucher post --type payment --debit Rent=321.50 --credit Bank=321.50 --date 2026-05-02 --narration "100% of May" --cheque 000777"#,
+        );
+        let found = |text: &str| {
+            run(&format!("find {text}"))["rows"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(found("98765")[0]["name"], "Asha");
+        assert_eq!(found("bol")[0]["what"], "Stock item");
+        assert_eq!(found("321.50")[0]["voucher"], rent["id"]);
+        assert_eq!(found("000777")[0]["what"], "Cheque or transfer");
+        assert_eq!(found("100%").len(), 1);
+        assert_eq!(found("0_7").len(), 0);
+        assert!(found("S1")
+            .iter()
+            .any(|row| row["voucher"] == sale["voucher"]));
+
+        let again = run(&format!("voucher copy {} --date 2026-06-02", rent["id"]));
+        let shown = run(&format!("voucher show {}", again["id"]));
+        assert_eq!(
+            (&shown["date"], &shown["narration"]),
+            (&json!("2026-06-02"), &json!("100% of May"))
+        );
+        assert_eq!(shown["postings"][0]["debit"], "321.50");
+        let copy = run(&format!(
+            "voucher copy {} --date 2026-06-03",
+            sale["voucher"]
+        ));
+        assert_ne!(copy["number"], "S1");
+        let open = run("report outstanding --as-of 2026-06-30").to_string();
+        assert!(open.contains("2026-06-13"), "{open}");
+
+        // 100 after 9 days and 50 after 18 days of bills allowed 10.
+        run("party receive Asha --bank Bank --amount 100 --date 2026-05-10 --bill S1=100");
+        run("party receive Asha --bank Bank --amount 50 --date 2026-05-20 --bill S2=50");
+        let days = run("report payment-days --from 2026-04-01 --to 2027-03-31");
+        let asha = &days["rows"][0];
+        assert_eq!(
+            (&asha["average_days"], &asha["longest"]),
+            (&json!(12), &json!(18)),
+            "{days}"
+        );
+        assert_eq!(
+            (&asha["paid_late"], &asha["days_allowed"]),
+            (&json!("50.00"), &json!(10))
+        );
+
+        let money = run("report receipts-payments --from 2026-05-01 --to 2026-05-31");
+        let rows = money["rows"].as_array().unwrap();
+        let of = |name: &str| rows.iter().find(|row| row["particulars"] == name).unwrap();
+        assert_eq!(of("Asha")["receipts"], "150.00");
+        assert_eq!(of("Rent")["payments"], "321.50");
+        assert_eq!(of("Total")["receipts"], of("Total")["payments"]);
+        assert_eq!(of("Cash and bank at the end")["payments"], "828.50");
+    }
+
+    #[test]
     fn payments_without_tax_go_on_the_statements() {
         let desk = Desk::new("untaxed");
         desk.traders();

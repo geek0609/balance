@@ -120,7 +120,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 152;
+const SCHEMA_VERSION: i64 = 153;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -650,6 +650,7 @@ impl Store {
         .chain(tally_export::TABLES)
         .chain(enquiry::TABLES)
         .chain(proposals::TABLES)
+        .chain(manufacturing::TABLES)
         .chain(supplier_dues::TABLES)
         .chain(gst::REGISTRATION_TABLES)
         {
@@ -1314,6 +1315,7 @@ impl Store {
                 (150, enquiry::migrate),
                 (151, undo::migrate),
                 (152, proposals::migrate),
+                (153, manufacturing::add_by_products),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
