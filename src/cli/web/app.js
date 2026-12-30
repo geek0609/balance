@@ -208,6 +208,7 @@ const ENTRY = [
   ] },
   { heading: "Purchases", items: [
     ["Purchase invoice", "invoice create", { kind: "purchase" }],
+    ["Purchase from a PDF or photo", "bill enter"],
     ["Payment to a supplier", "party pay"],
   ] },
   { heading: "Accounts", items: [
@@ -387,6 +388,8 @@ function draw(field, given) {
       return plain(el("input", { type: "password", autocomplete: "new-password" }));
     case "file": {
       const input = el("input", { type: "file" });
+      if (state.dropped) input.files = state.dropped;
+      state.dropped = null;
       return { ...plain(input), value: () => undefined, file: () => input.files[0] };
     }
     case "name":
@@ -452,7 +455,7 @@ const read = (file) => new Promise((done, fail) => {
 });
 
 // The options of an entry that are used every day. The rest fold away.
-const DAILY = new Set(["date", "number", "line", "party", "debit", "credit", "amount", "bank", "narration", "item", "qty", "rate", "name", "under", "unit", "opening", "gstin", "state", "file", "reason", "voucher", "out", "in", "from", "to"]);
+const DAILY = new Set(["date", "number", "line", "party", "debit", "credit", "amount", "bank", "narration", "item", "qty", "rate", "name", "under", "unit", "opening", "gstin", "state", "file", "create-supplier", "reason", "voucher", "out", "in", "from", "to"]);
 
 function links(value) {
   if (!value?.voucher) return [];
@@ -767,6 +770,21 @@ function palette() {
   box.showModal();
   search();
 }
+
+// A file dropped on the page opens the form that reads it.
+document.addEventListener("dragover", (event) => {
+  if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+});
+document.addEventListener("drop", (event) => {
+  if (!event.dataTransfer.files.length || event.target.closest?.("input[type=file]")) return;
+  event.preventDefault();
+  if (!state.company) return;
+  const kind = event.dataTransfer.files[0].name.split(".").pop().toLowerCase();
+  const command = ["pdf", "png", "jpg", "jpeg", "tif", "tiff"].includes(kind) ? "bill enter" : ["csv", "xls", "xlsx", "txt"].includes(kind) ? "bank import" : null;
+  if (!command) return toast("Drop a bill as PDF or photo, or a bank statement as CSV or Excel");
+  state.dropped = event.dataTransfer.files;
+  open(command);
+});
 
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {

@@ -253,6 +253,10 @@ pub fn label(name: &str) -> String {
 pub fn title(command: &str) -> String {
     for (name, title) in [
         ("voucher show", "Voucher"),
+        ("bill enter", "Purchase from a PDF or photo"),
+        ("bill read", "Read a bill"),
+        ("todo", "To do"),
+        ("find", "Find anything"),
         ("voucher-class save", "Voucher class"),
         ("voucher-class list", "Voucher classes"),
         ("centre class", "Cost centre class"),
@@ -280,6 +284,15 @@ pub fn sentence(text: &str) -> String {
         .next()
         .map(|first| first.to_uppercase().chain(letters).collect())
         .unwrap_or_default()
+}
+
+/// The command that reads a file with this ending.
+pub fn reader_of(extension: &str) -> Option<&'static str> {
+    match extension {
+        "pdf" | "png" | "jpg" | "jpeg" | "tif" | "tiff" => Some("bill enter"),
+        "csv" | "xls" | "xlsx" | "txt" => Some("bank import"),
+        _ => None,
+    }
 }
 
 /// Where a click on a row leads.

@@ -594,6 +594,7 @@ impl App {
         self.notice_others(ctx);
         self.notice_backups();
         self.handle_shortcuts(ctx);
+        self.take_dropped_file(ctx);
         self.sidebar(ctx, &p);
         self.status_bar(ctx, &p);
         self.page_header(ctx, &p);
@@ -636,6 +637,33 @@ impl App {
             self.entries.refresh();
         }
         self.shell.seen = Some((Instant::now(), version));
+    }
+
+    /// A file dropped on the window opens the form that reads it.
+    fn take_dropped_file(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .find_map(|file| file.path.clone())
+        });
+        let (Some(path), true) = (dropped, self.company.is_some()) else {
+            return;
+        };
+        let kind = path
+            .extension()
+            .map(|kind| kind.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let Some(command) = balance::cli::menus::reader_of(&kind) else {
+            self.message =
+                "Drop a bill as PDF or photo, or a bank statement as CSV or Excel".into();
+            return;
+        };
+        let values = serde_json::Map::from_iter([(
+            "file".to_owned(),
+            serde_json::Value::from(path.display().to_string()),
+        )]);
+        self.open_desk_with(Page::Actions, command, &values);
     }
 
     fn sign_in_screen(&mut self, ctx: &egui::Context, p: &Palette) {

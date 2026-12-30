@@ -3,6 +3,7 @@
 //! running balance shows whether every amount was read right.
 use crate::{
     bank_statements::{bank_amount, bank_date, columns},
+    bills::{Phrase, TextLine},
     ocr::{is_numeric, usual_height, Word},
     Error, Result,
 };
@@ -648,6 +649,35 @@ pub fn statement(bytes: &[u8], password: &str) -> Result<Transactions> {
     })
 }
 
+/// The text of a PDF file or picture line by line, and whether it was read
+/// from a picture.
+pub(crate) fn text_lines(bytes: &[u8], password: &str) -> Result<(Vec<TextLine>, bool)> {
+    let mut found = if is_pdf(bytes) {
+        lines(letters(bytes, password)?)
+    } else {
+        Vec::new()
+    };
+    let scanned = found.is_empty();
+    if scanned {
+        found = scanned_lines(crate::ocr::read(bytes, password)?);
+    }
+    if found.is_empty() {
+        return Err(Error::Validation("The file has no text to read".into()));
+    }
+    let lines = found.iter().map(|line| TextLine {
+        page: line.page,
+        phrases: phrases(line)
+            .into_iter()
+            .map(|piece| Phrase {
+                left: piece.left,
+                right: piece.right,
+                text: piece.text,
+            })
+            .collect(),
+    });
+    Ok((lines.collect(), scanned))
+}
+
 fn read_rows(lines: &[Line]) -> Result<Vec<Row>> {
     let mut rows: Vec<Row> = Vec::new();
     let mut layout: Option<Heading> = None;
@@ -731,11 +761,11 @@ fn as_csv(rows: &[Row]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A page with texts at places, as small as a PDF file can be.
-    fn page(texts: &[(i32, i32, &str)]) -> Vec<u8> {
+    pub(crate) fn page(texts: &[(i32, i32, &str)]) -> Vec<u8> {
         let content: String = texts
             .iter()
             .map(|(x, y, text)| format!("BT /F1 8 Tf {x} {y} Td ({text}) Tj ET\n"))

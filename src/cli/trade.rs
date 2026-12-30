@@ -657,7 +657,7 @@ fn invoice_show(c: &mut Context<'_>) -> Result<Output> {
 }
 
 /// The ledger named with --ledger, or the only one of the right kind.
-fn trade_ledger(c: &Context<'_>, company: i64, kind: InvoiceKind) -> Result<i64> {
+pub(super) fn trade_ledger(c: &Context<'_>, company: i64, kind: InvoiceKind) -> Result<i64> {
     if c.optional("ledger").is_some() {
         return c.ledger(company, "ledger");
     }

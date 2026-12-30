@@ -12,6 +12,7 @@ use std::{
 mod admin;
 mod assets;
 mod assist;
+mod bills;
 mod books;
 mod classes;
 mod currency;
@@ -398,6 +399,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         enquiries::COMMANDS,
         quick::COMMANDS,
         assist::COMMANDS,
+        bills::COMMANDS,
         assets::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
@@ -4929,6 +4931,107 @@ mod tests {
                 desk.ok(&line.iter().map(String::as_str).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn a_supplier_bill_becomes_a_purchase() {
+        let desk = Desk::new("bill");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("company update --gstin 29AAGCB7383J1Z4 --state Karnataka");
+        for (head, name) in [
+            ("CGST", "Input CGST"),
+            ("SGST/UTGST", "Input SGST"),
+            ("IGST", "Input IGST"),
+        ] {
+            desk.ok(&[
+                "ledger",
+                "create",
+                name,
+                "--under",
+                "Duties & Taxes",
+                "--tax-head",
+                head,
+            ]);
+        }
+        let bill = |name: &str, rows: &[(i32, i32, &str)]| {
+            let path = desk.0.with_file_name(format!("{name}.pdf"));
+            std::fs::write(&path, crate::pdf::tests::page(rows)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let mut rows = vec![
+            (40, 760, "TAX INVOICE"),
+            (40, 740, "Sharma Steels"),
+            (40, 725, "GSTIN: 27AAPFU0939F1ZV"),
+            (300, 740, "Invoice No."),
+            (300, 728, "SS/104"),
+            (420, 740, "Dated"),
+            (420, 728, "12-May-26"),
+            (40, 700, "Buyer GSTIN: 29AAGCB7383J1Z4"),
+            (40, 660, "1"),
+            (60, 660, "Bolt"),
+            (200, 660, "7318"),
+            (260, 660, "10 Nos"),
+            (330, 660, "100.00"),
+            (450, 660, "1,000.00"),
+            (60, 640, "IGST @ 18%"),
+            (450, 640, "180.00"),
+            (60, 620, "Total"),
+            (450, 620, "1,180.00"),
+        ];
+        let file = bill("one", &rows);
+        let read = desk.ok(&["bill", "read", &file]);
+        assert_eq!(
+            (&read["number"], &read["date"]),
+            (&json!("SS/104"), &json!("2026-05-12"))
+        );
+        assert_eq!(
+            (&read["total"], &read["adds_up"]),
+            (&json!("1180.00"), &json!(true))
+        );
+        assert!(
+            read["problems"][0]
+                .as_str()
+                .unwrap()
+                .contains("27AAPFU0939F1ZV"),
+            "{read}"
+        );
+        desk.refused(&["bill", "enter", &file], 1, "--create-supplier");
+
+        let made = desk.ok(&["bill", "enter", &file, "--create-supplier"]);
+        assert_eq!(
+            (&made["supplier"], &made["total"]),
+            (&json!("Sharma Steels"), &json!("1180.00"))
+        );
+        assert_eq!(
+            desk.ok(&["attachment", "list"])["rows"][0]["file"],
+            "one.pdf"
+        );
+        let voucher = run(&format!("voucher show {}", made["voucher"]));
+        assert!(voucher.to_string().contains("Input IGST"), "{voucher}");
+        assert!(run("report stock --to 2026-05-31")
+            .to_string()
+            .contains("1000.00"));
+        desk.refused(&["bill", "enter", &file], 1, "entered already");
+
+        // An unknown item on the next one, which is entered by its value.
+        rows[4].2 = "SS/105";
+        rows[9].2 = "Angle grinder";
+        let made = desk.ok(&["bill", "enter", &bill("two", &rows)]);
+        assert!(
+            made["check"][0].as_str().unwrap().contains("no stock"),
+            "{made}"
+        );
+        rows[4].2 = "SS/106";
+        rows[17].2 = "1,190.00";
+        desk.refused(
+            &["bill", "enter", &bill("three", &rows)],
+            1,
+            "do not add up",
+        );
     }
 
     #[test]

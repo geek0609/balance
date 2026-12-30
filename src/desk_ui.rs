@@ -596,16 +596,27 @@ impl App {
                                             .desired_width(112.0),
                                     );
                                     if ui.button("Browse").clicked() {
-                                        let kind = if matches!(
-                                            form.name,
-                                            "bank import" | "sheet import"
-                                        ) {
-                                            ("Excel or CSV file", ["xlsx", "xls", "csv", "txt"])
-                                        } else {
-                                            ("JSON file", ["json", "txt", "json", "txt"])
+                                        let kind: (&str, &[&str]) = match form.name {
+                                            "bank import" => (
+                                                "Statement",
+                                                &[
+                                                    "csv", "xlsx", "xls", "txt", "pdf", "png",
+                                                    "jpg", "jpeg", "tif", "tiff",
+                                                ],
+                                            ),
+                                            "bill read" | "bill enter" => (
+                                                "Bill",
+                                                &["pdf", "png", "jpg", "jpeg", "tif", "tiff"],
+                                            ),
+                                            name if name.starts_with("sheet") => (
+                                                "Excel or CSV file",
+                                                &["xlsx", "xls", "csv", "txt"],
+                                            ),
+                                            "attachment add" => ("Any file", &["*"]),
+                                            _ => ("JSON file", &["json", "txt"]),
                                         };
                                         if let Some(path) =
-                                            dialogs::open_files("Choose a file", kind.0, &kind.1)
+                                            dialogs::open_files("Choose a file", kind.0, kind.1)
                                                 .first()
                                         {
                                             *text = path.display().to_string();

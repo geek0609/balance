@@ -21,6 +21,7 @@ pub mod bill_note_credits;
 pub mod bill_note_refunds;
 pub mod bill_notes;
 pub mod bill_splits;
+pub mod bills;
 pub mod budgets;
 pub mod cancelled_vouchers;
 pub mod cash_flow;
