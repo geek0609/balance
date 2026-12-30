@@ -1,0 +1,1004 @@
+//! Answers an accountant looks up while working: what an item sold for last,
+//! how much cash is coming, which cheques are left and whether the books hold.
+use crate::sharing::Cached as _;
+use crate::{
+    parse_date,
+    reports::Period,
+    required,
+    tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
+    Error, Posting, Result, Store, VoucherKind,
+};
+use chrono::{Days, Months, NaiveDate};
+use rusqlite::{params, Connection, OptionalExtension, Params, Row};
+use std::collections::BTreeMap;
+
+pub(crate) const TABLES: &[&str] = &["interest_charges", "cheque_books", "spoilt_cheques"];
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS interest_charges(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            voucher_id INTEGER NOT NULL REFERENCES vouchers(id),
+            party_id INTEGER NOT NULL REFERENCES ledgers(id),
+            reference TEXT NOT NULL,
+            until TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS interest_charges_bill ON interest_charges(company_id, party_id, reference);
+        CREATE INDEX IF NOT EXISTS interest_charges_voucher ON interest_charges(voucher_id);
+        CREATE TABLE IF NOT EXISTS cheque_books(
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            ledger_id INTEGER NOT NULL REFERENCES ledgers(id),
+            first INTEGER NOT NULL CHECK(first >= 0),
+            last INTEGER NOT NULL CHECK(last >= first),
+            width INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS spoilt_cheques(
+            company_id INTEGER NOT NULL REFERENCES companies(id),
+            ledger_id INTEGER NOT NULL REFERENCES ledgers(id),
+            number INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            PRIMARY KEY(ledger_id, number)
+        );",
+    )?;
+    Ok(())
+}
+
+fn rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_map(params, read)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Interest on one open bill.
+#[derive(Debug, Clone)]
+pub struct BillInterest {
+    pub party_id: i64,
+    pub party: String,
+    pub reference: String,
+    /// The day interest runs from: when the bill fell due, or the last time
+    /// interest was charged on it.
+    pub since: String,
+    pub days: i64,
+    pub open: i128,
+    pub rate: i64,
+    /// Receivable is positive, payable is negative.
+    pub interest: i128,
+}
+
+impl Store {
+    /// Interest on overdue bills that has not been charged yet, and whether
+    /// some parties have no rate.
+    pub fn bill_interest(
+        &self,
+        company: i64,
+        as_of: &str,
+        rate: Option<i64>,
+        party: Option<i64>,
+    ) -> Result<(Vec<BillInterest>, bool)> {
+        let day = parse_date(as_of)?;
+        let (mut found, mut without) = (Vec::new(), false);
+        for bill in self.open_bills(company, as_of)? {
+            if bill.on_account || party.is_some_and(|party| party != bill.party_id) {
+                continue;
+            }
+            let Some(due) = bill.due_date.as_ref().or(bill.date.as_ref()) else {
+                continue;
+            };
+            let charged: Option<String> = self.conn.read_row(
+                "SELECT MAX(until) FROM interest_charges WHERE company_id = ?1 AND party_id = ?2 AND reference = ?3",
+                params![company, bill.party_id, bill.reference],
+                |r| r.get(0),
+            )?;
+            let since = charged.filter(|until| until > due).unwrap_or(due.clone());
+            let days = (day - parse_date(&since)?).num_days();
+            if days <= 0 {
+                continue;
+            }
+            let own = match rate {
+                Some(rate) => Some(rate),
+                None => self.ledger_details(company, bill.party_id)?.interest_rate,
+            };
+            let Some(rate) = own.filter(|rate| *rate > 0) else {
+                without = true;
+                continue;
+            };
+            let bottom = 100_000 * 365;
+            let top = bill.amount.abs() * i128::from(rate) * i128::from(days);
+            found.push(BillInterest {
+                party_id: bill.party_id,
+                party: bill.party,
+                reference: bill.reference,
+                since,
+                days,
+                open: bill.amount.abs(),
+                rate,
+                interest: (top + bottom / 2) / bottom * bill.amount.signum(),
+            });
+        }
+        Ok((found, without))
+    }
+
+    /// Charge the interest on overdue bills, one journal for each party. It
+    /// runs on from there the next time.
+    pub fn charge_interest(
+        &mut self,
+        company: i64,
+        as_of: &str,
+        rate: Option<i64>,
+        party: Option<i64>,
+        received: Option<i64>,
+        paid: Option<i64>,
+    ) -> Result<Vec<(String, i64, i128)>> {
+        let mut parties: BTreeMap<(String, bool, i64), Vec<BillInterest>> = BTreeMap::new();
+        for line in self.bill_interest(company, as_of, rate, party)?.0 {
+            let receive = line.interest > 0;
+            if line.interest != 0 && (if receive { received } else { paid }).is_some() {
+                parties
+                    .entry((line.party.clone(), receive, line.party_id))
+                    .or_default()
+                    .push(line);
+            }
+        }
+        let mut posted = Vec::new();
+        for ((name, receive, id), lines) in parties {
+            let total: i128 = lines.iter().map(|line| line.interest).sum();
+            let amount = i64::try_from(total)
+                .map_err(|_| Error::Validation("The interest is too large".into()))?;
+            let other = if receive { received } else { paid };
+            let Some(other) = other else { continue };
+            let bills: Vec<&str> = lines.iter().map(|line| line.reference.as_str()).collect();
+            let postings = [
+                Posting {
+                    ledger_id: id,
+                    amount,
+                },
+                Posting {
+                    ledger_id: other,
+                    amount: -amount,
+                },
+            ];
+            let number = self.next_voucher_number(company, VoucherKind::Journal, as_of)?;
+            let voucher = self.post_voucher_with_reference(
+                company,
+                VoucherKind::Journal,
+                &number,
+                as_of,
+                &format!("Interest up to {as_of} on {}", bills.join(", ")),
+                &postings,
+            )?;
+            for line in &lines {
+                self.conn.change(
+                    "INSERT INTO interest_charges(company_id, voucher_id, party_id, reference, until) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![company, voucher, id, line.reference, as_of],
+                )?;
+            }
+            posted.push((name, voucher, total));
+        }
+        Ok(posted)
+    }
+
+    /// How many masters and vouchers of each kind there are.
+    pub fn statistics_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            "Statistics",
+            &self.company_name(company)?,
+            &period.label(),
+            &[("Records", Column::Text), ("Number", Column::Count)],
+        );
+        let count =
+            |sql: &str| -> Result<i64> { Ok(self.conn.read_row(sql, [company], |r| r.get(0))?) };
+        let head = |table: &mut ReportTable, name: &str| {
+            table.push_styled(vec![name.into(), Cell::Empty], RowStyle::Group, 0, None);
+        };
+        let line = |table: &mut ReportTable, name: String, number: i64| {
+            table.push_styled(vec![name.into(), number.into()], RowStyle::Normal, 1, None);
+        };
+        head(&mut table, "Vouchers");
+        let mut kinds = rows(
+            &self.conn,
+            "SELECT COALESCE(t.name, v.kind), COUNT(*) FROM vouchers v LEFT JOIN voucher_details d ON d.voucher_id = v.id
+             LEFT JOIN voucher_types t ON t.id = d.voucher_type_id
+             WHERE v.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 GROUP BY 1 ORDER BY 1",
+            params![company, period.from, period.to],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        for (name, table) in [
+            ("Orders", "orders"),
+            ("Delivery and receipt notes", "stock_notes"),
+            ("Stock journals", "stock_journals"),
+        ] {
+            let number: i64 = self.conn.read_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {table} WHERE company_id = ?1 AND date BETWEEN ?2 AND ?3"
+                ),
+                params![company, period.from, period.to],
+                |r| r.get(0),
+            )?;
+            if number > 0 {
+                kinds.push((name.into(), number));
+            }
+        }
+        let total = kinds.iter().map(|(_, number)| number).sum::<i64>();
+        for (name, number) in kinds {
+            line(&mut table, name, number);
+        }
+        table.push_styled(
+            vec!["All vouchers".into(), total.into()],
+            RowStyle::Total,
+            0,
+            None,
+        );
+        head(&mut table, "Masters");
+        for (name, from) in [
+            ("Groups", "account_groups"),
+            ("Ledgers", "ledgers"),
+            ("Cost centres", "cost_centres"),
+            ("Stock groups", "stock_groups"),
+            ("Stock items", "stock_items"),
+            ("Units", "stock_units"),
+            ("Godowns", "stock_locations"),
+            ("Employees", "payroll_employees"),
+            ("Price lists", "price_lists"),
+        ] {
+            let known: bool = self.conn.read_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [from],
+                |r| r.get(0),
+            )?;
+            if known {
+                let number = count(&format!(
+                    "SELECT COUNT(*) FROM {from} WHERE company_id = ?1"
+                ))?;
+                line(&mut table, name.into(), number);
+            }
+        }
+        Ok(table)
+    }
+
+    /// Whether the file is whole and the books in it add up.
+    pub fn check_books(&self) -> Result<ReportTable> {
+        let mut table = ReportTable::new(
+            "Check of the books",
+            "",
+            "",
+            &[
+                ("Check", Column::Text),
+                ("Result", Column::Text),
+                ("Detail", Column::Text),
+            ],
+        );
+        let mut add = |name: &str, problems: Vec<String>| {
+            let result = if problems.is_empty() {
+                "Fine"
+            } else {
+                "Problem"
+            };
+            let more = problems.len().saturating_sub(5);
+            let mut detail = problems.into_iter().take(5).collect::<Vec<_>>().join("; ");
+            if more > 0 {
+                detail.push_str(&format!(" and {more} more"));
+            }
+            table.push(vec![name.into(), result.into(), detail.into()]);
+        };
+        let texts = |sql: &str| rows(&self.conn, sql, [], |r| r.get::<_, String>(0));
+        let mut file = texts("PRAGMA integrity_check")?;
+        file.retain(|text| text != "ok");
+        add("The database file is undamaged", file);
+        let broken = rows(&self.conn, "PRAGMA foreign_key_check", [], |r| {
+            Ok(format!(
+                "{} points to a missing record in {}",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(2)?
+            ))
+        })?;
+        add("Records belong together", broken);
+        add(
+            "Debits equal credits in every voucher",
+            texts(
+                "SELECT v.kind || ' ' || v.reference || ' of ' || v.date || ' (id ' || v.id || ')' FROM vouchers v
+                 JOIN postings p ON p.voucher_id = v.id GROUP BY v.id HAVING SUM(p.amount) != 0",
+            )?,
+        );
+        add(
+            "Every voucher has entries",
+            texts(
+                "SELECT v.kind || ' ' || v.reference || ' of ' || v.date || ' (id ' || v.id || ')' FROM vouchers v
+                 WHERE NOT EXISTS(SELECT 1 FROM postings p WHERE p.voucher_id = v.id)",
+            )?,
+        );
+        add(
+            "Vouchers and their ledgers are of one company",
+            texts(
+                "SELECT v.kind || ' ' || v.reference || ' of ' || v.date || ' (id ' || v.id || ')' FROM vouchers v
+                 JOIN postings p ON p.voucher_id = v.id JOIN ledgers l ON l.id = p.ledger_id
+                 WHERE l.company_id != v.company_id GROUP BY v.id",
+            )?,
+        );
+        add(
+            "Dates can be read",
+            texts("SELECT kind || ' ' || reference || ' (id ' || id || ')' FROM vouchers WHERE date(date) IS NOT date")?,
+        );
+        let audit = match self.verify_audit() {
+            Ok(_) => Vec::new(),
+            Err(error) => vec![error.to_string()],
+        };
+        add("The audit log is complete", audit);
+        Ok(table)
+    }
+
+    /// All there is to know about an item before quoting or ordering it.
+    pub fn item_enquiry(&self, company: i64, item: i64, as_of: &str) -> Result<ReportTable> {
+        let day = parse_date(as_of)?.to_string();
+        let name: String = self.conn.read_row(
+            "SELECT name FROM stock_items WHERE company_id = ?1 AND id = ?2",
+            params![company, item],
+            |r| r.get(0),
+        )?;
+        let mut table = ReportTable::new(
+            &name,
+            &self.company_name(company)?,
+            &format!("At {day}"),
+            &[
+                ("What", Column::Text),
+                ("Date", Column::Date),
+                ("Document", Column::Text),
+                ("Quantity", Column::Quantity),
+                ("Rate", Column::Money),
+                ("Amount", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        let head = |table: &mut ReportTable, name: &str| {
+            let mut cells: Vec<Cell> = vec![name.into()];
+            cells.extend((0..5).map(|_| Cell::Empty));
+            table.push_styled(cells, RowStyle::Group, 0, None);
+        };
+        let short =
+            |what: String, quantity: Option<i128>, rate: Option<i128>, amount: Option<i128>| {
+                vec![
+                    what.into(),
+                    Cell::Empty,
+                    Cell::Empty,
+                    quantity.into(),
+                    rate.into(),
+                    amount.into(),
+                ]
+            };
+        head(&mut table, "In stock");
+        for (place, batch, quantity) in rows(
+            &self.conn,
+            "SELECT l.name, COALESCE(b.name, ''), SUM(m.quantity) FROM warehouse_stock_movements m
+             JOIN stock_locations l ON l.id = m.location_id LEFT JOIN stock_batches b ON b.id = m.batch_id
+             WHERE m.company_id = ?1 AND m.item_id = ?2 AND m.date <= ?3 GROUP BY l.id, m.batch_id HAVING SUM(m.quantity) != 0 ORDER BY l.name, 2",
+            params![company, item, day],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+        )? {
+            let place = if batch.is_empty() { place } else { format!("{place}, batch {batch}") };
+            table.push_styled(short(place, Some(quantity.into()), None, None), RowStyle::Normal, 1, None);
+        }
+        let worth = self.stock_worth(company, &day)?;
+        let worth = worth.get(&item).copied().unwrap_or_default();
+        let cost = worth
+            .value
+            .filter(|_| worth.quantity > 0)
+            .map(|value| (value * 1000 + worth.quantity / 2) / worth.quantity);
+        table.push_styled(
+            short(
+                "All stock, at cost".into(),
+                Some(worth.quantity),
+                cost,
+                worth.value,
+            ),
+            RowStyle::Total,
+            0,
+            None,
+        );
+        let pending = rows(
+            &self.conn,
+            "SELECT o.kind, SUM(l.quantity - l.fulfilled) FROM order_line_availability l JOIN orders o ON o.id = l.order_id
+             WHERE o.company_id = ?1 AND l.item_id = ?2 AND o.closed_at IS NULL AND l.quantity > l.fulfilled GROUP BY o.kind",
+            params![company, item],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        for (kind, quantity) in pending {
+            let what = if kind == "Sale" {
+                "Ordered by customers"
+            } else {
+                "On order from suppliers"
+            };
+            table.push(short(what.into(), Some(quantity.into()), None, None));
+        }
+        if let Some(rule) = self
+            .reorder_rule(company, item)?
+            .filter(|rule| rule.enabled)
+        {
+            table.push(short(
+                "Order again at".into(),
+                Some(rule.level.into()),
+                None,
+                None,
+            ));
+        }
+        head(&mut table, "Prices");
+        for (list, quantity, price) in rows(
+            &self.conn,
+            "SELECT l.name, p.from_quantity, p.unit_price FROM stock_prices p JOIN price_lists l ON l.id = p.price_list_id
+             WHERE p.company_id = ?1 AND p.item_id = ?2 AND p.id = (SELECT q.id FROM stock_prices q WHERE q.price_list_id = p.price_list_id
+                AND q.item_id = p.item_id AND q.from_quantity = p.from_quantity AND q.effective_date <= ?3
+                ORDER BY q.effective_date DESC, q.id DESC LIMIT 1) ORDER BY l.name, p.from_quantity",
+            params![company, item, day],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )? {
+            let from = (quantity > 0).then_some(i128::from(quantity));
+            table.push_styled(short(list, from, Some(price.into()), None), RowStyle::Normal, 1, None);
+        }
+        for (kind, title) in [("Purchase", "Last purchases"), ("Sale", "Last sales")] {
+            head(&mut table, title);
+            for (party, date, number, quantity, amount) in rows(
+                &self.conn,
+                "SELECT x.name, v.date, v.reference, COALESCE(l.billed_quantity, l.quantity), l.amount FROM invoice_lines l
+                 JOIN invoices i ON i.id = l.invoice_id JOIN vouchers v ON v.id = i.voucher_id JOIN ledgers x ON x.id = i.party_ledger_id
+                 WHERE i.company_id = ?1 AND l.item_id = ?2 AND i.kind = ?3 AND v.date <= ?4
+                 AND NOT EXISTS(SELECT 1 FROM invoice_reversals r WHERE r.invoice_id = i.id) ORDER BY v.date DESC, v.id DESC LIMIT 5",
+                params![company, item, kind, day],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        i128::from(r.get::<_, i64>(3)?),
+                        i128::from(r.get::<_, i64>(4)?),
+                    ))
+                },
+            )? {
+                let rate = (quantity > 0).then(|| (amount * 1000 + quantity / 2) / quantity);
+                table.push_styled(
+                    vec![
+                        party.into(),
+                        date.into(),
+                        number.into(),
+                        quantity.into(),
+                        rate.into(),
+                        amount.into(),
+                    ],
+                    RowStyle::Normal,
+                    1,
+                    None,
+                );
+            }
+        }
+        Ok(table)
+    }
+
+    /// Money to come and go, from open bills by their due dates, post-dated
+    /// vouchers and monthly journals.
+    pub fn cash_projection(
+        &self,
+        company: i64,
+        as_of: &str,
+        monthly: bool,
+        steps: u32,
+    ) -> Result<ReportTable> {
+        let today = parse_date(as_of)?;
+        if !(1..=60).contains(&steps) {
+            return Err(Error::Validation("Give 1 to 60 periods".into()));
+        }
+        let start = |step: u32| -> Result<NaiveDate> {
+            if monthly {
+                today.checked_add_months(Months::new(step))
+            } else {
+                today.checked_add_days(Days::new(7 * u64::from(step)))
+            }
+            .ok_or_else(|| Error::Validation("The date is out of range".into()))
+        };
+        let mut limits = Vec::new();
+        for step in 0..=steps {
+            limits.push(start(step)?);
+        }
+        let last = limits[limits.len() - 1];
+        // Bills already late are expected in the first period.
+        let slot = |date: NaiveDate| limits.iter().skip(1).position(|limit| date < *limit);
+        let count = limits.len() - 1;
+        let mut flows = vec![[0_i128; 4]; count];
+        let mut later = 0_i128;
+        for bill in self.open_bills(company, as_of)? {
+            if bill.on_account {
+                continue;
+            }
+            let due = bill.due_date.as_deref().or(bill.date.as_deref());
+            match slot(due.map(parse_date).transpose()?.unwrap_or(today)) {
+                Some(at) => flows[at][usize::from(bill.amount < 0)] += bill.amount,
+                None => later += bill.amount,
+            }
+        }
+        let money: std::collections::HashSet<i64> = rows(
+            &self.conn,
+            "WITH RECURSIVE cash(id) AS (
+                SELECT id FROM account_groups WHERE company_id = ?1 AND name IN ('Bank Accounts', 'Cash-in-Hand', 'Bank OD A/c', 'Bank OCC A/c')
+                UNION SELECT g.id FROM account_groups g JOIN cash c ON g.parent_id = c.id)
+             SELECT id FROM ledgers WHERE company_id = ?1 AND group_id IN (SELECT id FROM cash)",
+            [company],
+            |r| r.get(0),
+        )?
+        .into_iter()
+        .collect();
+        let part = |postings: &[Posting]| -> i128 {
+            postings
+                .iter()
+                .filter(|posting| money.contains(&posting.ledger_id))
+                .map(|posting| i128::from(posting.amount))
+                .sum()
+        };
+        for held in self.held_vouchers(company)? {
+            if held.open() && held.hold == crate::held::Hold::PostDated {
+                if let Some(at) = slot(parse_date(&held.date)?) {
+                    flows[at][2] += part(&held.postings);
+                }
+            }
+        }
+        for journal in self.monthly_journals(company)? {
+            let Some(mut next) = journal.next_date() else {
+                continue;
+            };
+            let amount = part(&self.monthly_journal_lines(company, journal.id)?);
+            while amount != 0 && next < last {
+                if let Some(at) = slot(next) {
+                    flows[at][3] += amount;
+                }
+                next = next + Months::new(1);
+            }
+        }
+        let mut balance: i128 = self
+            .balances_in_period(company, None, Some(as_of))?
+            .iter()
+            .filter(|balance| money.contains(&balance.ledger.id))
+            .map(|balance| i128::from(balance.amount))
+            .sum();
+        let mut table = ReportTable::new(
+            "Cash projection",
+            &self.company_name(company)?,
+            &format!("From {today}"),
+            &[
+                ("From", Column::Date),
+                ("To", Column::Date),
+                ("At the start", Column::Money),
+                ("From customers", Column::Money),
+                ("To suppliers", Column::Money),
+                ("Post-dated", Column::Money),
+                ("Monthly journals", Column::Money),
+                ("At the end", Column::Money),
+            ],
+        );
+        table.indian_digits = true;
+        let mut low: Option<(i128, NaiveDate)> = None;
+        for (at, flow) in flows.iter().enumerate() {
+            let before = balance;
+            balance += flow.iter().sum::<i128>();
+            if balance < 0 && low.is_none() {
+                low = Some((balance, limits[at]));
+            }
+            let mut cells: Vec<Cell> = vec![
+                limits[at].to_string().into(),
+                (limits[at + 1] - Days::new(1)).to_string().into(),
+                before.into(),
+            ];
+            cells.extend(flow.iter().map(|amount| Cell::from(*amount)));
+            cells.push(balance.into());
+            table.push(cells);
+        }
+        if let Some((_, date)) = low {
+            table
+                .notes
+                .push(format!("Money runs out in the period from {date}."));
+        }
+        table.notes.push("Late bills are expected in the first period. Advances and money on account are not set off.".into());
+        if later != 0 {
+            table.notes.push(format!(
+                "Bills due after {last} come to {} more.",
+                crate::format_amount(i64::try_from(later).unwrap_or(i64::MAX))
+            ));
+        }
+        Ok(table)
+    }
+
+    /// Income and expenses of cost centres in full, by ledger or by month.
+    pub fn centre_detail(
+        &self,
+        company: i64,
+        period: &Period,
+        centre: Option<i64>,
+        by_month: bool,
+    ) -> Result<ReportTable> {
+        let what = if by_month { "Month" } else { "Ledger" };
+        let mut table = ReportTable::new(
+            &format!("Cost centres by {}", what.to_lowercase()),
+            &self.company_name(company)?,
+            &period.label(),
+            &[
+                (what, Column::Text),
+                ("Income", Column::Money),
+                ("Expenses", Column::Money),
+                ("Net", Column::Money),
+            ],
+        );
+        let detail = if by_month {
+            "strftime('%Y-%m', v.date)"
+        } else {
+            "l.name"
+        };
+        let mut last = String::new();
+        let mut sum = (0_i128, 0_i128);
+        let close = |table: &mut ReportTable, sum: &mut (i128, i128)| {
+            let cells = vec![
+                "Total".into(),
+                sum.0.into(),
+                sum.1.into(),
+                (sum.0 - sum.1).into(),
+            ];
+            table.push_styled(cells, RowStyle::Total, 0, None);
+            *sum = (0, 0);
+        };
+        for (name, detail, income, expense) in rows(
+            &self.conn,
+            &format!(
+                "SELECT c.name, {detail}, SUM(CASE WHEN l.category = 'Income' THEN -a.amount * SIGN(p.amount) ELSE 0 END),
+                        SUM(CASE WHEN l.category = 'Expense' THEN a.amount * SIGN(p.amount) ELSE 0 END)
+                 FROM cost_allocations a JOIN postings p ON p.id = a.posting_id JOIN vouchers v ON v.id = p.voucher_id
+                 JOIN ledgers l ON l.id = p.ledger_id JOIN cost_centres c ON c.id = a.centre_id
+                 WHERE c.company_id = ?1 AND v.date BETWEEN ?2 AND ?3 AND (?4 IS NULL OR c.id = ?4)
+                 AND l.category IN ('Income', 'Expense') GROUP BY c.id, 2 ORDER BY c.name, c.id, 2"
+            ),
+            params![company, period.from, period.to, centre],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    i128::from(r.get::<_, i64>(2)?),
+                    i128::from(r.get::<_, i64>(3)?),
+                ))
+            },
+        )? {
+            if name != last {
+                if !last.is_empty() {
+                    close(&mut table, &mut sum);
+                }
+                let head = vec![name.as_str().into(), Cell::Empty, Cell::Empty, Cell::Empty];
+                table.push_styled(head, RowStyle::Group, 0, None);
+                last = name;
+            }
+            sum.0 += income;
+            sum.1 += expense;
+            let cells = vec![detail.into(), income.into(), expense.into(), (income - expense).into()];
+            table.push_styled(cells, RowStyle::Normal, 1, None);
+        }
+        if !last.is_empty() {
+            close(&mut table, &mut sum);
+        }
+        Ok(table)
+    }
+
+    /// What making a quantity by a recipe costs at today's average costs.
+    pub fn recipe_cost_table(
+        &self,
+        company: i64,
+        revision: i64,
+        quantity: i64,
+        as_of: &str,
+        charges: i64,
+    ) -> Result<ReportTable> {
+        let worth = self.stock_worth(company, as_of)?;
+        let made = self
+            .material_revisions(company)?
+            .into_iter()
+            .find(|known| known.id == revision)
+            .ok_or_else(|| Error::Validation("There is no such recipe".into()))?;
+        let mut table = ReportTable::new(
+            &format!(
+                "Cost of {} {} {}",
+                crate::format_quantity(quantity.into()),
+                made.unit,
+                made.item
+            ),
+            &self.company_name(company)?,
+            &format!("At {as_of}"),
+            &[
+                ("Component", Column::Text),
+                ("Needed", Column::Quantity),
+                ("In stock", Column::Quantity),
+                ("Short", Column::Quantity),
+                ("Rate", Column::Money),
+                ("Cost", Column::Money),
+            ],
+        );
+        let (mut total, mut unknown) = (i128::from(charges), Vec::new());
+        for need in self.material_requirements(company, revision, quantity)? {
+            let stock = worth.get(&need.item_id).copied().unwrap_or_default();
+            let needed = i128::from(need.quantity);
+            let rate = match stock.value.filter(|_| stock.quantity > 0) {
+                Some(value) => Some((value * 1000 + stock.quantity / 2) / stock.quantity),
+                None => self.last_purchase_rate(company, need.item_id, as_of)?,
+            };
+            let cost = rate.map(|rate| (rate * needed + 500) / 1000);
+            let name: String = self.conn.read_row(
+                "SELECT name FROM stock_items WHERE id = ?1",
+                [need.item_id],
+                |r| r.get(0),
+            )?;
+            if cost.is_none() {
+                unknown.push(name.clone());
+            }
+            total += cost.unwrap_or(0);
+            let short = needed - stock.quantity;
+            table.push(vec![
+                name.into(),
+                needed.into(),
+                stock.quantity.into(),
+                (short > 0).then_some(short).into(),
+                rate.into(),
+                cost.into(),
+            ]);
+        }
+        let line = |name: &str, rate: Option<i128>, amount: i128| {
+            vec![
+                name.into(),
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                rate.into(),
+                amount.into(),
+            ]
+        };
+        if charges != 0 {
+            table.push(line("Other costs", None, charges.into()));
+        }
+        let each = (total * 1000 + i128::from(quantity) / 2) / i128::from(quantity.max(1));
+        table.push_styled(
+            line("Total, and for one", Some(each), total),
+            RowStyle::Total,
+            0,
+            None,
+        );
+        if !unknown.is_empty() {
+            table
+                .notes
+                .push(format!("No cost is known for {}.", unknown.join(", ")));
+        }
+        Ok(table)
+    }
+
+    fn last_purchase_rate(&self, company: i64, item: i64, as_of: &str) -> Result<Option<i128>> {
+        Ok(self
+            .conn
+            .read_row(
+                "SELECT l.amount, COALESCE(l.billed_quantity, l.quantity) FROM invoice_lines l JOIN invoices i ON i.id = l.invoice_id
+                 JOIN vouchers v ON v.id = i.voucher_id WHERE i.company_id = ?1 AND l.item_id = ?2 AND i.kind = 'Purchase'
+                 AND v.date <= ?3 AND l.amount > 0 ORDER BY v.date DESC, v.id DESC LIMIT 1",
+                params![company, item, as_of],
+                |r| Ok((i128::from(r.get::<_, i64>(0)?), i128::from(r.get::<_, i64>(1)?))),
+            )
+            .optional()?
+            .filter(|(_, quantity)| *quantity > 0)
+            .map(|(amount, quantity)| (amount * 1000 + quantity / 2) / quantity))
+    }
+
+    /// Add a cheque book of a bank account.
+    pub fn add_cheque_book(&self, company: i64, bank: i64, first: &str, last: &str) -> Result<i64> {
+        let number = |text: &str| -> Result<i64> {
+            text.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| {
+                    Error::Validation("Cheque numbers are digits only, such as 000101".into())
+                })
+        };
+        let (from, to) = (number(first)?, number(last)?);
+        if to < from || to - from >= 1000 {
+            return Err(Error::Validation(
+                "A cheque book has 1 to 1000 leaves".into(),
+            ));
+        }
+        let overlaps: bool = self.conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM cheque_books WHERE ledger_id = ?1 AND first <= ?3 AND last >= ?2)",
+            params![bank, from, to],
+            |r| r.get(0),
+        )?;
+        if overlaps {
+            return Err(Error::Validation(
+                "Some of these cheques are in another book".into(),
+            ));
+        }
+        self.conn.change(
+            "INSERT INTO cheque_books(company_id, ledger_id, first, last, width) SELECT ?1, id, ?3, ?4, ?5 FROM ledgers WHERE id = ?2 AND company_id = ?1",
+            params![company, bank, from, to, first.trim().len() as i64],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Mark a leaf as spoilt, lost or stopped.
+    pub fn spoil_cheque(&self, company: i64, bank: i64, number: &str, reason: &str) -> Result<()> {
+        let reason = required(reason, "Reason")?;
+        let number: i64 = number
+            .trim()
+            .parse()
+            .map_err(|_| Error::Validation("Cheque numbers are digits only".into()))?;
+        let known: bool = self.conn.read_row(
+            "SELECT EXISTS(SELECT 1 FROM cheque_books WHERE ledger_id = ?1 AND ?2 BETWEEN first AND last)",
+            params![bank, number],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Err(Error::Validation(
+                "This cheque is in no book of the account".into(),
+            ));
+        }
+        self.conn.change(
+            "INSERT INTO spoilt_cheques(company_id, ledger_id, number, reason) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(ledger_id, number) DO UPDATE SET reason = excluded.reason",
+            params![company, bank, number, reason],
+        )?;
+        Ok(())
+    }
+
+    fn cheques_used(&self, bank: i64) -> Result<BTreeMap<i64, UsedCheque>> {
+        Ok(rows(
+            &self.conn,
+            "SELECT b.instrument_number, v.date, v.reference, b.payee, ABS(b.amount), COALESCE(c.cleared_on, b.bank_date), v.id
+             FROM bank_instruments b JOIN vouchers v ON v.id = b.voucher_id
+             LEFT JOIN postings p ON p.voucher_id = b.voucher_id AND p.ledger_id = b.ledger_id
+             LEFT JOIN bank_clearances c ON c.posting_id = p.id WHERE b.ledger_id = ?1 AND b.amount < 0",
+            [bank],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    UsedCheque {
+                        date: r.get(1)?,
+                        voucher: r.get(2)?,
+                        payee: r.get(3)?,
+                        amount: r.get::<_, i64>(4)?.into(),
+                        cleared: r.get(5)?,
+                        id: r.get(6)?,
+                    },
+                ))
+            },
+        )?
+        .into_iter()
+        .filter_map(|(number, used)| Some((number.trim().parse().ok()?, used)))
+        .collect())
+    }
+
+    /// The next unused leaf of the cheque books of an account.
+    pub fn next_cheque(&self, bank: i64) -> Result<String> {
+        let used = self.cheques_used(bank)?;
+        let spoilt: Vec<i64> = rows(
+            &self.conn,
+            "SELECT number FROM spoilt_cheques WHERE ledger_id = ?1",
+            [bank],
+            |r| r.get(0),
+        )?;
+        for (first, last, width) in rows(
+            &self.conn,
+            "SELECT first, last, width FROM cheque_books WHERE ledger_id = ?1 ORDER BY id",
+            [bank],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            },
+        )? {
+            let free = (first..=last).find(|n| !used.contains_key(n) && !spoilt.contains(n));
+            if let Some(number) = free {
+                return Ok(format!("{number:0width$}"));
+            }
+        }
+        Err(Error::Validation(
+            "No cheque is left in the books of this account. Add one with cheque book".into(),
+        ))
+    }
+
+    /// Every leaf of the cheque books of an account and what became of it.
+    pub fn cheque_register(&self, company: i64, bank: i64, unused: bool) -> Result<ReportTable> {
+        let name: String = self.conn.read_row(
+            "SELECT name FROM ledgers WHERE id = ?1 AND company_id = ?2",
+            params![bank, company],
+            |r| r.get(0),
+        )?;
+        let mut table = ReportTable::new(
+            "Cheque register",
+            &self.company_name(company)?,
+            &name,
+            &[
+                ("Cheque", Column::Text),
+                ("Status", Column::Text),
+                ("Date", Column::Date),
+                ("Voucher", Column::Text),
+                ("Payee", Column::Text),
+                ("Amount", Column::Money),
+                ("Cleared", Column::Date),
+            ],
+        );
+        let used = self.cheques_used(bank)?;
+        let spoilt: BTreeMap<i64, String> = rows(
+            &self.conn,
+            "SELECT number, reason FROM spoilt_cheques WHERE ledger_id = ?1",
+            [bank],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .into_iter()
+        .collect();
+        let (mut left, mut issued) = (0, 0);
+        for (first, last, width) in rows(
+            &self.conn,
+            "SELECT first, last, width FROM cheque_books WHERE ledger_id = ?1 ORDER BY id",
+            [bank],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            },
+        )? {
+            for number in first..=last {
+                let leaf = format!("{number:0width$}");
+                if let Some(cheque) = used.get(&number) {
+                    issued += 1;
+                    if !unused {
+                        let status = if cheque.cleared.is_some() {
+                            "Cleared"
+                        } else {
+                            "Issued"
+                        };
+                        table.push_styled(
+                            vec![
+                                leaf.into(),
+                                status.into(),
+                                cheque.date.as_str().into(),
+                                cheque.voucher.as_str().into(),
+                                cheque.payee.as_str().into(),
+                                cheque.amount.into(),
+                                cheque.cleared.clone().into(),
+                            ],
+                            RowStyle::Normal,
+                            0,
+                            Some(cheque.id),
+                        );
+                    }
+                    continue;
+                }
+                let status = match spoilt.get(&number) {
+                    Some(_) if unused => continue,
+                    Some(reason) => reason.clone(),
+                    None => {
+                        left += 1;
+                        "Unused".into()
+                    }
+                };
+                let mut cells: Vec<Cell> = vec![leaf.into(), status.into()];
+                cells.extend((0..5).map(|_| Cell::Empty));
+                table.push(cells);
+            }
+        }
+        table.notes.push(format!("{left} left, {issued} issued."));
+        Ok(table)
+    }
+}
+
+struct UsedCheque {
+    date: String,
+    voucher: String,
+    payee: String,
+    amount: i128,
+    cleared: Option<String>,
+    id: i64,
+}

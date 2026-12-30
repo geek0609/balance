@@ -43,6 +43,11 @@ impl Store {
                 "This voucher does not use a bank account".into(),
             ));
         };
+        let number = if number.eq_ignore_ascii_case("next") {
+            &self.next_cheque(ledger_id)?
+        } else {
+            number
+        };
         let day = match &cheque.date {
             Some(date) => parse_date(date)?.to_string(),
             None => posted,

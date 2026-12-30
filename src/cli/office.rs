@@ -411,7 +411,12 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "centre report",
         about: "Income and expense by cost centre",
         writes: false,
-        args: &[FROM, TO],
+        args: &[
+            FROM,
+            TO,
+            arg("by", Choice(&["centre", "ledger", "month"]), "Totals of each centre, or its ledgers or months. Defaults to centre"),
+            arg("centre", Name, "One cost centre, with its ledgers"),
+        ],
         run: centre_report,
     },
     Command {
@@ -1554,6 +1559,12 @@ fn budget_report(c: &mut Context<'_>) -> Result<Output> {
 }
 
 fn centre_report(c: &mut Context<'_>) -> Result<Output> {
+    match c.optional("by") {
+        Some("month") => return super::enquiries::centre_detail(c, true),
+        Some("ledger") => return super::enquiries::centre_detail(c, false),
+        _ if c.optional("centre").is_some() => return super::enquiries::centre_detail(c, false),
+        _ => {}
+    }
     let company = c.company()?;
     let period = c.period(company)?;
     let report = c

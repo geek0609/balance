@@ -535,7 +535,7 @@ impl Store {
             &[
                 ("Party", Column::Text),
                 ("Bill", Column::Text),
-                ("Due", Column::Date),
+                ("Since", Column::Date),
                 ("Days", Column::Count),
                 ("Outstanding", Column::Money),
                 ("Rate", Column::Percent),
@@ -545,49 +545,28 @@ impl Store {
         );
         table.indian_digits = true;
         let mut totals = (0_i128, 0_i128);
-        let mut without = false;
-        for bill in self.open_bills(company, as_of)? {
-            if bill.on_account || party.is_some_and(|party| party != bill.party_id) {
-                continue;
-            }
-            let Some(due) = bill.due_date.as_ref().or(bill.date.as_ref()) else {
-                continue;
-            };
-            let days = (day - parse_date(due)?).num_days();
-            if days <= 0 {
-                continue;
-            }
-            let own = match rate {
-                Some(rate) => Some(rate),
-                None => self.ledger_details(company, bill.party_id)?.interest_rate,
-            };
-            let Some(rate) = own.filter(|rate| *rate > 0) else {
-                without = true;
-                continue;
-            };
-            let bottom = 100_000 * 365;
-            let top = bill.amount.abs() * i128::from(rate) * i128::from(days);
-            let interest = (top + bottom / 2) / bottom;
-            let receive = bill.amount > 0;
+        let (lines, without) = self.bill_interest(company, as_of, rate, party)?;
+        for line in lines {
+            let receive = line.interest >= 0;
             if receive {
-                totals.0 += interest;
+                totals.0 += line.interest;
             } else {
-                totals.1 += interest;
+                totals.1 -= line.interest;
             }
             table.push_styled(
                 vec![
-                    bill.party.into(),
-                    bill.reference.into(),
-                    due.as_str().into(),
-                    days.into(),
-                    bill.amount.abs().into(),
-                    rate.into(),
-                    receive.then_some(interest).into(),
-                    (!receive).then_some(interest).into(),
+                    line.party.into(),
+                    line.reference.into(),
+                    line.since.into(),
+                    line.days.into(),
+                    line.open.into(),
+                    line.rate.into(),
+                    receive.then_some(line.interest).into(),
+                    (!receive).then_some(-line.interest).into(),
                 ],
                 RowStyle::Normal,
                 0,
-                Some(bill.party_id),
+                Some(line.party_id),
             );
         }
         let mut total: Vec<Cell> = vec!["Total".into()];
@@ -595,7 +574,7 @@ impl Store {
         total.extend([totals.0.into(), totals.1.into()]);
         table.push_styled(total, RowStyle::Total, 0, None);
         table.notes.push(
-            "Simple interest from the due date on the amount still open, for a year of 365 days. Nothing is posted."
+            "Simple interest on the amount still open, for a year of 365 days, from the due date or the last time it was charged. interest charge posts it."
                 .into(),
         );
         if without {

@@ -14,6 +14,7 @@ pub(crate) const OWNED: &[(&str, &str)] = &[
     ("bank_instruments", "voucher_id"),
     ("bank_match_events", "voucher_id"),
     ("bill_references", "voucher_id"),
+    ("interest_charges", "voucher_id"),
     ("cash_flow_voucher_rules", "voucher_id"),
     ("cost_allocations", "posting_id"),
     ("cost_allocation_changes", "voucher_id"),

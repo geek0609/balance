@@ -15,6 +15,7 @@ mod books;
 mod classes;
 mod currency;
 mod documents;
+mod enquiries;
 pub mod entry;
 pub mod forms;
 mod goods;
@@ -377,6 +378,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         goods::COMMANDS,
         job::COMMANDS,
         office::COMMANDS,
+        enquiries::COMMANDS,
         assets::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
@@ -4246,6 +4248,100 @@ mod tests {
             .filter(|row| row["date"] != "" && !row["date"].is_null())
             .collect();
         assert_eq!(dated.len(), 1, "{again}");
+    }
+
+    #[test]
+    fn lookups_answer_from_the_books() {
+        let desk = Desk::new("lookups");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create Interest --under "Indirect Incomes""#,
+            "item create Nut --unit Nos",
+            "item create Set --unit Nos",
+            r#"recipe create Set --item Set --component "Nut=4""#,
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Nut;qty=10;rate=12" --due 2026-06-10"#,
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Nut;qty=5;rate=2000" --due 2026-05-31"#,
+            "centre create North",
+            "voucher post --type payment --debit Rent=100 --credit Bank=100 --date 2026-05-02",
+            "cheque book Bank --first 000101 --last 000103",
+            "cheque spoil Bank --number 000101 --reason Spoilt",
+        ] {
+            run(line);
+        }
+        let find = |table: &Value, column: &str, text: &str| -> Value {
+            let rows = table["rows"].as_array().unwrap().clone();
+            let row = rows.into_iter().find(|row| row[column] == text);
+            row.unwrap_or_else(|| panic!("{text} in {table}"))
+        };
+        // 31 days at 18% on 10000.
+        let due = run("report interest --as-of 2026-07-01 --rate 18");
+        assert_eq!(due["rows"][0]["to_receive"], "152.88");
+        let posted = run("interest charge --income Interest --as-of 2026-07-01 --rate 18");
+        assert_eq!(posted["vouchers"][0]["interest"], "152.88");
+        let again = run("interest charge --income Interest --as-of 2026-07-01 --rate 18");
+        assert_eq!(again["vouchers"], json!([]));
+        let later = run("report interest --as-of 2026-07-11 --rate 18");
+        assert_eq!(later["rows"][0]["days"], 10, "{later}");
+        // Without its journal the interest is due again.
+        run(&format!(
+            "voucher delete {}",
+            posted["vouchers"][0]["voucher"]
+        ));
+        let due = run("report interest --as-of 2026-07-01 --rate 18");
+        assert_eq!(due["rows"][0]["to_receive"], "152.88");
+
+        let item = run("item enquiry Nut --as-of 2026-07-01");
+        assert_eq!(find(&item, "what", "All stock, at cost")["quantity"], "5");
+        assert_eq!(find(&item, "what", "Metro")["rate"], "12.00");
+        assert_eq!(find(&item, "what", "Asha")["rate"], "2000.00");
+
+        // 1000 opening less 100 rent, then 10000 in and 120 out.
+        let cash = run("report cash-projection --as-of 2026-05-31 --periods 3");
+        assert_eq!(cash["rows"][0]["from_customers"], "10000.00", "{cash}");
+        assert_eq!(cash["rows"][1]["to_suppliers"], "-120.00");
+        assert_eq!(cash["rows"][2]["at_the_end"], "10780.00");
+
+        let counts = run("report statistics --from 2026-04-01 --to 2027-03-31");
+        assert_eq!(find(&counts, "records", "Purchase")["number"], 1);
+        let check = run("database check");
+        let rows = check["rows"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["result"] == "Fine"), "{check}");
+
+        let cost = run("recipe cost Set --qty 2 --charges 10 --as-of 2026-07-01");
+        assert_eq!(cost["rows"][0]["needed"], "8");
+        assert_eq!(cost["rows"][0]["short"], "3");
+        assert_eq!(cost["rows"][2]["cost"], "106.00");
+
+        run("voucher post --type payment --debit Metro=50 --credit Bank=50 --date 2026-06-02 --cheque next");
+        let leaves = run("cheque register Bank");
+        let status: Vec<_> = leaves["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["cheque"].as_str().unwrap(),
+                    row["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            status,
+            [
+                ("000101", "Spoilt"),
+                ("000102", "Issued"),
+                ("000103", "Unused")
+            ]
+        );
+        run("centre allocate 5 --ledger Rent --share North=100");
+        let detail = run("centre report --by month --from 2026-04-01 --to 2027-03-31");
+        assert_eq!(find(&detail, "month", "2026-05")["expenses"], "100.00");
+        let detail = run("centre report --centre North --from 2026-04-01 --to 2027-03-31");
+        assert_eq!(find(&detail, "ledger", "Rent")["expenses"], "100.00");
     }
 
     #[test]
