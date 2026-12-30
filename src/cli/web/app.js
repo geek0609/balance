@@ -255,6 +255,20 @@ function menu(main, page) {
         el("button", { class: "link", title: state.forms.get(command).about, onclick: () => open(command, page === "Entry" ? { ...values, title } : values) }, title))))))));
 }
 
+// A sentence such as "paid 5000 rent from HDFC" is an entry, not a search.
+const said = (text) => /^\s*(paid|pay|spent|gave|received|receive|recd|got|collected|deposited?|withdrew|withdraw|transfer(red)?|moved|sold|sell|bought|buy|purchased|debit)\b.*\d/i.test(text);
+
+// Save or take back at once, say so, and show the page as it is now.
+async function act(command, args) {
+  try {
+    toast((await run(command, args)).value?.message || "Done");
+    state.names.clear();
+    route();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 const capital = (text) => (text.charAt(0).toUpperCase() + text.slice(1)).replaceAll("-", " ").replaceAll("_", " ");
 
 function run(command, args, more = {}) {
@@ -693,12 +707,14 @@ function palette() {
   ];
   let found = [];
   let marked = 0;
+  let waiting;
   const list = el("ul", { role: "listbox", id: "found" });
   const paint = () => {
     list.replaceChildren(...found.map((item, at) => el("li", { role: "option", "aria-selected": String(at === marked), onclick: () => choose(at) }, item.title, el("small", {}, item.note))));
     list.children[marked]?.scrollIntoView({ block: "nearest" });
   };
   const choose = (at) => {
+    if (found[at]?.wrong) return;
     box.close();
     found[at]?.act();
   };
@@ -709,10 +725,27 @@ function palette() {
     found.push(...all.filter((item) => !found.includes(item) && fits(item.title + " " + item.note)));
     found = found.slice(0, 40);
     marked = 0;
+    clearTimeout(waiting);
+    if (said(input.value)) {
+      const typed = input.value.trim();
+      const item = { title: typed, note: "…", act: () => act("enter", { text: [typed] }) };
+      found.unshift(item);
+      waiting = setTimeout(async () => {
+        try {
+          const answer = await run("enter", { text: [typed], show: true }, { dry_run: true });
+          item.note = "Enter: " + answer.value.message;
+        } catch (error) {
+          item.note = error.message;
+          // Keep the words, so that they can be put right.
+          item.wrong = true;
+        }
+        if (found[0] === item) paint();
+      }, 200);
+    }
     paint();
   };
   const input = el("input", {
-    placeholder: "Go to a report, form or page", "aria-label": "Go to", role: "combobox", "aria-controls": "found", "aria-expanded": "true",
+    placeholder: "Go to a report or form, or type an entry: paid 5000 rent from HDFC", "aria-label": "Go to", role: "combobox", "aria-controls": "found", "aria-expanded": "true",
     oninput: search,
     onkeydown: (event) => {
       if (event.key === "ArrowDown") marked = Math.min(marked + 1, found.length - 1);
@@ -733,6 +766,12 @@ document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     palette();
+  }
+  // While something is typed, the keys belong to the text.
+  const typing = event.target.closest?.("input, textarea, select, dialog, iframe");
+  if (state.me && !typing && (event.ctrlKey || event.metaKey) && ["z", "y"].includes(event.key.toLowerCase())) {
+    event.preventDefault();
+    act(event.key.toLowerCase() === "y" || event.shiftKey ? "redo" : "undo", {});
   }
 });
 window.addEventListener("hashchange", route);

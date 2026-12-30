@@ -238,7 +238,12 @@ impl Store {
                 let kept = earlier.filter(same);
                 dropped += usize::from(earlier.is_some() && kept.is_none());
                 tx.change(
-                    "INSERT OR REPLACE INTO ims_records(company_id, registration, section, supplier,
+                    "DELETE FROM ims_records WHERE company_id = ?1 AND registration = ?2 AND section = ?3
+                     AND supplier = ?4 AND number = ?5 AND period = ?6 AND source = ?7",
+                    params![company, registration, section, supplier, number, period, source],
+                )?;
+                tx.change(
+                    "INSERT INTO ims_records(company_id, registration, section, supplier,
                         number, period, source, data, portal_action, action, remark, reduce,
                         igst, cgst, sgst, cess)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",

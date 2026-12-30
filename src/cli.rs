@@ -28,6 +28,7 @@ mod mcp;
 pub mod menus;
 mod office;
 mod pos;
+pub mod quick;
 mod remote;
 mod reporting;
 pub mod serve;
@@ -263,7 +264,22 @@ pub(crate) fn date(text: &str) -> Result<String> {
     if text.eq_ignore_ascii_case("today") {
         return Ok(today());
     }
-    Ok(parse_date(text)?.to_string())
+    if let Some(date) = parse_date(text)
+        .ok()
+        .map(|date| date.to_string())
+        .filter(|date| !date.starts_with("00"))
+    {
+        return Ok(date);
+    }
+    let now = parse_date(&today())?;
+    quick::month_edge(&text.trim().to_lowercase(), now)
+        .or_else(|| quick::spoken_date(text, now))
+        .map(|date| date.to_string())
+        .ok_or_else(|| {
+            Error::Validation(format!(
+                "\"{text}\" is not a date. Write 2026-05-31, 31/5/2026, 31 May or yesterday"
+            ))
+        })
 }
 
 /// Seconds the local clock is ahead of UTC.
@@ -379,6 +395,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         job::COMMANDS,
         office::COMMANDS,
         enquiries::COMMANDS,
+        quick::COMMANDS,
         assets::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
@@ -600,15 +617,26 @@ fn stands_alone(command: &Command) -> bool {
 
 /// Run a command in one transaction, so that it is quick, sees one state of
 /// the books and never stops half way.
-fn in_one_go<T>(
+fn in_one_go(
     command: &Command,
     store: &mut Store,
-    work: impl FnOnce(&mut Store) -> std::result::Result<T, Failure>,
-) -> std::result::Result<T, Failure> {
+    work: impl FnOnce(&mut Store) -> std::result::Result<Output, Failure>,
+) -> std::result::Result<Output, Failure> {
     if stands_alone(command) {
         work(store)
     } else if command.writes {
-        store.as_one(true, work)
+        store.as_one(true, |store| {
+            let output = work(store)?;
+            let said = match &output {
+                Output::Value(value) => value["message"].as_str(),
+                _ => None,
+            };
+            store.name_change(&match said {
+                Some(said) => format!("{}: {said}", command.name),
+                None => command.name.to_owned(),
+            });
+            Ok(output)
+        })
     } else {
         store.at_once(work)
     }
@@ -4342,6 +4370,212 @@ mod tests {
         assert_eq!(find(&detail, "month", "2026-05")["expenses"], "100.00");
         let detail = run("centre report --centre North --from 2026-04-01 --to 2027-03-31");
         assert_eq!(find(&detail, "ledger", "Rent")["expenses"], "100.00");
+    }
+
+    #[test]
+    fn the_last_changes_can_be_undone() {
+        let desk = Desk::new("undo");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        // Everything but the audit log and the list of changes.
+        let state = || {
+            let conn = rusqlite::Connection::open(&desk.0).unwrap();
+            let tables: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'undo_*' AND name != 'audit_log' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let mut all = String::new();
+            for table in tables {
+                let mut statement = conn
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                    .unwrap();
+                let columns = statement.column_count();
+                let mut rows = statement.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let cells: Vec<rusqlite::types::Value> =
+                        (0..columns).map(|at| row.get(at).unwrap()).collect();
+                    all.push_str(&format!("{table} {cells:?}\n"));
+                }
+            }
+            all
+        };
+        let lines = [
+            "voucher post --type payment --debit Rent=100 --credit Bank=100 --date 2026-05-02",
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Bolt;qty=10;rate=12""#,
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Bolt;qty=5;rate=20""#,
+            "party receive Asha --bank Bank --amount 60 --date 2026-05-12 --oldest",
+            "invoice return S1 --date 2026-05-13 --number CN1 --reason Faulty --line \"Bolt;qty=1\"",
+            "ledger update Rent --rename Rents",
+            "voucher delete RENT",
+        ];
+        let mut states = vec![state()];
+        let mut rent = String::new();
+        for line in lines {
+            let line = line.replace("RENT", &rent);
+            let said = run(&line);
+            if rent.is_empty() {
+                rent = said["id"].to_string();
+            }
+            states.push(state());
+        }
+        let list = run("undo list");
+        assert!(list["rows"][0]["change"]
+            .as_str()
+            .unwrap()
+            .starts_with("voucher delete"));
+        for before in states[..lines.len()].iter().rev() {
+            run("undo");
+            assert!(state() == *before);
+        }
+        for after in &states[1..] {
+            run("redo");
+            assert!(state() == *after);
+        }
+        desk.refused(&["redo"], 1, "Nothing was undone");
+        run("undo");
+        run("ledger create Post --under \"Indirect Expenses\"");
+        desk.refused(&["redo"], 1, "Nothing was undone");
+        run("undo");
+        run("audit verify");
+        // A change past the list, such as from another program, stops it.
+        Store::open(&desk.0)
+            .unwrap()
+            .create_company("Other")
+            .unwrap();
+        desk.refused(&["undo"], 1, "changed since");
+    }
+
+    #[test]
+    fn entries_are_made_from_sentences() {
+        let desk = Desk::new("sentences");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create "HDFC Bank" --under "Bank Accounts""#,
+            r#"ledger create "Petty Cash" --under "Cash-in-Hand""#,
+            r#"ledger create "Bank Charges" --under "Indirect Expenses""#,
+            r#"ledger create "Travel Expenses" --under "Indirect Expenses""#,
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Bolt;qty=5;rate=20""#,
+            r#"invoice create --kind sale --party Asha --number S2 --date 2026-05-11 --line "Bolt;qty=5;rate=30""#,
+        ] {
+            run(line);
+        }
+        let show = |text: &str| {
+            let answer = desk.ok(&["enter", text, "--show"]);
+            (
+                answer["command"].as_str().unwrap().to_owned(),
+                answer["args"].clone(),
+            )
+        };
+        let same = |text: &str, command: &str, args: Value| {
+            assert_eq!(show(text), (command.to_owned(), args), "{text}");
+        };
+        same(
+            "paid 5000 rent from HDFC on 5 may 2026",
+            "voucher post",
+            json!({"date": "2026-05-05", "type": "payment", "debit": ["Rent=5000.00"], "credit": ["HDFC Bank=5000.00"]}),
+        );
+        same(
+            "Paid Rs. 59 bank charges from hdfc bank on 2026-05-31",
+            "voucher post",
+            json!({"date": "2026-05-31", "type": "payment", "debit": ["Bank Charges=59.00"], "credit": ["HDFC Bank=59.00"]}),
+        );
+        same(
+            "spent 1.5k travel by petty cash 7/5/2026 for Pune trip",
+            "voucher post",
+            json!({"date": "2026-05-07", "narration": "Pune trip", "type": "payment", "debit": ["Travel Expenses=1500.00"], "credit": ["Petty Cash=1500.00"]}),
+        );
+        same(
+            "received 150 from asha in hdfc cheque 004512 on 2026-05-20",
+            "party receive",
+            json!({"date": "2026-05-20", "cheque": "004512", "party": "Asha", "bank": "HDFC Bank", "amount": "150.00", "bill": ["S2=150.00"]}),
+        );
+        same(
+            "got 120 from Asha into hdfc for bills S2 and S1 on 2026-05-20",
+            "party receive",
+            json!({"date": "2026-05-20", "party": "Asha", "bank": "HDFC Bank", "amount": "120.00", "bill": ["S2=120.00"]}),
+        );
+        same(
+            "received 80 from Asha in HDFC on 2026-05-20",
+            "party receive",
+            json!({"date": "2026-05-20", "party": "Asha", "bank": "HDFC Bank", "amount": "80.00", "oldest": true}),
+        );
+        same(
+            "deposited 2 lakh in hdfc on 2026-05-20",
+            "voucher post",
+            json!({"date": "2026-05-20", "type": "contra", "debit": ["HDFC Bank=200000.00"], "credit": ["Petty Cash=200000.00"]}),
+        );
+        same(
+            "transfer 500 from hdfc to petty cash on 2026-05-20",
+            "voucher post",
+            json!({"date": "2026-05-20", "type": "contra", "debit": ["Petty Cash=500.00"], "credit": ["HDFC Bank=500.00"]}),
+        );
+        same(
+            "debit Rent credit Metro 700 on 2026-05-20 being May rent",
+            "voucher post",
+            json!({"narration": "May rent", "date": "2026-05-20", "type": "journal", "debit": ["Rent=700.00"], "credit": ["Metro=700.00"]}),
+        );
+        same(
+            "sold 5 nos bolt at 20 to Asha on 2026-05-21 due in 30 days",
+            "invoice create",
+            json!({"date": "2026-05-21", "credit-days": "30", "kind": "sale", "party": "Asha", "line": ["Bolt; qty=5; rate=20"]}),
+        );
+        for (text, problem) in [
+            ("rent 500", "Start with"),
+            ("paid rent from hdfc", "how much"),
+            ("paid 500 rent", "from which account"),
+            ("paid 500 for snacks from hdfc", "No ledger fits"),
+            (
+                "received 50 from Asha in hdfc for bill S9",
+                "no open bill S9",
+            ),
+            ("sold bolt to Asha", "how many"),
+        ] {
+            desk.refused(&["enter", text], 1, problem);
+        }
+        run(r#"ledger create "HDFC Savings" --under "Bank Accounts""#);
+        desk.refused(
+            &["enter", "paid 5 rent from hdfc"],
+            1,
+            "do you mean: HDFC Bank, HDFC Savings",
+        );
+        run("undo");
+        let made = desk.ok(&["enter", "paid 5000 rent from HDFC on 5 may 2026"]);
+        assert_eq!(made["command"], "voucher post");
+        assert!(
+            made["message"].as_str().unwrap().starts_with("Payment "),
+            "{made}"
+        );
+        // Without quotes in a shell, and several at once.
+        run("enter received 250 from Asha in HDFC on 2026-06-01");
+        run(
+            r#"enter "bought 10 bolt at 12 from Metro on 2026-06-01" "paid 120 to Metro from HDFC on 2026-06-02""#,
+        );
+        let open = run("report outstanding --as-of 2026-06-30");
+        assert!(!open.to_string().contains("Metro"), "{open}");
+        run("undo");
+        let list = run("undo list");
+        assert!(
+            list["rows"][0]["change"]
+                .as_str()
+                .unwrap()
+                .starts_with("enter: "),
+            "{list}"
+        );
+        let left = run("voucher list --from 31/5/2026 --to 30/6/2026").to_string();
+        assert!(
+            left.contains("250.00") && !left.contains("120.00"),
+            "{left}"
+        );
     }
 
     #[test]

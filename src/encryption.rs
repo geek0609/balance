@@ -87,6 +87,7 @@ impl Store {
             return fail("These books are not encrypted");
         }
         // The file can only be replaced while nobody has it open.
+        self.forget_saved();
         self.conn = Connection::open_in_memory()?.into();
         let replaced = replace(&path, passphrase);
         if let (Ok(()), Some(passphrase)) = (&replaced, passphrase) {

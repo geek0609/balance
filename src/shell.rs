@@ -379,13 +379,17 @@ fn needs_company(page: Page) -> bool {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Action {
     Go(Page),
     Voucher(VoucherKind),
     Invoice(InvoiceKind),
     Company(i64),
     ToggleTheme,
+    /// Save the entry typed as a sentence.
+    Say,
+    Undo,
+    Redo,
 }
 
 /// Function-key shortcuts for transaction entry.
@@ -408,6 +412,8 @@ pub(crate) struct SignIn {
 
 struct GoTo {
     query: String,
+    /// What the typed sentence would enter, or what is wrong with it.
+    said: Option<Result<String, String>>,
     selected: usize,
     focus: bool,
 }
@@ -748,6 +754,56 @@ impl App {
                 };
                 ctx.set_theme(next);
             }
+            Action::Say => {}
+            Action::Undo => self.do_at_once("undo", ""),
+            Action::Redo => self.do_at_once("redo", ""),
+        }
+    }
+
+    /// Run a command that needs no form.
+    fn do_at_once(&mut self, command: &str, text: &str) {
+        let Some(company) = self.company else {
+            return;
+        };
+        self.message = match self.say(company, command, text, false) {
+            Ok(message) => message,
+            Err(error) => error,
+        };
+        self.shell.dashboard = None;
+        self.entries.refresh();
+        for desk in self.desks.values_mut() {
+            desk.refresh();
+        }
+    }
+
+    fn say(
+        &mut self,
+        company: i64,
+        command: &str,
+        text: &str,
+        show: bool,
+    ) -> Result<String, String> {
+        let mut values = serde_json::Map::new();
+        if !text.is_empty() {
+            values.insert("text".into(), serde_json::json!([text]));
+        }
+        if show {
+            values.insert("show".into(), serde_json::json!(true));
+        }
+        let answer = balance::cli::forms::submit(
+            &mut self.store,
+            &self.database_path,
+            company,
+            command,
+            &values,
+            show,
+        );
+        match answer {
+            Ok(balance::cli::forms::Answer::Value(json)) => {
+                Ok(json["message"].as_str().unwrap_or("Done").to_owned())
+            }
+            Ok(_) => Ok("Done".into()),
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -755,11 +811,16 @@ impl App {
         if self.shell.go_to.is_some() {
             return;
         }
+        let typing = ctx.memory(|m| m.focused()).is_some();
         let (open, action) = ctx.input_mut(|i| {
             let open = i.consume_key(Modifiers::COMMAND, Key::K)
                 || i.consume_key(Modifiers::COMMAND, Key::G)
                 || i.consume_key(Modifiers::ALT, Key::G);
-            let action = if i.consume_key(Modifiers::COMMAND, Key::F8) {
+            let action = if !typing && i.consume_key(Modifiers::COMMAND, Key::Z) {
+                Some(Action::Undo)
+            } else if !typing && i.consume_key(Modifiers::COMMAND, Key::Y) {
+                Some(Action::Redo)
+            } else if i.consume_key(Modifiers::COMMAND, Key::F8) {
                 Some(Action::Voucher(VoucherKind::CreditNote))
             } else if i.consume_key(Modifiers::COMMAND, Key::F9) {
                 Some(Action::Voucher(VoucherKind::DebitNote))
@@ -777,6 +838,7 @@ impl App {
         if open {
             self.shell.go_to = Some(GoTo {
                 query: String::new(),
+                said: None,
                 selected: 0,
                 focus: true,
             });
@@ -806,6 +868,7 @@ impl App {
                 if self.go_to_button(ui, p) {
                     self.shell.go_to = Some(GoTo {
                         query: String::new(),
+                        said: None,
                         selected: 0,
                         focus: true,
                     });
@@ -1432,6 +1495,22 @@ impl App {
             "theme dark light mode appearance colour color",
             Action::ToggleTheme,
         );
+        push(
+            "↶",
+            "Undo the last change".into(),
+            "Change".into(),
+            "Ctrl Z",
+            "undo take back",
+            Action::Undo,
+        );
+        push(
+            "↷",
+            "Do again what was undone".into(),
+            "Change".into(),
+            "Ctrl Y",
+            "redo again",
+            Action::Redo,
+        );
         entries
     }
 
@@ -1439,8 +1518,29 @@ impl App {
         let Some(mut state) = self.shell.go_to.take() else {
             return;
         };
-        let entries = self.go_to_entries(ctx);
+        let mut entries = self.go_to_entries(ctx);
         let query = state.query.trim().to_lowercase();
+        let sentence = self
+            .company
+            .filter(|_| balance::cli::quick::is_entry(&state.query));
+        if let Some(company) = sentence {
+            if state.said.is_none() {
+                state.said = Some(self.say(company, "enter", state.query.trim(), true));
+            }
+            let label = match &state.said {
+                Some(Ok(said)) => format!("Enter: {said}"),
+                Some(Err(problem)) => problem.clone(),
+                None => String::new(),
+            };
+            entries.push(Entry {
+                icon: "✏",
+                label,
+                detail: String::new(),
+                keys: "",
+                haystack: query.clone(),
+                action: Action::Say,
+            });
+        }
         let mut matches: Vec<(usize, &Entry)> = entries
             .iter()
             .filter(|e| {
@@ -1450,7 +1550,9 @@ impl App {
             })
             .map(|e| {
                 let label = e.label.to_lowercase();
-                let rank = if query.is_empty() {
+                let rank = if e.action == Action::Say {
+                    0
+                } else if query.is_empty() {
                     1
                 } else if label.starts_with(&query) {
                     0
@@ -1503,7 +1605,7 @@ impl App {
                     ui.label(RichText::new("🔍").size(16.0).color(p.text_faint));
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut state.query)
-                            .hint_text("Search screens, reports and actions…")
+                            .hint_text("Search, or type an entry: paid 5000 rent from HDFC")
                             .font(FontId::proportional(17.0))
                             .frame(false)
                             .desired_width(f32::INFINITY)
@@ -1515,6 +1617,7 @@ impl App {
                     }
                     if edit.changed() {
                         state.selected = 0;
+                        state.said = None;
                     }
                 });
                 ui.separator();
@@ -1555,11 +1658,15 @@ impl App {
         let action = chosen
             .and_then(|index| matches.get(index))
             .map(|(_, e)| e.action);
-        if action.is_none() && !escape && !modal.should_close() {
+        let wrong = action == Some(Action::Say) && !matches!(state.said, Some(Ok(_)));
+        let text = state.query.trim().to_owned();
+        if (action.is_none() || wrong) && !escape && !modal.should_close() {
             self.shell.go_to = Some(state);
         }
-        if let Some(action) = action {
-            self.run(ctx, action);
+        match action {
+            Some(Action::Say) if !wrong => self.do_at_once("enter", &text),
+            Some(action) => self.run(ctx, action),
+            None => {}
         }
     }
 

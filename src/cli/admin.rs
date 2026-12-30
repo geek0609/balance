@@ -170,6 +170,33 @@ pub(super) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "undo",
+        about: "Take back the last change, as long as nothing else was changed since",
+        writes: true,
+        args: &[],
+        run: |c| {
+            let what = c.store.undo(false)?;
+            Ok(Output::Value(json!({ "message": format!("Undone: {what}") })))
+        },
+    },
+    Command {
+        name: "redo",
+        about: "Do again what was undone last",
+        writes: true,
+        args: &[],
+        run: |c| {
+            let what = c.store.undo(true)?;
+            Ok(Output::Value(json!({ "message": format!("Done again: {what}") })))
+        },
+    },
+    Command {
+        name: "undo list",
+        about: "The changes that can be undone, newest first, and those that can be done again",
+        writes: false,
+        args: &[],
+        run: |c| Ok(Output::Table(c.store.undo_table()?)),
+    },
+    Command {
         name: "audit verify",
         about: "Check that no entry of the audit log was altered or removed",
         writes: false,

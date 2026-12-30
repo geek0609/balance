@@ -204,8 +204,19 @@ impl Store {
             return work(self);
         }
         let user = self.signed_in();
-        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(wrap)?;
-        let result = work(self);
+        // Looking at the saved books must not wait for this transaction.
+        let watch = if keep { self.watch() } else { None };
+        if let Err(error) = self.conn.execute_batch("BEGIN IMMEDIATE") {
+            self.stop_watching();
+            return Err(wrap(error));
+        }
+        let mut result = work(self);
+        self.stop_watching();
+        if let (Ok(_), Some(watch)) = (&result, &watch) {
+            if let Err(error) = self.record_change(watch) {
+                result = Err(E::from(error));
+            }
+        }
         let saved = match &result {
             Ok(_) if keep => self.conn.execute_batch("COMMIT").map_err(wrap),
             _ => Ok(()),

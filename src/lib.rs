@@ -109,6 +109,7 @@ pub mod tds;
 pub mod tds_returns;
 pub mod terms;
 pub mod trade_reports;
+pub mod undo;
 pub mod valuation;
 pub mod views;
 pub mod voucher_classes;
@@ -117,7 +118,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 150;
+const SCHEMA_VERSION: i64 = 151;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -355,6 +356,7 @@ pub struct Store {
     /// The GST registration work is done under, when one is chosen.
     registration: std::cell::Cell<Option<i64>>,
     kept: kept::Kept,
+    undo: undo::Undo,
 }
 fn snapshot_to(conn: &Connection, destination: &Path) -> Result<()> {
     if !destination.is_absolute() {
@@ -1307,6 +1309,7 @@ impl Store {
                 (148, work_records::migrate),
                 (149, tally_export::migrate),
                 (150, enquiry::migrate),
+                (151, undo::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1324,6 +1327,7 @@ impl Store {
             session,
             registration: Default::default(),
             kept: Default::default(),
+            undo: Default::default(),
         })
     }
     pub fn create_company(&self, name: &str) -> Result<i64> {

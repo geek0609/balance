@@ -185,6 +185,25 @@ impl Store {
         Ok(posted)
     }
 
+    /// Ledgers in these groups and the groups below them.
+    pub fn ledgers_under(
+        &self,
+        company: i64,
+        groups: &[&str],
+    ) -> Result<std::collections::HashSet<i64>> {
+        Ok(rows(
+            &self.conn,
+            "WITH RECURSIVE part(id) AS (
+                SELECT g.id FROM account_groups g JOIN json_each(?2) j ON j.value = g.name WHERE g.company_id = ?1
+                UNION SELECT g.id FROM account_groups g JOIN part p ON g.parent_id = p.id)
+             SELECT id FROM ledgers WHERE company_id = ?1 AND group_id IN (SELECT id FROM part)",
+            params![company, serde_json::json!(groups).to_string()],
+            |r| r.get(0),
+        )?
+        .into_iter()
+        .collect())
+    }
+
     /// How many masters and vouchers of each kind there are.
     pub fn statistics_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
         let mut table = ReportTable::new(
@@ -519,17 +538,15 @@ impl Store {
                 None => later += bill.amount,
             }
         }
-        let money: std::collections::HashSet<i64> = rows(
-            &self.conn,
-            "WITH RECURSIVE cash(id) AS (
-                SELECT id FROM account_groups WHERE company_id = ?1 AND name IN ('Bank Accounts', 'Cash-in-Hand', 'Bank OD A/c', 'Bank OCC A/c')
-                UNION SELECT g.id FROM account_groups g JOIN cash c ON g.parent_id = c.id)
-             SELECT id FROM ledgers WHERE company_id = ?1 AND group_id IN (SELECT id FROM cash)",
-            [company],
-            |r| r.get(0),
-        )?
-        .into_iter()
-        .collect();
+        let money = self.ledgers_under(
+            company,
+            &[
+                "Bank Accounts",
+                "Cash-in-Hand",
+                "Bank OD A/c",
+                "Bank OCC A/c",
+            ],
+        )?;
         let part = |postings: &[Posting]| -> i128 {
             postings
                 .iter()
