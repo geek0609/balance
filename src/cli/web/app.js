@@ -256,7 +256,7 @@ function menu(main, page) {
 }
 
 // A sentence such as "paid 5000 rent from HDFC" is an entry, not a search.
-const said = (text) => /^\s*(paid|pay|spent|gave|received|receive|recd|got|collected|deposited?|withdrew|withdraw|transfer(red)?|moved|sold|sell|bought|buy|purchased|debit)\b.*\d/i.test(text);
+const spoken = (text) => /^\s*(paid|pay|spent|gave|received|receive|recd|got|collected|deposited?|withdrew|withdraw|transfer(red)?|moved|sold|sell|bought|buy|purchased|debit)\b.*\d/i.test(text);
 
 // Save or take back at once, say so, and show the page as it is now.
 async function act(command, args) {
@@ -726,7 +726,7 @@ function palette() {
     found = found.slice(0, 40);
     marked = 0;
     clearTimeout(waiting);
-    if (said(input.value)) {
+    if (spoken(input.value)) {
       const typed = input.value.trim();
       const item = { title: typed, note: "…", act: () => act("enter", { text: [typed] }) };
       found.unshift(item);
