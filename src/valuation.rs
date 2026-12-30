@@ -108,7 +108,19 @@ fn add(total: i128, amount: i128) -> Result<i128> {
         .ok_or_else(|| Error::Validation("Standard cost report amount is too large".into()))
 }
 
-fn priced(quantity: i128, unit_cost: i64) -> Result<i128> {
+pub(crate) fn standard_rate(conn: &Connection, item: i64, date: &str) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .read_row(
+            "SELECT unit_cost FROM standard_stock_costs WHERE item_id = ?1 AND date <= ?2
+             ORDER BY date DESC, id DESC LIMIT 1",
+            params![item, date],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn priced(quantity: i128, unit_cost: i64) -> Result<i128> {
     let cost = i128::from(unit_cost);
     // Quantities are in thousandths. Round halves away from zero so a note
     // always offsets the cost of its original sales line exactly.

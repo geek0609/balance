@@ -136,6 +136,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("asset_sales", "Asset sale"),
     ("salary_lines", "Salary structure"),
     ("attendance", "Attendance"),
+    ("work_records", "Work done"),
     ("period_lock_events", "Period lock"),
     ("users", "User"),
     ("settings", "Setting"),

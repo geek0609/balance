@@ -441,7 +441,7 @@ pub(super) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "report stock",
-        about: "Stock quantities and values at average cost",
+        about: "Stock quantities and values",
         writes: false,
         args: &[
             FROM,
@@ -455,6 +455,11 @@ pub(super) const COMMANDS: &[Command] = &[
                 "only",
                 Text,
                 "One stock group, or one category with --by category",
+            ),
+            arg(
+                "valued-at",
+                Choice(&["average", "monthly-average", "fifo", "lifo", "lifo-yearly", "last-purchase", "standard", "zero"]),
+                "Value everything one way, to compare. Defaults to the method of each item",
             ),
         ],
         run: |c| {
@@ -470,6 +475,8 @@ pub(super) const COMMANDS: &[Command] = &[
                 &period,
                 by,
                 c.optional("only"),
+                c.optional("valued-at")
+                    .and_then(crate::actual_cost::Costing::parse),
             )?))
         },
     },

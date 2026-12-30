@@ -136,8 +136,9 @@ impl Store {
         period: &Period,
         by: StockSort,
         only: Option<&str>,
+        costing: Option<crate::actual_cost::Costing>,
     ) -> Result<ReportTable> {
-        let mut table = self.stock_summary_table(company, period)?;
+        let mut table = self.stock_summary_table(company, period, costing)?;
         if by == StockSort::Items && only.is_none() {
             return Ok(table);
         }

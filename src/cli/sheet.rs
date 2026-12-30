@@ -27,6 +27,7 @@ const KINDS: &[(&str, &str)] = &[
     ("credit terms", "ledger terms"),
     ("employees", "employee create"),
     ("attendance", "attendance set"),
+    ("work", "attendance work"),
 ];
 
 const AS: Arg = arg(
@@ -48,6 +49,7 @@ const AS: Arg = arg(
         "credit terms",
         "employees",
         "attendance",
+        "work",
     ]),
     "What the rows are",
 )

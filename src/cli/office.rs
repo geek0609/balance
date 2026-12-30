@@ -507,7 +507,7 @@ pub(super) const COMMANDS: &[Command] = &[
         args: &[
             EMPLOYEE.bare(),
             arg("from", Date, "First day it applies").must(),
-            arg("line", Fields, "Pay head; amount=20000; percent=12; slab=yes for its pay-head slabs; of=Basic+DA or gross; ceiling=legal for the provident fund limit, or an amount; less=another pay head to take off; only-to=21000; round=nearest, up or exact").must().many(),
+            arg("line", Fields, "Pay head; amount=20000; percent=12; slab=yes for its pay-head slabs; of=Basic+DA or gross; ceiling=legal for the provident fund limit, or an amount; less=another pay head to take off; only-to=21000; round=nearest, up or exact; per=Pieces for an amount for each one recorded with attendance work; month-has=208 with a percent for each hour, such as percent=200;of=Basic;per=Overtime;month-has=208").must().many(),
         ],
         run: salary_set,
     },
@@ -536,6 +536,73 @@ pub(super) const COMMANDS: &[Command] = &[
             let month = c.text("month").to_owned();
             c.store.set_attendance(company, who, &month, days, of)?;
             done(who, "Attendance saved")
+        },
+    },
+    Command {
+        name: "attendance work",
+        about: "Record hours, pieces or other work of a month that pay depends on, such as overtime",
+        writes: true,
+        args: &[
+            EMPLOYEE.bare(),
+            arg("month", Text, "Month such as 2026-04").must(),
+            arg("what", Text, "What is counted, such as Overtime or Pieces. The same word as per= in salary set").must(),
+            arg("quantity", Text, "How many in the month, such as 12.5. 0 removes it").must(),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let who = employee(c, company)?;
+            let quantity = parse_quantity(c.text("quantity"))?;
+            let (month, what) = (c.text("month").to_owned(), c.text("what").to_owned());
+            c.store.set_work(company, who, &month, &what, quantity)?;
+            done(who, format!("{what} saved"))
+        },
+    },
+    Command {
+        name: "attendance list",
+        about: "Days paid, hours and pieces of everyone in a month",
+        writes: false,
+        args: &[MONTH],
+        run: |c| {
+            let company = c.company()?;
+            Ok(Output::Table(c.store.attendance_table(company, c.text("month"))?))
+        },
+    },
+    Command {
+        name: "payroll gratuity",
+        about: "Gratuity that has built up for each employee, to pay on leaving or to provide for",
+        writes: false,
+        args: &[
+            arg("as-of", Date, "Defaults to today"),
+            arg("of", Text, "Pay heads it goes by, such as Basic+DA. Defaults to the ones called Basic, DA or Dearness"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let on = c.date_or_today("as-of")?;
+            let heads: Vec<_> = c
+                .store
+                .pay_heads(company)?
+                .into_iter()
+                .filter(|head| head.details.kind == PayHeadKind::Earning)
+                .map(|head| (head.id, head.details.name))
+                .collect();
+            let chosen: Vec<i64> = match c.optional("of") {
+                Some(names) => names
+                    .split('+')
+                    .map(|name| pick("pay head", name, &heads))
+                    .collect::<Result<_>>()?,
+                None => heads
+                    .iter()
+                    .filter(|(_, name)| {
+                        let name = name.to_lowercase();
+                        name.starts_with("basic") || name.starts_with("dearness") || name == "da"
+                    })
+                    .map(|(id, _)| *id)
+                    .collect(),
+            };
+            if chosen.is_empty() {
+                return Err(Error::Validation("Say which pay heads count, such as --of Basic+DA".into()));
+            }
+            Ok(Output::Table(c.store.gratuity_table(company, &on, &chosen)?))
         },
     },
     Command {
@@ -1544,14 +1611,33 @@ fn salary_set(c: &mut Context<'_>) -> Result<Output> {
             value,
             "head",
             &[
-                "amount", "percent", "slab", "of", "ceiling", "less", "only-to", "round",
+                "amount",
+                "percent",
+                "slab",
+                "of",
+                "ceiling",
+                "less",
+                "only-to",
+                "round",
+                "per",
+                "month-has",
             ],
         )?;
         let money = |key: &str| field(&map, key).map(amount).transpose();
         let name = field(&map, "head").unwrap_or_default();
         let slab = field(&map, "slab").is_some_and(|text| !text.eq_ignore_ascii_case("no"));
+        let per = field(&map, "per").map(str::to_owned);
         let pay = match (money("amount")?, field(&map, "percent")) {
             (None, None) if slab => Pay::Slab,
+            (Some(rate), None) if per.is_some() => Pay::PerUnit {
+                rate,
+                unit: per.unwrap_or_default(),
+            },
+            (None, Some(percent)) if per.is_some() => Pay::PercentPerUnit {
+                percent: parse_quantity(percent.trim_end_matches('%'))?,
+                unit: per.unwrap_or_default(),
+                month_has: field(&map, "month-has").map_or(Ok(0), parse_quantity)?,
+            },
             (Some(amount), None) => Pay::Fixed(amount),
             (None, Some(percent)) => Pay::Percent(crate::gst::parse_percent(percent)?),
             _ => {
@@ -1568,7 +1654,9 @@ fn salary_set(c: &mut Context<'_>) -> Result<Output> {
                 .map(|name| pick("pay head", name, &heads))
                 .collect::<Result<_>>()?,
         };
-        if matches!(pay, Pay::Percent(_)) && field(&map, "of").is_none() {
+        if matches!(pay, Pay::Percent(_) | Pay::PercentPerUnit { .. })
+            && field(&map, "of").is_none()
+        {
             return Err(Error::Validation(format!(
                 "Say what {name} is a percentage of, such as of=Basic or of=gross"
             )));
@@ -1619,15 +1707,28 @@ fn salary_show(c: &mut Context<'_>) -> Result<Output> {
             ("Ceiling", Column::Text),
             ("Less", Column::Text),
             ("Only up to", Column::Money),
+            ("For each", Column::Text),
             ("Rounding", Column::Text),
         ],
     )?;
     table.subtitle = format!("From {from}");
     for line in lines {
         let (fixed, percent) = match line.pay {
-            Pay::Fixed(amount) => (Some(amount), None),
-            Pay::Percent(percent) => (None, Some(percent)),
+            Pay::Fixed(amount) | Pay::PerUnit { rate: amount, .. } => (Some(amount), None),
+            Pay::Percent(percent) | Pay::PercentPerUnit { percent, .. } => (None, Some(percent)),
             Pay::Slab => (None, None),
+        };
+        let per = match &line.pay {
+            Pay::PerUnit { unit, .. } => unit.clone(),
+            Pay::PercentPerUnit {
+                unit, month_has, ..
+            } => format!(
+                "{unit}, {} a month",
+                crate::format_quantity((*month_has).into())
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+            ),
+            _ => String::new(),
         };
         table.push(vec![
             name(&line.head_id).into(),
@@ -1653,6 +1754,7 @@ fn salary_show(c: &mut Context<'_>) -> Result<Output> {
             },
             line.less.as_ref().map(name).unwrap_or_default().into(),
             line.only_to.into(),
+            per.into(),
             line.rounding.as_str().into(),
         ]);
     }

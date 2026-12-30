@@ -4,7 +4,7 @@
 //! negative for credit.
 use crate::sharing::Cached as _;
 use crate::{
-    actual_cost::StockWorth,
+    actual_cost::{Costing, StockWorth},
     parse_date, required,
     tables::{Cell, ColumnKind::*, ReportTable, RowStyle},
     AccountGroup, Category, Error, InvoiceKind, Result, Store,
@@ -649,15 +649,21 @@ impl Store {
         company: i64,
         date: &str,
     ) -> Result<Arc<HashMap<i64, StockWorth>>> {
-        self.keep(&format!("stock worth {company} {date}"), || {
+        self.stock_worth_by(company, date, None)
+    }
+
+    /// The same with all items valued one way, whatever is chosen for them.
+    pub(crate) fn stock_worth_by(
+        &self,
+        company: i64,
+        date: &str,
+        by: Option<Costing>,
+    ) -> Result<Arc<HashMap<i64, StockWorth>>> {
+        self.keep(&format!("stock worth {company} {date} {by:?}"), || {
             let year = self.financial_year(company, date)?;
             let start = parse_date(&year.from)?;
-            crate::actual_cost::average_stock_worth(
-                &self.conn,
-                company,
-                date,
-                (start.month(), start.day()),
-            )
+            let starts = (start.month(), start.day());
+            crate::actual_cost::stock_worth(&self.conn, company, date, starts, by)
         })
     }
 
@@ -1419,10 +1425,15 @@ impl Store {
         Ok(table)
     }
 
-    /// Opening, inward, outward and closing stock with values at average cost.
-    pub fn stock_summary_table(&self, company: i64, period: &Period) -> Result<ReportTable> {
-        let before = self.stock_worth(company, &period.day_before()?)?;
-        let after = self.stock_worth(company, &period.to)?;
+    /// Opening, inward, outward and closing stock with their values.
+    pub fn stock_summary_table(
+        &self,
+        company: i64,
+        period: &Period,
+        by: Option<Costing>,
+    ) -> Result<ReportTable> {
+        let before = self.stock_worth_by(company, &period.day_before()?, by)?;
+        let after = self.stock_worth_by(company, &period.to, by)?;
         let mut table = ReportTable::new(
             "Stock summary",
             &self.company_name(company)?,
@@ -1525,6 +1536,18 @@ impl Store {
             table.notes.push(format!(
                 "{unvalued} items have no value because none of their receipts has a cost."
             ));
+        }
+        let others = self.item_costings(company)?;
+        let others = others.values().filter(|c| **c != Costing::Average).count();
+        match by {
+            Some(by) => table.notes.push(format!(
+                "Everything is valued by {} here. The accounts use the method of each item.",
+                by.name()
+            )),
+            None if others > 0 => table.notes.push(format!(
+                "{others} items are valued by a method of their own and the rest at average cost. See item valuation."
+            )),
+            None => {}
         }
         Ok(table)
     }

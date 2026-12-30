@@ -4026,6 +4026,99 @@ mod tests {
     }
 
     #[test]
+    fn overtime_and_pieces_are_paid_and_gratuity_builds_up() {
+        let desk = Desk::new("overtime");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create Salaries --under "Indirect Expenses""#,
+            r#"ledger create Payable --under "Current Liabilities""#,
+            "pay-head create Basic --kind earning --ledger Salaries",
+            "pay-head create Extra --kind earning --ledger Salaries",
+            "pay-head create Piecework --kind earning --ledger Salaries",
+            "employee create Ravi --code E1 --payable Payable --joined 2020-04-01",
+            r#"salary set E1 --from 2026-04-01 --line "Basic;amount=20800" --line "Extra;percent=200;of=Basic;per=Overtime;month-has=208" --line "Piecework;amount=12.50;per=Pieces""#,
+            "attendance work E1 --month 2026-04 --what overtime --quantity 10",
+            "attendance work E1 --month 2026-04 --what Pieces --quantity 40",
+        ] {
+            run(line);
+        }
+        let sheet = run("attendance list 2026-04");
+        assert_eq!(sheet["rows"][0]["pieces"], "40");
+        let paid = run("payroll run 2026-04");
+        assert_eq!(paid["salaries"][0]["gross"], "23300.00");
+        assert_eq!(
+            run("payroll run 2026-05")["salaries"][0]["gross"],
+            "20800.00"
+        );
+        let salary = run("salary show E1");
+        assert_eq!(salary["rows"][1]["for_each"], "Overtime, 208 a month");
+        // Six years at 15 days of 26.
+        let owed = run("payroll gratuity --as-of 2026-05-31");
+        assert_eq!(owed["rows"][0]["gratuity"], "72000.00");
+        assert_eq!(owed["rows"][0]["due_on_leaving"], "Yes");
+    }
+
+    #[test]
+    fn stock_is_valued_by_the_method_of_each_item() {
+        let desk = Desk::new("costing");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            "item create Nut --unit Nos --opening-qty 10 --opening-value 100",
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-01 --line "Nut;qty=10;rate=12""#,
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-10 --line "Nut;qty=5;rate=20""#,
+            r#"invoice create --kind purchase --party Metro --number P2 --date 2026-05-20 --line "Nut;qty=10;rate=15""#,
+            r#"invoice create --kind sale --party Asha --number S2 --date 2026-06-01 --line "Nut;qty=12;rate=20""#,
+            "item standard-cost Nut --cost 11 --date 2026-04-01",
+        ] {
+            run(line);
+        }
+        let worth = |how: &str| {
+            let table = run(&format!("report stock --to 2026-06-30{how}"));
+            let rows = table["rows"].as_array().unwrap().clone();
+            rows.iter().find(|row| row["item"] == "Nut").unwrap()["closing_value"].clone()
+        };
+        for (method, value) in [
+            ("average", "160.33"),
+            ("fifo", "186.00"),
+            ("lifo", "136.00"),
+            ("lifo-yearly", "136.00"),
+            ("last-purchase", "195.00"),
+            ("standard", "143.00"),
+            ("zero", "0.00"),
+        ] {
+            assert_eq!(worth(&format!(" --valued-at {method}")), value, "{method}");
+        }
+        let closing = || {
+            let table = run("report profit-loss --from 2026-04-01 --to 2026-06-30");
+            let rows = table["rows"].as_array().unwrap().clone();
+            let row = rows.iter().find(|row| {
+                row.as_object()
+                    .unwrap()
+                    .values()
+                    .any(|cell| cell == "Closing stock")
+            });
+            row.unwrap()["amount"].clone()
+        };
+        // Another item is worth 1000 all along.
+        assert_eq!(closing(), "1160.33");
+        assert_eq!(
+            run("item valuation Nut --method fifo")["rows"][0]["method"],
+            "fifo"
+        );
+        assert_eq!((worth(""), closing()), ("186.00".into(), "1186.00".into()));
+        let sheet = run("report balance-sheet --to 2026-06-30");
+        assert!(sheet.to_string().contains("1186.00"), "{sheet}");
+    }
+
+    #[test]
     fn payments_without_tax_go_on_the_statements() {
         let desk = Desk::new("untaxed");
         desk.traders();

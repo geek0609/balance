@@ -2459,15 +2459,17 @@ impl Run<'_, '_> {
                 tally: self.quantity(unit, quantity)?,
                 books,
             });
-            let average = self
+            let known = self
                 .data
                 .items
                 .iter()
                 .find(|item| item.name == *name)
                 .is_none_or(|item| {
-                    item.valuation.is_empty() || item.valuation.eq_ignore_ascii_case("Avg. Cost")
+                    item.valuation.is_empty()
+                        || crate::actual_cost::Costing::parse(&item.valuation)
+                            .is_some_and(|costing| costing != crate::actual_cost::Costing::Standard)
                 });
-            if average && *value != 0 {
+            if known && *value != 0 {
                 rows.push(MigrationCheck {
                     kind: "Stock value".into(),
                     name: name.clone(),
@@ -2927,7 +2929,7 @@ mod tests {
             .into_iter()
             .map(|e| e.name)
             .collect();
-        assert_eq!(refused.len(), 5, "{refused:?}");
+        assert_eq!(refused.len(), 4, "{refused:?}");
         let days: Vec<(i64, String, i64, i64)> = store
             .conn
             .prepare("SELECT employee_id, month, paid_days, of_days FROM attendance")

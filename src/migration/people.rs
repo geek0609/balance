@@ -123,11 +123,12 @@ impl Run<'_, '_> {
             .collect();
         let basis = data.ledgers.iter().map(|l| l.pay_days).max().unwrap_or(0);
         let mut months: BTreeMap<(String, String), [Option<i64>; 2]> = BTreeMap::new();
+        // Hours and pieces, by what Tally calls them.
+        let mut work: BTreeMap<(String, String, String), i64> = BTreeMap::new();
         for voucher in &data.vouchers {
             if voucher.cancelled || voucher.optional {
                 continue;
             }
-            let mut left = Vec::new();
             for line in &voucher.attendance {
                 match unpaid(&line.kind) {
                     Some(unpaid) => {
@@ -135,20 +136,13 @@ impl Run<'_, '_> {
                         let days = months.entry((line.employee.clone(), month)).or_default();
                         *days[usize::from(unpaid)].get_or_insert(0) += line.value;
                     }
-                    None => left.push(format!("{} of {}", line.kind, line.employee)),
+                    None => {
+                        let month = voucher.date.chars().take(7).collect();
+                        *work
+                            .entry((line.employee.clone(), month, line.kind.clone()))
+                            .or_default() += line.value * 10;
+                    }
                 }
-            }
-            if !left.is_empty() {
-                self.exceptions.push((
-                    "Not imported",
-                    format!("{} {}", voucher.voucher_type, voucher.number),
-                    Some(voucher.date.clone()),
-                    format!(
-                        "Only days with or without pay are kept: {}",
-                        left.join(", ")
-                    ),
-                    voucher.xml.clone(),
-                ));
             }
         }
         let (mut added, mut failed) = (0, 0);
@@ -199,6 +193,29 @@ impl Run<'_, '_> {
         }
         if !months.is_empty() {
             self.count("Attendance", months.len(), added, failed);
+        }
+        let (mut added, mut failed) = (0, 0);
+        for ((name, month, kind), quantity) in &work {
+            let label = format!("{kind} of {name} in {month}");
+            let Some(employee) = people.get(&key(name)).copied() else {
+                failed += 1;
+                self.except("Not imported", label, "There is no such employee", "");
+                continue;
+            };
+            if store
+                .work_done(employee, month)?
+                .contains_key(&kind.to_lowercase())
+            {
+                continue;
+            }
+            let result = store.set_work(company, employee, month, kind, *quantity);
+            match self.tried(label, result)? {
+                Some(()) => added += 1,
+                None => failed += 1,
+            }
+        }
+        if !work.is_empty() {
+            self.count("Hours and pieces", work.len(), added, failed);
         }
         Ok(())
     }

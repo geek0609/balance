@@ -2,6 +2,7 @@
 use super::gst::{read_rate, CESS_RATE, GST_RATE, HSN, TAXABILITY};
 use super::{arg, done, lookup::pick, Arg, Command, Context, Kind::*, Output, AS_OF, FROM, TO};
 use crate::{
+    actual_cost::Costing,
     parse_quantity,
     tables::{Cell, ColumnKind as Column, ReportTable, RowStyle},
     Error, Result,
@@ -66,6 +67,43 @@ pub(super) const COMMANDS: &[Command] = &[
             let category = c.text("category").to_owned();
             c.store.set_item_category(company, item, &category)?;
             done(item, "Category saved")
+        },
+    },
+    Command {
+        name: "item valuation",
+        about: "Choose how closing stock is valued in the accounts, for one item, a stock group or everything. Without a method it lists what is chosen",
+        writes: true,
+        args: &[
+            arg("item", Name, "One stock item").bare(),
+            arg("group", Name, "Every item directly in this stock group"),
+            arg("all", Flag, "Every item"),
+            arg(
+                "method",
+                Choice(&["average", "monthly-average", "fifo", "lifo", "lifo-yearly", "last-purchase", "standard", "zero"]),
+                "Average cost is the usual one, and standard uses item standard-cost",
+            ),
+        ],
+        run: item_valuation,
+    },
+    Command {
+        name: "item standard-cost",
+        about: "Set the standard cost of an item from a date, for the standard valuation method",
+        writes: true,
+        args: &[
+            ITEM,
+            arg("cost", Text, "Cost of one unit").must(),
+            arg("date", Date, "First day. Defaults to today"),
+            arg("reason", Text, "Reason"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let date = c.date_or_today("date")?;
+            let cost = crate::parse_amount(c.text("cost"))?;
+            let reason = c.optional("reason").unwrap_or("Standard cost").to_owned();
+            c.store
+                .record_standard_stock_cost(company, item, &date, cost, &reason)?;
+            done(item, "Standard cost saved")
         },
     },
     Command {
@@ -334,6 +372,49 @@ fn stock_group(c: &Context<'_>, company: i64, arg: &str) -> Result<i64> {
             .min()
             .ok_or_else(|| Error::Validation("There are no stock groups".into())),
     }
+}
+
+fn item_valuation(c: &mut Context<'_>) -> Result<Output> {
+    let company = c.company()?;
+    let groups = c.store.stock_groups(company)?;
+    let mut items = c.store.stock_items(company)?;
+    if c.optional("item").is_some() {
+        let item = c.item_named(company, c.text("item"))?;
+        items.retain(|known| known.id == item);
+    } else if c.optional("group").is_some() {
+        let group = stock_group(c, company, "group")?;
+        items.retain(|known| known.group_id == group);
+    } else if c.optional("method").is_some() && !c.flag("all") {
+        return Err(Error::Validation(
+            "Give an item, a --group or --all to change".into(),
+        ));
+    }
+    if let Some(costing) = c.optional("method").and_then(Costing::parse) {
+        for item in &items {
+            c.store.set_item_costing(company, item.id, costing)?;
+        }
+    }
+    let chosen = c.store.item_costings(company)?;
+    let mut table = ReportTable::new(
+        "Stock valuation methods",
+        &c.store.company_name(company)?,
+        "",
+        &[
+            ("Item", Column::Text),
+            ("Group", Column::Text),
+            ("Method", Column::Text),
+        ],
+    );
+    for item in items {
+        let group = groups.iter().find(|group| group.id == item.group_id);
+        let costing = chosen.get(&item.id).copied().unwrap_or_default();
+        table.push(vec![
+            item.name.into(),
+            group.map_or("", |group| group.name.as_str()).into(),
+            costing.name().into(),
+        ]);
+    }
+    Ok(Output::Table(table))
 }
 
 fn item_list(c: &mut Context<'_>) -> Result<Output> {

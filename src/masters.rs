@@ -47,6 +47,7 @@ const DETAILS: &[(&str, &str)] = &[
     ("stock_unit_compounds", "unit_id"),
     ("employee_details", "employee_id"),
     ("attendance", "employee_id"),
+    ("work_records", "employee_id"),
     ("earlier_salaries", "employee_id"),
     ("tax_declarations", "employee_id"),
     ("salary_lines", "employee_id"),

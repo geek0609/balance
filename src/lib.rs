@@ -113,8 +113,9 @@ pub mod voucher_classes;
 pub mod voucher_delete;
 pub mod voucher_print;
 pub mod voucher_types;
+pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 147;
+const SCHEMA_VERSION: i64 = 148;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -639,6 +640,7 @@ impl Store {
         .chain(group_companies::TABLES)
         .chain(tds_returns::TABLES)
         .chain(foreign_tax::TABLES)
+        .chain(work_records::TABLES)
         .chain(supplier_dues::TABLES)
         .chain(gst::REGISTRATION_TABLES)
         {
@@ -1298,6 +1300,7 @@ impl Store {
                 (145, cost_classes::migrate),
                 (146, voucher_classes::migrate),
                 (147, foreign_tax::migrate),
+                (148, work_records::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

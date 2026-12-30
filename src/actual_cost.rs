@@ -440,6 +440,18 @@ struct Layer {
     value: i128,
 }
 impl Layer {
+    /// What another quantity costs at the rate of this layer.
+    fn worth(self, quantity: i128) -> Result<i128> {
+        if self.quantity == 0 {
+            return Ok(0);
+        }
+        let product = self
+            .value
+            .checked_mul(quantity.abs())
+            .ok_or_else(amount_too_large)?;
+        Ok((product * 2 + self.quantity) / (self.quantity * 2) * quantity.signum())
+    }
+
     /// Release a proportional share of the remaining value in this layer.
     fn take(&mut self, quantity: i128) -> Result<Self> {
         let value = if quantity == self.quantity {
@@ -1064,10 +1076,166 @@ pub struct StockWorth {
     pub value: Option<i128>,
 }
 
-fn average_worth(events: &mut [Event], year_starts: (u32, u32)) -> Result<StockWorth> {
-    use chrono::Datelike;
+/// How closing stock gets its value. The names are those of TallyPrime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Costing {
+    #[default]
+    Average,
+    MonthlyAverage,
+    Fifo,
+    /// The latest goods left first, day by day.
+    Lifo,
+    /// The latest goods of each year left first, whatever the day.
+    LifoYearly,
+    LastPurchase,
+    Standard,
+    Zero,
+}
+
+impl Costing {
+    pub const ALL: [(&'static str, &'static str, Self); 8] = [
+        ("average", "Avg. Cost", Self::Average),
+        ("monthly-average", "Monthly Avg. Cost", Self::MonthlyAverage),
+        ("fifo", "FIFO", Self::Fifo),
+        ("lifo", "LIFO Perpetual", Self::Lifo),
+        ("lifo-yearly", "LIFO Annual", Self::LifoYearly),
+        ("last-purchase", "Last Purchase Cost", Self::LastPurchase),
+        ("standard", "Std. Cost", Self::Standard),
+        ("zero", "At Zero Cost", Self::Zero),
+    ];
+    /// From its short name or the way Tally writes it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("FIFO Perpetual") {
+            return Some(Self::Fifo);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|(name, tally, _)| {
+                text.eq_ignore_ascii_case(name) || text.eq_ignore_ascii_case(tally)
+            })
+            .map(|(_, _, found)| found)
+    }
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, _, known)| *known == self)
+            .map_or("average", |(name, _, _)| name)
+    }
+}
+
+/// Value closing stock by which receipts are taken to be left. As with the
+/// average, late entries and stock below zero for a while do no harm.
+fn layered_worth(
+    events: &mut [Event],
+    costing: Costing,
+    year_of: impl Fn(NaiveDate) -> i32,
+) -> Result<StockWorth> {
     events.sort_by_key(Event::order);
-    let year = |date: NaiveDate| date.year() - i32::from((date.month(), date.day()) < year_starts);
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut last = None;
+    let (mut quantity, mut owed) = (0_i128, 0_i128);
+    let mut current = None;
+    // Keep the first so many units of a pile.
+    let keep = |layers: &mut Vec<Layer>, mut left: i128| -> Result<()> {
+        for layer in layers.iter_mut() {
+            let part = layer.quantity.min(left.max(0));
+            *layer = layer.take(part)?;
+            left -= part;
+        }
+        layers.retain(|layer| layer.quantity > 0);
+        Ok(())
+    };
+    for event in events.iter() {
+        let this = year_of(event.date);
+        if costing == Costing::LifoYearly && current.is_some_and(|earlier| earlier != this) {
+            keep(&mut layers, quantity)?;
+        }
+        current = Some(this);
+        let cost = match &event.movement {
+            Movement::Receipt(Some(value)) | Movement::Purchase(value) => Some(i128::from(*value)),
+            Movement::JournalReceipt { amount, .. } => *amount,
+            _ => None,
+        };
+        let inward = matches!(
+            event.movement,
+            Movement::Receipt(_)
+                | Movement::JournalReceipt { .. }
+                | Movement::Purchase(_)
+                | Movement::IssueReversal(_)
+                | Movement::SaleReturn { .. }
+        );
+        if let Some(value) = cost.filter(|_| event.quantity > 0) {
+            last = Some(Layer {
+                quantity: event.quantity,
+                value,
+            });
+        }
+        if inward {
+            quantity += event.quantity;
+            // Goods that come back, or without a cost, are worth the last purchase.
+            let mut layer = match (cost, last) {
+                (Some(value), _) => Layer {
+                    quantity: event.quantity,
+                    value,
+                },
+                (None, Some(last)) if costing == Costing::Lifo => Layer {
+                    quantity: event.quantity,
+                    value: last.worth(event.quantity)?,
+                },
+                _ => continue,
+            };
+            if costing == Costing::Lifo {
+                let settled = owed.min(layer.quantity);
+                owed -= settled;
+                layer.take(settled)?;
+            }
+            layers.push(layer);
+        } else {
+            quantity -= event.quantity;
+            if costing == Costing::Lifo {
+                let mut left = event.quantity;
+                while let Some(layer) = layers.last_mut().filter(|_| left > 0) {
+                    let part = layer.quantity.min(left);
+                    layer.take(part)?;
+                    left -= part;
+                    if layer.quantity == 0 {
+                        layers.pop();
+                    }
+                }
+                owed += left;
+            }
+        }
+    }
+    let Some(last) = last else {
+        return Ok(StockWorth {
+            quantity,
+            value: (quantity == 0).then_some(0),
+        });
+    };
+    if quantity <= 0 || costing == Costing::LastPurchase {
+        return Ok(StockWorth {
+            quantity,
+            value: Some(last.worth(quantity)?),
+        });
+    }
+    if costing == Costing::Fifo {
+        layers.reverse();
+    }
+    keep(&mut layers, quantity)?;
+    let kept = layers.iter().fold(Layer::default(), |sum, layer| Layer {
+        quantity: sum.quantity + layer.quantity,
+        value: sum.value + layer.value,
+    });
+    let value = kept.value + last.worth(quantity - kept.quantity)?;
+    Ok(StockWorth {
+        quantity,
+        value: Some(value),
+    })
+}
+
+fn average_worth(events: &mut [Event], year: impl Fn(NaiveDate) -> i32) -> Result<StockWorth> {
+    events.sort_by_key(Event::order);
     // Costed quantity received this year and its value.
     let mut received = Layer::default();
     let mut quantity = 0_i128;
@@ -1131,19 +1299,63 @@ fn average_worth(events: &mut [Event], year_starts: (u32, u32)) -> Result<StockW
     })
 }
 
-/// Value every item at the average cost of the year's opening stock and
-/// receipts. Unlike the moving average this copes with stock that is entered
-/// late or goes below zero for a while.
-pub(crate) fn average_stock_worth(
+/// Value every item by the method chosen for it. The usual one is the average
+/// cost of the year's opening stock and receipts. Unlike the moving average
+/// this copes with stock that is entered late or goes below zero for a while.
+pub(crate) fn stock_worth(
     conn: &Connection,
     company: i64,
     date: &str,
     year_starts: (u32, u32),
+    all_by: Option<Costing>,
 ) -> Result<HashMap<i64, StockWorth>> {
-    events(conn, company, parse_date(date)?)?
+    use chrono::Datelike;
+    let day = parse_date(date)?;
+    let methods = methods(conn, company)?;
+    let year = |date: NaiveDate| date.year() - i32::from((date.month(), date.day()) < year_starts);
+    let month = |date: NaiveDate| date.year() * 12 + date.month() as i32;
+    events(conn, company, day)?
         .into_iter()
-        .map(|(item, mut events)| Ok((item, average_worth(&mut events, year_starts)?)))
+        .map(|(item, mut events)| {
+            let costing = all_by.unwrap_or_else(|| methods.get(&item).copied().unwrap_or_default());
+            let worth = match costing {
+                Costing::Average => average_worth(&mut events, year)?,
+                Costing::MonthlyAverage => average_worth(&mut events, month)?,
+                Costing::Fifo | Costing::Lifo | Costing::LifoYearly | Costing::LastPurchase => {
+                    layered_worth(&mut events, costing, year)?
+                }
+                Costing::Standard | Costing::Zero => {
+                    let quantity = average_worth(&mut events, year)?.quantity;
+                    let rate = if costing == Costing::Zero {
+                        Some(0)
+                    } else {
+                        crate::valuation::standard_rate(conn, item, date)?
+                    };
+                    StockWorth {
+                        quantity,
+                        value: rate
+                            .map(|rate| crate::valuation::priced(quantity, rate))
+                            .transpose()?,
+                    }
+                }
+            };
+            Ok((item, worth))
+        })
         .collect()
+}
+
+/// Items valued in another way than by average cost.
+pub(crate) fn methods(conn: &Connection, company: i64) -> Result<HashMap<i64, Costing>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT item_id, valuation_method FROM stock_item_details WHERE company_id = ?1 AND valuation_method != ''",
+    )?;
+    let rows = statement
+        .query_map([company], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(item, text)| Some((item, Costing::parse(&text)?)))
+        .collect())
 }
 
 pub(crate) fn insert_receipt_cost(
@@ -1160,6 +1372,25 @@ pub(crate) fn insert_receipt_cost(
 }
 
 impl Store {
+    /// Choose how closing stock of an item is valued.
+    pub fn set_item_costing(&self, company: i64, item: i64, costing: Costing) -> Result<()> {
+        let method = Costing::ALL
+            .iter()
+            .find(|(_, _, known)| *known == costing)
+            .map_or("", |(_, tally, _)| tally);
+        self.conn.change(
+            "INSERT INTO stock_item_details(item_id, company_id, valuation_method)
+             SELECT id, company_id, ?3 FROM stock_items WHERE id = ?1 AND company_id = ?2
+             ON CONFLICT(item_id) DO UPDATE SET valuation_method = excluded.valuation_method",
+            params![item, company, method],
+        )?;
+        Ok(())
+    }
+
+    pub fn item_costings(&self, company: i64) -> Result<HashMap<i64, Costing>> {
+        methods(&self.conn, company)
+    }
+
     /// List up to 100 quantity increases, optionally finding one by its adjustment ID.
     pub fn stock_receipts(
         &self,
