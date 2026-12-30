@@ -137,6 +137,7 @@ const RECORDED: &[(&str, &str)] = &[
     ("salary_lines", "Salary structure"),
     ("attendance", "Attendance"),
     ("work_records", "Work done"),
+    ("proposals", "Proposal"),
     ("period_lock_events", "Period lock"),
     ("users", "User"),
     ("settings", "Setting"),
@@ -164,6 +165,7 @@ const SETTLED: &[&str] = &[
     "payroll_employees",
     "settings",
     "print_setups",
+    "proposals",
 ];
 
 pub(crate) const TABLES: &[&str] = &["users", "audit_log"];

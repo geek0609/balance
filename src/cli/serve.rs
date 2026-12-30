@@ -1088,14 +1088,23 @@ fn agent(server: &Shared, session: &Session, bytes: &[u8]) -> Reply {
     let Ok(message) = serde_json::from_slice::<Value>(bytes) else {
         return Reply::error(400, "This is not JSON");
     };
+    let failed = |reply: Reply| {
+        let error: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
+        Failure {
+            message: error["error"].as_str().unwrap_or("Failed").to_owned(),
+            code: 1,
+        }
+    };
     let mut run = |request: &Value| {
-        perform(server, session, request).map_err(|reply| {
-            let error: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-            Failure {
-                message: error["error"].as_str().unwrap_or("Failed").to_owned(),
-                code: 1,
+        let rule = || {
+            let answer = perform(server, session, &json!({ "command": "proposal rule" }));
+            match answer.map_err(failed)? {
+                Output::Value(value) => Ok(value["agents"] == "propose"),
+                _ => Ok(false),
             }
-        })
+        };
+        let request = mcp::guarded(request.clone(), rule)?;
+        perform(server, session, &request).map_err(failed)
     };
     match mcp::answer(&message, &mut run) {
         Some(reply) => Reply::json(&reply),

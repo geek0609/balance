@@ -166,6 +166,8 @@ pub const BANK: Menu = &[
             ("bank import", "Import a statement"),
             ("bank lines", "Statement lines"),
             ("bank match", "Match"),
+            ("bank suggest", "Suggested ledgers"),
+            ("bank enter-suggested", "Enter what is sure"),
             ("bank enter", "Enter a missing voucher"),
             ("bank reconcile", "Reconciliation"),
             ("bank clear", "Set a clearing date"),
@@ -187,6 +189,9 @@ pub const BANK: Menu = &[
             ("cheque list", "Cheques and transfers"),
             ("cheque set", "Record a cheque"),
             ("cheque print", "Print a cheque"),
+            ("cheque book", "Add a cheque book"),
+            ("cheque register", "Cheque books"),
+            ("cheque spoil", "Spoilt or stopped cheque"),
         ],
     ),
 ];
@@ -202,8 +207,18 @@ pub const ACCESS: Menu = &[
         ],
     ),
     (
+        "Approvals",
+        &[
+            ("proposal list", "Waiting for approval"),
+            ("proposal approve", "Approve"),
+            ("proposal reject", "Turn down"),
+            ("proposal set-rule", "What agents may do"),
+        ],
+    ),
+    (
         "Audit log",
         &[
+            ("undo list", "Changes to undo"),
             ("audit list", "Changes"),
             ("audit verify", "Check for tampering"),
         ],
@@ -278,6 +293,7 @@ pub fn follow(command: &str) -> Option<(&'static str, &'static str)> {
         "report day-book" | "report ledger" | "voucher list" | "bank reconcile" => {
             Some(("voucher show", "voucher"))
         }
+        "proposal list" => Some(("proposal approve", "proposal")),
         _ => None,
     }
 }

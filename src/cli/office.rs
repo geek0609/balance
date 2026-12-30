@@ -65,9 +65,7 @@ pub(super) const COMMANDS: &[Command] = &[
                 "added": result.added,
                 "already_there": result.already_there,
                 "matched": matched,
-                "unmatched": left.iter().map(unmatched).collect::<Vec<_>>(),
-            });
-            if let Some(note) = scanned {
+                "unmatched": with_ledgers(c, company, bank, &left)?, }); if let Some(note) = scanned {
                 answer["warning"] = note.into();
             }
             Ok(Output::Value(answer))
@@ -114,9 +112,7 @@ pub(super) const COMMANDS: &[Command] = &[
                     let (matched, left) = c.store.match_statement(company, bank, &as_of)?;
                     Ok(Output::Value(json!({
                         "message": format!("{matched} matched, {} left", left.len()),
-                        "matched": matched,
-                        "unmatched": left.iter().map(unmatched).collect::<Vec<_>>(),
-                    })))
+                        "matched": matched, "unmatched": with_ledgers(c, company, bank, &left)?, })))
                 }
                 _ => Err(Error::Validation("Give both --statement and --voucher, or neither".into())),
             }
@@ -1388,6 +1384,29 @@ fn new_table(
     let mut table = ReportTable::new(title, &c.store.company_name(company)?, "", columns);
     table.indian_digits = true;
     Ok(table)
+}
+
+/// The lines left over, with the ledger they probably belong to.
+fn with_ledgers(
+    c: &Context<'_>,
+    company: i64,
+    bank: i64,
+    left: &[crate::bank_statements::UnmatchedLine],
+) -> Result<Vec<serde_json::Value>> {
+    let found = c.store.suggest_ledgers(company, bank, "9999-12-31")?;
+    Ok(left
+        .iter()
+        .map(|line| {
+            let mut json = unmatched(line);
+            let suggested = found.iter().find(|one| one.statement == line.statement);
+            if let Some((one, (_, name))) =
+                suggested.and_then(|one| Some((one, one.ledger.as_ref()?)))
+            {
+                json["suggested"] = json!({"ledger": name, "why": one.why, "sure": one.sure});
+            }
+            json
+        })
+        .collect())
 }
 
 fn unmatched(line: &crate::bank_statements::UnmatchedLine) -> serde_json::Value {

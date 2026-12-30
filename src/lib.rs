@@ -78,6 +78,7 @@ pub mod periods;
 pub mod pricing;
 pub mod print_setup;
 pub mod printing;
+pub mod proposals;
 pub mod quotations;
 pub mod receipt_reconciliation;
 pub mod recurring;
@@ -99,6 +100,7 @@ pub mod stock_returns;
 pub mod stock_sales;
 pub mod stock_transit;
 pub mod stock_units;
+pub mod suggestions;
 pub mod supplier_dues;
 pub mod tables;
 pub mod tally_export;
@@ -118,7 +120,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 151;
+const SCHEMA_VERSION: i64 = 152;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -647,6 +649,7 @@ impl Store {
         .chain(work_records::TABLES)
         .chain(tally_export::TABLES)
         .chain(enquiry::TABLES)
+        .chain(proposals::TABLES)
         .chain(supplier_dues::TABLES)
         .chain(gst::REGISTRATION_TABLES)
         {
@@ -1310,6 +1313,7 @@ impl Store {
                 (149, tally_export::migrate),
                 (150, enquiry::migrate),
                 (151, undo::migrate),
+                (152, proposals::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

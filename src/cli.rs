@@ -11,6 +11,7 @@ use std::{
 
 mod admin;
 mod assets;
+mod assist;
 mod books;
 mod classes;
 mod currency;
@@ -396,6 +397,7 @@ fn commands() -> impl Iterator<Item = &'static Command> {
         office::COMMANDS,
         enquiries::COMMANDS,
         quick::COMMANDS,
+        assist::COMMANDS,
         assets::COMMANDS,
         reporting::COMMANDS,
         gst::COMMANDS,
@@ -1154,7 +1156,14 @@ pub(crate) fn play_all(context: &mut Context<'_>, entries: &[Value]) -> Result<V
         let command = commands()
             .find(|c| c.name == name)
             .ok_or_else(|| refuse(format!("there is no command \"{name}\"")))?;
-        if !command.writes || command.name == "batch" {
+        let alone = [
+            "batch",
+            "undo",
+            "redo",
+            "proposal approve",
+            "proposal set-rule",
+        ];
+        if !command.writes || alone.contains(&command.name) {
             return Err(refuse(format!("\"{name}\" cannot be used in a batch")));
         }
         if context.remote {
@@ -4576,6 +4585,151 @@ mod tests {
             left.contains("250.00") && !left.contains("120.00"),
             "{left}"
         );
+    }
+
+    #[test]
+    fn statement_lines_find_their_ledgers() {
+        let desk = Desk::new("suggest");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"ledger create "Bank Charges" --under "Indirect Expenses""#,
+            r#"ledger create "Staff Welfare" --under "Indirect Expenses""#,
+            r#"invoice create --kind sale --party Asha --number S1 --date 2026-05-01 --line "Bolt;qty=5;rate=20""#,
+            r#"invoice create --kind sale --party Asha --number S2 --date 2026-05-02 --line "Bolt;qty=5;rate=30""#,
+            r#"invoice create --kind purchase --party Metro --number P1 --date 2026-05-03 --line "Bolt;qty=7;rate=11""#,
+        ] {
+            run(line);
+        }
+        let file = desk.0.with_extension("csv");
+        let import = |rows: &str| {
+            std::fs::write(&file, format!("Date,Narration,Withdrawal,Deposit\n{rows}")).unwrap();
+            desk.ok(&["bank", "import", "Bank", "--file", file.to_str().unwrap()])
+        };
+        let first = import("2026-05-04,UPI-SHREE CATERERS-shree@okicici-41233,450,\n");
+        assert_eq!(first["unmatched"][0]["suggested"], Value::Null);
+        let line = first["unmatched"][0]["statement"].to_string();
+        desk.ok(&[
+            "bank",
+            "enter",
+            "Bank",
+            "--statement",
+            &line,
+            "--ledger",
+            "Staff Welfare",
+        ]);
+        let next = import(
+            "2026-06-04,UPI-SHREE CATERERS-shree@okicici-99812,500,\n2026-06-05,SMS CHRG APR-JUN,17.70,\n2026-06-06,NEFT ASHA 5512,,150\n2026-06-07,CLG 77,77,\n2026-06-08,UPI-NOBODY,33,\n",
+        );
+        let of = |table: &Value, text: &str| -> Value {
+            let rows = table.as_array().unwrap().clone();
+            rows.into_iter()
+                .find(|row| row["description"].as_str().unwrap().contains(text))
+                .unwrap()
+        };
+        assert_eq!(
+            of(&next["unmatched"], "SHREE")["suggested"]["ledger"],
+            "Staff Welfare"
+        );
+        let table = run("bank suggest Bank");
+        assert_eq!(of(&table["rows"], "CHRG")["ledger"], "Bank Charges");
+        let asha = of(&table["rows"], "ASHA");
+        assert_eq!(
+            (&asha["bills"], &asha["sure"]),
+            (&json!("S2=150.00"), &json!("Yes"))
+        );
+        let metro = of(&table["rows"], "CLG");
+        assert_eq!(
+            (&metro["ledger"], &metro["sure"]),
+            (&json!("Metro"), &Value::Null)
+        );
+        assert_eq!(of(&table["rows"], "NOBODY")["ledger"], Value::Null);
+        let done = run("bank enter-suggested Bank");
+        assert_eq!(done["left"], 2, "{done}");
+        let line = metro["line"].to_string();
+        desk.ok(&["bank", "enter-suggested", "Bank", "--line", &line]);
+        let open = run("report outstanding --as-of 2026-06-30").to_string();
+        assert!(
+            open.contains("S1") && !open.contains("S2") && !open.contains("P1"),
+            "{open}"
+        );
+        assert_eq!(
+            run("bank suggest Bank")["rows"].as_array().unwrap().len(),
+            1
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn proposed_changes_wait_for_approval() {
+        let desk = Desk::new("proposals");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let count =
+            || run("report statistics --from 2026-04-01 --to 2027-03-31")["rows"].to_string();
+        let before = count();
+        let propose = |command: &str, args: Value| {
+            desk.ok(&[
+                "proposal",
+                "add",
+                command,
+                "--args",
+                &args.to_string(),
+                "--note",
+                "From the mail",
+            ])
+        };
+        let rent = json!({"type": "payment", "date": "2026-05-02", "debit": ["Rent=70"], "credit": ["Bank=70"]});
+        let one = propose("voucher post", rent.clone());
+        assert_eq!(one["expected"], "Payment 1 posted");
+        propose(
+            "batch",
+            json!({"entries": [{"command": "voucher post", "args": rent}, {"command": "ledger create", "args": {"name": "Tea", "under": "Indirect Expenses"}}]}),
+        );
+        propose(
+            "enter",
+            json!({"text": ["paid 5 rent from bank on 2026-05-03"]}),
+        );
+        assert_eq!(count(), before);
+        for (command, args, problem) in [
+            ("report stock", "{}", "changes nothing"),
+            ("user create", "{}", "cannot be proposed"),
+            (
+                "batch",
+                r#"{"entries": [{"command": "user create", "args": {}}]}"#,
+                "cannot be proposed",
+            ),
+            (
+                "voucher post",
+                r#"{"type": "payment", "debit": ["Rent=5"], "credit": ["Bank=6"]}"#,
+                "differ",
+            ),
+        ] {
+            desk.refused(&["proposal", "add", command, "--args", args], 1, problem);
+        }
+        run("proposal reject 3 --reason Twice");
+        let approved = run("proposal approve --all");
+        assert_eq!(
+            approved["results"][0]["message"], "Payment 1 posted",
+            "{approved}"
+        );
+        assert_eq!(run("proposal list")["rows"], json!([]));
+        assert_eq!(
+            run("proposal list --all")["rows"].as_array().unwrap().len(),
+            3
+        );
+        assert!(run("ledger list").to_string().contains("Tea"));
+        desk.refused(&["proposal", "approve", "1"], 1, "not waiting");
+        // One change to take back, with the proposals waiting again.
+        run("undo");
+        assert_eq!(count(), before);
+        assert_eq!(run("proposal list")["rows"].as_array().unwrap().len(), 2);
     }
 
     #[test]
