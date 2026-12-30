@@ -51,6 +51,7 @@ mod indexes;
 pub mod inventory;
 pub mod invoice_credit_allocations;
 pub mod invoice_credits;
+pub mod invoice_extras;
 mod invoice_quantities;
 pub mod invoice_reads;
 pub mod invoice_refunds;
@@ -124,7 +125,7 @@ pub mod voucher_print;
 pub mod voucher_types;
 pub mod work_records;
 
-const SCHEMA_VERSION: i64 = 154;
+const SCHEMA_VERSION: i64 = 155;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -627,6 +628,7 @@ impl Store {
         .chain(migration::TABLES)
         .chain(access::TABLES)
         .chain(controls::TABLES)
+        .chain(invoice_extras::TABLES)
         .chain(salaries::TABLES)
         .chain(held::TABLES)
         .chain(tds::TABLES)
@@ -1322,6 +1324,7 @@ impl Store {
                 (152, proposals::migrate),
                 (153, manufacturing::add_by_products),
                 (154, controls::migrate),
+                (155, invoice_extras::migrate),
             ];
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -304,6 +304,70 @@ pub(super) const COMMANDS: &[Command] = &[
         run: ledger_update,
     },
     Command {
+        name: "ledger address",
+        about: "Keep another address of a party, such as a branch with its own GSTIN or a site goods go to. Use it with --ship-to and --bill-to on an invoice",
+        writes: true,
+        args: &[
+            LEDGER,
+            arg("name", Text, "Name of the address, such as Pune branch").must(),
+            arg("address", Text, "Postal address"),
+            STATE, PINCODE, GSTIN,
+            arg("remove", Flag, "Forget this address"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let name = c.text("name").to_owned();
+            if c.flag("remove") {
+                c.store.remove_ledger_address(company, ledger, &name)?;
+                return done(ledger, "Address removed");
+            }
+            let known = c.store.ledger_addresses(company, ledger)?;
+            let mut address = known.into_iter().find(|one| one.name.eq_ignore_ascii_case(&name)).unwrap_or_default();
+            address.name = name;
+            for (option, value) in [
+                ("address", &mut address.address),
+                ("state", &mut address.region),
+                ("pincode", &mut address.postal_code),
+                ("gstin", &mut address.gstin),
+            ] {
+                if let Some(text) = c.given(option) {
+                    text.clone_into(value);
+                }
+            }
+            let country = c.store.ledger_profile(company, ledger)?.country;
+            tax_number(&address.gstin, &mut address.region, &country, "")?;
+            c.store.save_ledger_address(company, ledger, &address)?;
+            done(ledger, "Address saved")
+        },
+    },
+    Command {
+        name: "ledger addresses",
+        about: "Other addresses of a party",
+        writes: false,
+        args: &[LEDGER],
+        run: |c| {
+            let company = c.company()?;
+            let ledger = c.ledger(company, "ledger")?;
+            let mut table = ReportTable::new(
+                "Addresses",
+                &c.store.company_name(company)?,
+                c.text("ledger"),
+                &[
+                    ("Name", Column::Text),
+                    ("Address", Column::Text),
+                    ("State", Column::Text),
+                    ("Postal code", Column::Text),
+                    ("GSTIN", Column::Text),
+                ],
+            );
+            for one in c.store.ledger_addresses(company, ledger)? {
+                table.push(vec![one.name.into(), one.address.into(), one.region.into(), one.postal_code.into(), one.gstin.into()]);
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
         name: "ledger opening",
         about: "Set a ledger's opening balance",
         writes: true,

@@ -56,6 +56,46 @@ pub(super) const COMMANDS: &[Command] = &[
         run: item_create,
     },
     Command {
+        name: "item unit",
+        about: "Say how much a box, dozen or bag of an item holds, to enter invoices in it. Without --holds the unit is forgotten",
+        writes: true,
+        args: &[
+            ITEM,
+            arg("unit", Text, "Such as Box").must(),
+            arg("holds", Text, "How many of the item's own unit, such as 12"),
+        ],
+        run: |c| {
+            let company = c.company()?;
+            let item = c.item_named(company, c.text("item"))?;
+            let unit = c.text("unit").to_owned();
+            let holds = c.optional("holds").map(crate::inventory::parse_quantity).transpose()?;
+            c.store.set_item_unit(company, item, &unit, holds)?;
+            done(item, if holds.is_some() { format!("Unit {unit} saved") } else { format!("Unit {unit} forgotten") })
+        },
+    },
+    Command {
+        name: "item units",
+        about: "Units items are packed in",
+        writes: false,
+        args: &[],
+        run: |c| {
+            let company = c.company()?;
+            let units = c.store.item_units(company)?;
+            let mut table = ReportTable::new(
+                "Packing units",
+                &c.store.company_name(company)?,
+                "",
+                &[("Item", Column::Text), ("Unit", Column::Text), ("Holds", Column::Quantity), ("Of", Column::Text)],
+            );
+            for item in c.store.stock_items(company)? {
+                for (unit, holds) in units.get(&item.id).into_iter().flatten() {
+                    table.push(vec![item.name.clone().into(), unit.as_str().into(), (*holds).into(), item.unit.clone().into()]);
+                }
+            }
+            Ok(Output::Table(table))
+        },
+    },
+    Command {
         name: "item category",
         about:
             "Put an item in a stock category such as a brand. Leave the category out to remove it",

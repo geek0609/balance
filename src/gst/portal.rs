@@ -113,7 +113,12 @@ impl Store {
             [s.voucher],
             |r| r.get(0),
         )?;
-        let p = self.ledger_profile(company, ledger)?;
+        let mut p = self.ledger_profile(company, ledger)?;
+        if let Some(billed) = self.voucher_address(s.voucher, "bill")? {
+            p.address = billed.address;
+            p.region = billed.region;
+            p.postal_code = billed.postal_code;
+        }
         let (address, place) = split_address(&p.address);
         Ok(Address {
             name: if p.mailing_name.trim().is_empty() {
@@ -136,6 +141,26 @@ impl Store {
             },
             email: p.email,
         })
+    }
+
+    /// Where the goods go, when that is not the buyer's place.
+    fn consignee(&self, voucher: i64) -> Result<Option<Address>> {
+        Ok(self.voucher_address(voucher, "ship")?.map(|ship| {
+            let (address, place) = split_address(&ship.address);
+            Address {
+                state: state_code(&ship.region)
+                    .or_else(|| state_code(&ship.gstin))
+                    .unwrap_or_default()
+                    .into(),
+                name: ship.name,
+                gstin: ship.gstin,
+                address,
+                place,
+                pin: ship.postal_code.replace(' ', "").parse().unwrap_or(0),
+                phone: String::new(),
+                email: String::new(),
+            }
+        }))
     }
 
     /// Invoices and notes in the layout of the e-invoice schema, version 1.1.
@@ -274,6 +299,30 @@ impl Store {
                 "TotInvVal": rupees(s.total),
             },
         });
+        if let Some(ship) = self.consignee(s.voucher)? {
+            if ship.address[0].len() < 3
+                || ship.place.len() < 3
+                || !(100_000..=999_999).contains(&ship.pin)
+                || ship.state.is_empty()
+            {
+                return fail(
+                    "the address the goods go to needs a place, a state and a postal code",
+                );
+            }
+            out["ShipDtls"] = json!({
+                "LglNm": ship.name,
+                "Addr1": ship.address[0],
+                "Loc": ship.place,
+                "Pin": ship.pin,
+                "Stcd": ship.state,
+            });
+            if !ship.address[1].is_empty() {
+                out["ShipDtls"]["Addr2"] = json!(ship.address[1]);
+            }
+            if !ship.gstin.is_empty() {
+                out["ShipDtls"]["Gstin"] = json!(ship.gstin);
+            }
+        }
         if s.note && !s.original_number.is_empty() && !s.original_date.is_empty() {
             out["RefDtls"] = json!({
                 "PrecDocDtls": [{ "InvNo": s.original_number, "InvDt": day(&s.original_date) }],
@@ -335,6 +384,22 @@ impl Store {
             } else {
                 (&other, &own)
             };
+            let ship = if leaves {
+                self.consignee(s.voucher)?
+            } else {
+                None
+            };
+            if ship
+                .as_ref()
+                .is_some_and(|a| !(100_000..=999_999).contains(&a.pin) || a.state.is_empty())
+            {
+                return Err(Error::Validation(format!(
+                    "{}: the address the goods go to needs a state and a postal code",
+                    s.number
+                )));
+            }
+            // The place is where the goods go, the GSTIN is who is billed.
+            let there = ship.as_ref().unwrap_or(to);
             let gstin = |a: &Address| {
                 if a.gstin.is_empty() {
                     "URP".to_owned()
@@ -387,7 +452,7 @@ impl Store {
                 "docType": if returned { "CHL" } else { "INV" },
                 "docNo": s.number,
                 "docDate": day(&s.date),
-                "transType": 1,
+                "transType": if ship.is_some() { 2 } else { 1 },
                 "fromGstin": gstin(from),
                 "fromTrdName": from.name,
                 "fromAddr1": from.address[0],
@@ -398,12 +463,12 @@ impl Store {
                 "actualFromStateCode": state(from),
                 "toGstin": gstin(to),
                 "toTrdName": to.name,
-                "toAddr1": to.address[0],
-                "toAddr2": to.address[1],
-                "toPlace": to.place,
-                "toPincode": pin(to),
+                "toAddr1": there.address[0],
+                "toAddr2": there.address[1],
+                "toPlace": there.place,
+                "toPincode": pin(there),
                 "toStateCode": state(to),
-                "actualToStateCode": state(to),
+                "actualToStateCode": state(there),
                 "totalValue": rupees(s.taxable()),
                 "cgstValue": rupees(tax.cgst),
                 "sgstValue": rupees(tax.sgst),

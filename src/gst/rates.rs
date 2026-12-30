@@ -159,9 +159,19 @@ pub struct Rate {
     pub rate: i64,
     pub cess: i64,
     pub reverse_charge: bool,
+    /// Above this price of one unit another rate holds: the price and the rate.
+    pub above: Option<(i64, i64)>,
 }
 
 impl Rate {
+    /// The rate for goods at a price each.
+    pub fn at_price(mut self, price: i128) -> Self {
+        if let Some((_, rate)) = self.above.filter(|(value, _)| price > i128::from(*value)) {
+            self.rate = rate;
+        }
+        self
+    }
+
     pub fn check(&self) -> Result<()> {
         let hsn = self.hsn.trim();
         if !hsn.is_empty()
@@ -276,7 +286,7 @@ impl TaxBook {
     pub fn load(conn: &Connection, company: i64) -> Result<Self> {
         let mut rates: HashMap<_, Vec<Rate>> = HashMap::new();
         let mut stmt = conn.prepare_cached(
-            "SELECT owner_kind, owner_id, effective_from, hsn, taxability, rate, cess_rate, reverse_charge
+            "SELECT owner_kind, owner_id, effective_from, hsn, taxability, rate, cess_rate, reverse_charge, above_value, above_rate
              FROM tax_rates WHERE company_id = ?1 ORDER BY effective_from",
         )?;
         let rows = stmt.query_map([company], |r| {
@@ -290,6 +300,7 @@ impl TaxBook {
                     rate: r.get(5)?,
                     cess: r.get(6)?,
                     reverse_charge: r.get(7)?,
+                    above: r.get::<_, Option<i64>>(8)?.zip(r.get(9)?),
                 },
             ))
         })?;
@@ -526,12 +537,13 @@ impl Store {
         rate.check()?;
         let from = crate::parse_date(&rate.from)?.to_string();
         self.conn.change(
-            "INSERT INTO tax_rates(company_id, owner_kind, owner_id, effective_from, hsn, taxability, rate, cess_rate, reverse_charge)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO tax_rates(company_id, owner_kind, owner_id, effective_from, hsn, taxability, rate, cess_rate, reverse_charge, above_value, above_rate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(company_id, owner_kind, owner_id, effective_from) DO UPDATE SET hsn = excluded.hsn,
                 taxability = excluded.taxability, rate = excluded.rate, cess_rate = excluded.cess_rate,
-                reverse_charge = excluded.reverse_charge",
-            params![company, kind, id, from, rate.hsn.trim(), rate.taxability, rate.rate, rate.cess, rate.reverse_charge],
+                reverse_charge = excluded.reverse_charge, above_value = excluded.above_value, above_rate = excluded.above_rate",
+            params![company, kind, id, from, rate.hsn.trim(), rate.taxability, rate.rate, rate.cess, rate.reverse_charge,
+                rate.above.map(|above| above.0), rate.above.map(|above| above.1)],
         )?;
         Ok(())
     }

@@ -943,7 +943,7 @@ fn events(conn: &Connection, company: i64, end: NaiveDate) -> Result<HashMap<i64
                             conn,
                             line,
                             row.get(7)?,
-                            row.get(5)?,
+                            row.get::<_, i64>(5)? + crate::invoice_extras::landed(conn, line)?,
                         )?)
                     }
                 },

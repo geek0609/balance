@@ -131,7 +131,13 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
             [voucher],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let buyer = self.ledger_profile(company, party)?;
+        let mut buyer = self.ledger_profile(company, party)?;
+        if let Some(billed) = self.voucher_address(voucher, "bill")? {
+            buyer.address = billed.address;
+            buyer.region = billed.region;
+            buyer.postal_code = billed.postal_code;
+        }
+        let notes = self.invoice_notes(voucher)?;
         let invoice = self
             .invoices_matching(
                 company,
@@ -304,6 +310,21 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
                 address(&details.consignee, "")
             );
         }
+        if let Some(ship) = self.voucher_address(voucher, "ship")? {
+            let _ = write!(
+                h,
+                "<div><span class=\"label\">Ship to</span><br><b>{}</b><br>{}",
+                escape(&ship.name),
+                address(&ship.address, &ship.postal_code)
+            );
+            field(
+                &mut h,
+                "State",
+                &place(super::state_code(&ship.region).unwrap_or_default()),
+            );
+            field(&mut h, "GSTIN", &ship.gstin);
+            h.push_str("</div>");
+        }
         h.push_str("</div><table class=\"lines\"><thead><tr><th>#</th><th>Description</th><th>HSN/SAC</th><th class=\"n\">Quantity</th><th class=\"n\">Rate</th><th class=\"n\">Discount</th><th class=\"n\">GST</th><th class=\"n\">Amount</th></tr></thead><tbody>");
         let priced = invoice.as_ref().map_or(&[][..], |i| &i.lines[..]);
         for (index, l) in s.lines.iter().enumerate() {
@@ -313,12 +334,17 @@ table{{width:100%;border-collapse:collapse}}td{{padding:2px 0;vertical-align:top
                 h,
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
                 index + 1,
-                escape(&l.description),
+                price.and_then(|_| notes.get(index)).filter(|note| !note.is_empty()).map_or_else(
+                    || escape(&l.description),
+                    |note| format!("{}<br><span class=\"small\">{}</span>", escape(&l.description), escape(note)),
+                ),
                 escape(&l.hsn),
                 if l.services || l.quantity == 0 {
                     String::new()
                 } else {
-                    format!("{} {}", quantity(l.quantity), escape(&l.unit))
+                    let packed = price.and_then(|p| p.rate_basis.as_ref()).filter(|basis| basis.quantity > 0 && l.quantity % basis.quantity == 0);
+                    let own = format!("{} {}", quantity(l.quantity), escape(&l.unit));
+                    packed.map_or(own.clone(), |basis| format!("{} {}<br><span class=\"small\">{own}</span>", l.quantity / basis.quantity, escape(&basis.unit)))
                 },
                 price.map(|p| escape(&p.price_label())).unwrap_or_default(),
                 if discount == 0 { String::new() } else { money(discount) },

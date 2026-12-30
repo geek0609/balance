@@ -70,7 +70,7 @@ fn sale(c: &mut Context<'_>) -> Result<Output> {
     };
     let mut draft = trade::invoice_draft(c, company, InvoiceKind::Sale, party)?;
     // Rates hold tax only when the business charges it.
-    let charged = match trade::gst_choices(c, company)? {
+    let charged = match trade::gst_choices(c, company, party)? {
         Some(choices) if c.flag("tax-included") => {
             c.store
                 .apply_gst(company, &draft, &choices)?
@@ -97,7 +97,7 @@ fn sale(c: &mut Context<'_>) -> Result<Output> {
             }
         }
     }
-    let total = match trade::gst_choices(c, company)? {
+    let total = match trade::gst_choices(c, company, party)? {
         Some(choices) => c
             .store
             .apply_gst(company, &draft, &choices)?

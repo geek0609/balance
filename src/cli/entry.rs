@@ -60,15 +60,15 @@ const MONEY: [Arg; 14] = [
     super::currency::CURRENCY,
     super::currency::EXCHANGE_RATE,
 ];
-const INVOICE_UPDATE: [Arg; 21] = {
-    let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 21];
+const INVOICE_UPDATE: [Arg; 25] = {
+    let mut args = [arg("invoice", Name, "Invoice id or number").must().bare(); 25];
     args[1] = arg(
         "party",
         Name,
         "Another customer or supplier, while nothing is settled",
     );
     let mut index = 2;
-    while index < 21 {
+    while index < 25 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
@@ -329,13 +329,25 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
         .any(|name| !c.list(name).is_empty())
         || c.optional("party").is_some()
         || c.flag("no-gst");
-    let mut choices = if anew { gst_choices(c, company)? } else { None };
+    let party = match c.optional("party") {
+        Some(name) => c.ledger_named(company, name)?,
+        None => old.party_ledger_id,
+    };
+    let mut choices = if anew {
+        gst_choices(c, company, party)?
+    } else {
+        None
+    };
     if let Some(choices) = &mut choices {
         // What was chosen when the invoice was made still holds.
         let kept = c.store.voucher_details(company, saved.voucher_id)?;
         choices.reverse_charge |= kept.reverse_charge;
         choices.export_with_tax |= old.tax_amount != 0;
         choices.no_credit |= c.store.is_blocked_credit(saved.voucher_id)?;
+        if choices.billed.is_none() && party == old.party_ledger_id && c.given("bill-to").is_none()
+        {
+            choices.billed = c.store.voucher_address(saved.voucher_id, "bill")?;
+        }
         if choices.place_of_supply.is_none()
             && c.optional("party").is_none()
             && !kept.place_of_supply.is_empty()
@@ -344,10 +356,6 @@ fn invoice_update(c: &mut Context<'_>) -> Result<Output> {
         }
     }
     let mut draft = if anew {
-        let party = match c.optional("party") {
-            Some(name) => c.ledger_named(company, name)?,
-            None => old.party_ledger_id,
-        };
         if c.list("line").is_empty() && c.list("charge").is_empty() {
             return Err(Error::Validation(
                 "Give all the lines and charges again".into(),
@@ -442,7 +450,7 @@ pub fn preview_invoice(
         .map(|line| line.net_amount())
         .collect::<Result<_>>()?;
     let given = draft.adjustments.len();
-    if let Some(choices) = gst_choices(c, company)? {
+    if let Some(choices) = gst_choices(c, company, party)? {
         draft = c.store.apply_gst(company, &draft, &choices)?.draft;
     }
     let names: std::collections::HashMap<i64, String> = c
@@ -526,7 +534,6 @@ fn invoice_values(
         || draft.bill_reference.is_some()
         || draft.lines.iter().any(|line| {
             !line.extra_allocations.is_empty()
-                || line.rate_basis.is_some()
                 || line.billed_quantity.is_some_and(|q| q > line.quantity)
         })
     {
@@ -548,16 +555,44 @@ fn invoice_values(
         .into_iter()
         .map(|l| (l.id, l.name))
         .collect();
+    let units = store.item_units(company)?;
+    let notes = store.invoice_notes(voucher)?;
     let mut lines = Vec::new();
-    for line in &draft.lines {
+    for (at, line) in draft.lines.iter().enumerate() {
         let billed = line.billed_quantity.unwrap_or(line.quantity);
+        // In the unit it was entered in, while the item still has that one.
+        let packed = match &line.rate_basis {
+            None => None,
+            Some(basis) => {
+                let known = units.get(&line.item_id).into_iter().flatten().any(|unit| {
+                    unit.0.eq_ignore_ascii_case(&basis.unit) && unit.1 == basis.quantity
+                });
+                let whole =
+                    |quantity: i64| i128::from(quantity) * 1000 % i128::from(basis.quantity) == 0;
+                if !known || !whole(billed) || !whole(line.quantity) {
+                    return Ok(None);
+                }
+                Some(basis)
+            }
+        };
+        let count = |quantity: i64| {
+            packed.map_or(i128::from(quantity), |basis| {
+                i128::from(quantity) * 1000 / i128::from(basis.quantity)
+            })
+        };
         let mut map = Map::new();
         let mut put = |key: &str, value: String| map.insert(key.into(), json!(value));
         put(
             "item",
             items.get(&line.item_id).cloned().unwrap_or_default(),
         );
-        put("qty", format_quantity(billed.into()));
+        put("qty", format_quantity(count(billed)));
+        if let Some(basis) = packed {
+            put("unit", basis.unit.clone());
+        }
+        if let Some(note) = notes.get(at).filter(|note| !note.is_empty()) {
+            put("note", note.clone());
+        }
         put("rate", format_amount(line.unit_price));
         put(
             "godown",
@@ -569,7 +604,7 @@ fn invoice_values(
             InvoiceDiscount::Fixed(amount) => put("discount", format_amount(*amount)),
         };
         if line.quantity > billed {
-            put("free", format_quantity((line.quantity - billed).into()));
+            put("free", format_quantity(count(line.quantity - billed)));
         }
         if let Some(ledger) = line.trade_ledger_id {
             put("ledger", name(ledger));

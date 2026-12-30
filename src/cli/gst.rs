@@ -65,6 +65,8 @@ pub(super) const COMMANDS: &[Command] = &[
             CESS_RATE,
             TAXABILITY,
             arg("reverse-charge", Flag, "The buyer pays the tax"),
+            arg("above-price", Amount, "Goods priced above this each have the rate of --above-rate, such as clothes above 2500"),
+            arg("above-rate", Text, "GST rate above that price"),
             arg(
                 "from",
                 Date,
@@ -894,7 +896,17 @@ pub(super) fn read_rate(
             None => Ok(0),
         }
     };
+    let above = match (c.amount("above-price")?, c.optional("above-rate")) {
+        (Some(price), Some(rate)) => Some((price, parse_percent(rate)?)),
+        (None, None) => None,
+        _ => {
+            return Err(Error::Validation(
+                "Give --above-price and --above-rate together".into(),
+            ))
+        }
+    };
     let rate = Rate {
+        above,
         hsn: c.given("hsn").unwrap_or(&before.hsn).to_owned(),
         rate: rate("gst-rate", before.rate)?,
         cess: rate("cess-rate", before.cess)?,

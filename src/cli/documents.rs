@@ -136,7 +136,7 @@ pub(super) const COMMANDS: &[Command] = &[
                     })
                     .collect();
             }
-            let id = match gst_choices(c, company)? {
+            let id = match gst_choices(c, company, side.1)? {
                 Some(choices) => {
                     check_limit(c, company, &draft, Some(&choices), 0)?;
                     let taxed = c.store.apply_gst(company, &draft, &choices)?;
@@ -362,7 +362,7 @@ pub(super) const COMMANDS: &[Command] = &[
                     })
                     .collect();
             }
-            let id = match gst_choices(c, company)? {
+            let id = match gst_choices(c, company, note.party_ledger_id)? {
                 Some(choices) => {
                     check_limit(c, company, &draft, Some(&choices), 0)?;
                     let taxed = c.store.apply_gst(company, &draft, &choices)?;

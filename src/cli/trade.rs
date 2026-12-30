@@ -3,6 +3,7 @@ use super::{
     amount, arg, done, field, fields, lookup::*, pair, vouchers::entry_type, Arg, Command, Context,
     Kind::*, Output, FROM, TO,
 };
+use crate::invoice_extras::PartyAddress;
 use crate::invoice_reads::InvoiceFilter;
 use crate::{
     cheques::Cheque,
@@ -45,7 +46,7 @@ const REASON: Arg = arg("reason", Text, "Why it is reversed").must();
 
 /// Options shared by everything that makes an invoice. The first is a
 /// placeholder for the order or note it is made from.
-pub(super) const INVOICE_ARGS: [Arg; 20] = [
+pub(super) const INVOICE_ARGS: [Arg; 24] = [
     arg("source", Name, "Source").must(),
     arg(
         "ledger",
@@ -57,7 +58,7 @@ pub(super) const INVOICE_ARGS: [Arg; 20] = [
     arg(
         "line",
         Fields,
-        "Item; qty=10; rate=50; discount=5%; ledger=...; godown=...; batch=...; free=1",
+        "Item; qty=10; rate=50; discount=5%; ledger=...; godown=...; batch=...; free=1; billed=9; unit=Box; rate-with-tax=59; note=...",
     )
     .many(),
     arg(
@@ -87,7 +88,7 @@ pub(super) const INVOICE_ARGS: [Arg; 20] = [
     arg(
         "charge",
         Text,
-        "Service, charge or rounding ledger=amount. Negative reduces the total",
+        "Service, charge or rounding ledger=amount, or a percentage of the lines such as Freight=2%. Negative reduces the total",
     )
     .many(),
     arg("due", Date, "Due date"),
@@ -101,18 +102,22 @@ pub(super) const INVOICE_ARGS: [Arg; 20] = [
         Flag,
         "Allow the customer's credit limit to be exceeded",
     ),
+    arg("ship-to", Text, "Where the goods go: another address of the party, or another ledger"),
+    arg("bill-to", Text, "Another address of the party to bill, with its own GSTIN"),
+    arg("dispatch", Text, "Vehicle, transporter or the like, for the printed invoice"),
+    arg("goods-cost", Text, "Like --charge, for costs of a purchase that are part of what the goods cost, such as inward freight: ledger=amount").many(),
 ];
-const INVOICE_CREATE: [Arg; 24] = {
-    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 24];
+const INVOICE_CREATE: [Arg; 28] = {
+    let mut args = [arg("kind", Choice(&["sale", "purchase"]), "Sale or purchase").must(); 28];
     args[1] = arg("party", Name, "Customer or supplier ledger").must();
     let mut index = 2;
-    while index < 21 {
+    while index < 25 {
         args[index] = INVOICE_ARGS[index - 1];
         index += 1;
     }
-    args[21] = super::currency::CURRENCY;
-    args[22] = super::currency::EXCHANGE_RATE;
-    args[23] = arg(
+    args[25] = super::currency::CURRENCY;
+    args[26] = super::currency::EXCHANGE_RATE;
+    args[27] = arg(
         "class",
         Name,
         "Voucher class that fills in what is left out",
@@ -693,7 +698,17 @@ pub(super) fn trade_ledger(c: &Context<'_>, company: i64, kind: InvoiceKind) -> 
 }
 
 pub(super) const LINE_FIELDS: &[&str] = &[
-    "qty", "rate", "discount", "ledger", "godown", "batch", "free",
+    "qty",
+    "rate",
+    "discount",
+    "ledger",
+    "godown",
+    "batch",
+    "free",
+    "billed",
+    "unit",
+    "rate-with-tax",
+    "note",
 ];
 
 fn invoice_line(
@@ -710,11 +725,71 @@ fn invoice_line(
             .ok_or_else(|| Error::Validation(format!("An invoice line needs {key}: {value}")))
     };
     let item = c.item_named(company, need("item")?)?;
-    let billed = parse_quantity(need("qty")?)?;
-    let free = field(&map, "free")
-        .map(parse_quantity)
-        .transpose()?
-        .unwrap_or(0);
+    // "2 Box" and "qty=2; unit=Box" are the same.
+    let (count, said) = match need("qty")?.split_once(char::is_whitespace) {
+        Some((count, unit)) if field(&map, "unit").is_none() => (count, Some(unit.trim())),
+        _ => (need("qty")?, field(&map, "unit")),
+    };
+    let packed = match said {
+        Some(unit) => {
+            let own = c
+                .store
+                .stock_items(company)?
+                .into_iter()
+                .find(|one| one.id == item)
+                .map(|one| one.unit)
+                .unwrap_or_default();
+            if unit.eq_ignore_ascii_case(&own) {
+                None
+            } else {
+                let units = c
+                    .store
+                    .item_units(company)?
+                    .remove(&item)
+                    .unwrap_or_default();
+                let known: Vec<String> = units
+                    .iter()
+                    .map(|unit| unit.0.clone())
+                    .chain([own])
+                    .collect();
+                Some(
+                    units
+                        .into_iter()
+                        .find(|one| one.0.eq_ignore_ascii_case(unit))
+                        .ok_or_else(|| {
+                            Error::Validation(format!(
+                                "The item has no unit {unit}, only {}. Add one with item unit",
+                                known.join(", ")
+                            ))
+                        })?,
+                )
+            }
+        }
+        None => None,
+    };
+    let in_stock = |text: &str| -> Result<i64> {
+        let count = parse_quantity(text)?;
+        match &packed {
+            Some((_, holds)) => i64::try_from(i128::from(count) * i128::from(*holds) / 1000)
+                .map_err(|_| Error::Validation("The quantity is too large".into())),
+            None => Ok(count),
+        }
+    };
+    let whole = in_stock(count)?;
+    let (billed, free) = match (field(&map, "billed"), field(&map, "free")) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Validation("Give billed or free, not both".into()));
+        }
+        // The quantity moves, and only a part of it is paid.
+        (Some(billed), None) => {
+            let billed = in_stock(billed)?;
+            if billed > whole {
+                return Err(Error::Validation("More is billed than moves".into()));
+            }
+            (billed, whole - billed)
+        }
+        (None, free) => (whole, free.map(in_stock).transpose()?.unwrap_or(0)),
+    };
     let batch = match field(&map, "batch") {
         Some(name) => {
             let list: Vec<_> = c
@@ -727,7 +802,33 @@ fn invoice_line(
         }
         None => None,
     };
-    let (rate, discount) = match (field(&map, "rate"), field(&map, "discount")) {
+    let with_tax = field(&map, "rate-with-tax")
+        .map(|text| -> Result<String> {
+            if field(&map, "rate").is_some() {
+                return Err(Error::Validation(
+                    "Give rate or rate-with-tax, not both".into(),
+                ));
+            }
+            let ledger = field(&map, "ledger")
+                .map(|name| c.ledger_named(company, name))
+                .transpose()?;
+            let known = c
+                .store
+                .gst_rate(company, Some(item), ledger, date)?
+                .unwrap_or_default();
+            let price = i128::from(amount(text)?);
+            let holds = packed.as_ref().map_or(1000, |unit| i128::from(unit.1));
+            let before = |rate: i64| {
+                let over = 100_000 + i128::from(rate + known.cess);
+                (price * 100_000 + over / 2) / over
+            };
+            let plain = before(known.rate);
+            let higher = known.clone().at_price(plain * 1000 / holds).rate;
+            Ok(format_amount(i64::try_from(before(higher)).unwrap_or(0)))
+        })
+        .transpose()?;
+    let given_rate = with_tax.as_deref().or(field(&map, "rate"));
+    let (rate, discount) = match (given_rate, field(&map, "discount")) {
         (Some(rate), discount) => (amount(rate)?, discount.map(str::to_owned)),
         (None, discount) => {
             let level = c
@@ -740,7 +841,11 @@ fn invoice_line(
                 })?;
             let listed = (level.discount > 0)
                 .then(|| format!("{}%", format_quantity(level.discount.into())));
-            (level.unit_price, discount.map(str::to_owned).or(listed))
+            // The list has the price of the item's own unit.
+            let holds = packed.as_ref().map_or(1000, |unit| i128::from(unit.1));
+            let price = i64::try_from(i128::from(level.unit_price) * holds / 1000)
+                .map_err(|_| Error::Validation("The price is too large".into()))?;
+            (price, discount.map(str::to_owned).or(listed))
         }
     };
     Ok(InvoiceLine {
@@ -754,7 +859,8 @@ fn invoice_line(
         quantity: billed + free,
         billed_quantity: (free != 0).then_some(billed),
         unit_price: rate,
-        rate_basis: None,
+        rate_basis: packed
+            .map(|(unit, quantity)| crate::inventory::InvoiceRateBasis { quantity, unit }),
         discount: match discount.as_deref() {
             None => InvoiceDiscount::None,
             Some(text) => match text.strip_suffix('%') {
@@ -763,6 +869,68 @@ fn invoice_line(
             },
         },
     })
+}
+
+/// An amount, or a percentage of the value of the lines.
+fn charge(text: &str, of: i128) -> Result<i64> {
+    let Some(percent) = text.trim().strip_suffix('%') else {
+        return super::signed_amount(text);
+    };
+    let (sign, percent) = match percent.trim().strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, percent.trim()),
+    };
+    let share = of * i128::from(crate::gst::parse_percent(percent)?);
+    i64::try_from(sign * (share * 2 + 100_000) / 200_000)
+        .map_err(|_| Error::Validation("The charge is too large".into()))
+}
+
+/// Another address of the party, or the address of another ledger.
+fn address(
+    c: &Context<'_>,
+    company: i64,
+    party: i64,
+    option: &str,
+) -> Result<Option<PartyAddress>> {
+    let Some(name) = c.optional(option) else {
+        return Ok(None);
+    };
+    let known = c.store.ledger_addresses(company, party)?;
+    if let Some(found) = known.iter().find(|one| one.name.eq_ignore_ascii_case(name)) {
+        return Ok(Some(found.clone()));
+    }
+    let names: Vec<&str> = known.iter().map(|one| one.name.as_str()).collect();
+    let missing = || {
+        Error::Validation(format!(
+            "There is no address {name}. The party has {}. Add one with ledger address",
+            if names.is_empty() {
+                "no others".to_owned()
+            } else {
+                names.join(", ")
+            }
+        ))
+    };
+    if option == "bill-to" {
+        return Err(missing());
+    }
+    let ledger = c.ledger_named(company, name).map_err(|_| missing())?;
+    let profile = c.store.ledger_profile(company, ledger)?;
+    Ok(Some(PartyAddress {
+        name: if profile.mailing_name.trim().is_empty() {
+            c.store
+                .ledgers(company)?
+                .into_iter()
+                .find(|one| one.id == ledger)
+                .map(|one| one.name)
+                .unwrap_or_default()
+        } else {
+            profile.mailing_name
+        },
+        address: profile.address,
+        region: profile.region,
+        postal_code: profile.postal_code,
+        gstin: profile.tax_id,
+    }))
 }
 
 /// The invoice described by the options in INVOICE_ARGS.
@@ -787,14 +955,24 @@ pub(super) fn invoice_draft(
             source_rates: Vec::new(),
         });
     }
+    if kind == InvoiceKind::Sale && !c.list("goods-cost").is_empty() {
+        return Err(Error::Validation(
+            "Only a purchase has goods-cost. Use --charge".into(),
+        ));
+    }
+    let mut value_of_lines = 0_i128;
+    for line in &lines {
+        value_of_lines += i128::from(line.net_amount()?);
+    }
     let adjustments = c
         .list("charge")
         .iter()
+        .chain(c.list("goods-cost"))
         .map(|entry| {
             let (ledger, value) = pair(entry)?;
             Ok(InvoiceAdjustment {
                 ledger_id: c.ledger_named(company, &ledger)?,
-                amount: super::signed_amount(&value)?,
+                amount: charge(&value, value_of_lines)?,
                 description: ledger,
             })
         })
@@ -864,7 +1042,7 @@ fn invoice_create(c: &mut Context<'_>) -> Result<Output> {
         }
         None => None,
     };
-    let choices = gst_choices(c, company)?;
+    let choices = gst_choices(c, company, party)?;
     check_limit(c, company, &draft, choices.as_ref(), 0)?;
     let id = match choices {
         Some(choices) => c.store.create_gst_invoice(company, &draft, &choices)?,
@@ -924,11 +1102,16 @@ pub(super) fn check_limit(
 }
 
 /// How to work out GST, or nothing when the tax is given by hand.
-pub(super) fn gst_choices(c: &Context<'_>, company: i64) -> Result<Option<GstChoices>> {
+pub(super) fn gst_choices(c: &Context<'_>, company: i64, party: i64) -> Result<Option<GstChoices>> {
     if !c.list("tax").is_empty() || c.flag("no-gst") {
         return Ok(None);
     }
+    let billed = match c.optional("bill-to") {
+        Some(_) => address(c, company, party, "bill-to")?,
+        None => None,
+    };
     Ok(Some(GstChoices {
+        billed,
         place_of_supply: c.optional("place-of-supply").map(str::to_owned),
         reverse_charge: c.flag("reverse-charge"),
         export_with_tax: c.flag("export-with-tax"),
@@ -940,11 +1123,55 @@ pub(super) fn gst_choices(c: &Context<'_>, company: i64) -> Result<Option<GstCho
     }))
 }
 
-pub(super) fn created(c: &Context<'_>, company: i64, id: i64) -> Result<Output> {
+/// Keep what an invoice carries beside its amounts.
+fn extras(c: &mut Context<'_>, company: i64, invoice: i64, voucher: i64) -> Result<()> {
+    let notes = c
+        .list("line")
+        .iter()
+        .map(|line| {
+            Ok(field(&fields(line, "item", LINE_FIELDS)?, "note")
+                .unwrap_or_default()
+                .to_owned())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let draft = c.store.invoice_draft(company, invoice)?;
+    let mut value = 0_i128;
+    for line in &draft.lines {
+        value += i128::from(line.net_amount()?);
+    }
+    let mut landed = None;
+    for cost in c.list("goods-cost") {
+        *landed.get_or_insert(0) += charge(&pair(cost)?.1, value)?;
+    }
+    if notes.iter().any(|note| !note.is_empty()) || landed.is_some() {
+        c.store.set_invoice_extras(
+            company,
+            invoice,
+            (!notes.is_empty()).then_some(&notes[..]),
+            landed,
+        )?;
+    }
+    for (option, role) in [("ship-to", "ship"), ("bill-to", "bill")] {
+        if c.given(option).is_some() {
+            let found = address(c, company, draft.party_ledger_id, option)?;
+            c.store
+                .set_voucher_address(company, voucher, role, found.as_ref())?;
+        }
+    }
+    if let Some(text) = c.given("dispatch").map(str::to_owned) {
+        let mut details = c.store.voucher_details(company, voucher)?;
+        details.dispatch_details = text;
+        c.store.save_voucher_details(company, voucher, &details)?;
+    }
+    Ok(())
+}
+
+pub(super) fn created(c: &mut Context<'_>, company: i64, id: i64) -> Result<Output> {
     let saved = c
         .store
         .invoice(company, id)?
         .ok_or_else(|| Error::Validation("The invoice was not saved".into()))?;
+    extras(c, company, id, saved.voucher_id)?;
     if let Some(name) = c.optional("voucher-type") {
         let own = own_type(c, company, name, saved.kind.voucher_kind())?;
         c.store

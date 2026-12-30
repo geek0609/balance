@@ -3566,6 +3566,7 @@ impl Store {
             [invoice_id],
         )?;
         crate::bill_splits::write(&tx, invoice_id, &prepared.bill_splits)?;
+        let extras = crate::invoice_extras::take(&tx, invoice_id)?;
         tx.change("DELETE FROM invoice_line_allocations WHERE line_id IN (SELECT id FROM invoice_lines WHERE invoice_id = ?1)", [invoice_id])?;
         tx.change(
             "DELETE FROM invoice_lines WHERE invoice_id = ?1",
@@ -3584,6 +3585,7 @@ impl Store {
             &prepared.amounts,
             &prepared.discounts,
         )?;
+        crate::invoice_extras::give(&tx, company_id, invoice_id, &extras)?;
         write_invoice_adjustments(&tx, invoice_id, &draft.adjustments)?;
         tx.change(
             "DELETE FROM invoice_additional_taxes WHERE invoice_id = ?1",

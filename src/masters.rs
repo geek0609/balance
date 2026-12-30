@@ -25,6 +25,8 @@ pub enum Master {
 /// What belongs to a master and goes with it.
 const DETAILS: &[(&str, &str)] = &[
     ("ledger_details", "ledger_id"),
+    ("ledger_addresses", "ledger_id"),
+    ("item_units", "item_id"),
     ("ledger_profiles", "ledger_id"),
     ("ledger_profile_revisions", "ledger_id"),
     ("ledger_revisions", "ledger_id"),

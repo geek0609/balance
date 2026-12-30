@@ -5465,6 +5465,120 @@ mod tests {
     }
 
     #[test]
+    fn invoices_take_packings_addresses_notes_and_landed_costs() {
+        let desk = Desk::new("extras");
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for line in [
+            r#"company create Kaveri --gstin 29AAGCB7383J1Z4 --address "4 Main Road, Bengaluru" --pincode 560001 --ledgers"#,
+            r#"ledger create Asha --under "Sundry Debtors" --state Karnataka --address "1 Hill Road, Mysuru" --pincode 570001"#,
+            r#"ledger create Metro --under "Sundry Creditors" --state Karnataka"#,
+            r#"ledger create Freight --under "Direct Expenses""#,
+            "unit create Nos",
+            "item create Shirt --unit Nos --hsn 6205 --opening-qty 100 --opening-value 1000",
+            r#"gst set-rate --item Shirt --hsn 6205 --gst-rate 5 --above-price 2500 --above-rate 18 --from 2026-04-01"#,
+            "item unit Shirt --unit Box --holds 12",
+            r#"ledger address Asha --name Chennai --address "9 Beach Road, Chennai" --state "Tamil Nadu" --pincode 600001"#,
+        ] {
+            run(line);
+        }
+        let show = |line: &str| {
+            let made = run(line);
+            (
+                made["total"].as_str().unwrap().to_owned(),
+                made["voucher"].to_string(),
+                made["number"].as_str().unwrap().to_owned(),
+            )
+        };
+        let sale = "invoice create --kind sale --party Asha --date 2026-05-01";
+        // Two boxes of twelve at 1200 a box.
+        let (total, _, number) = show(&format!(
+            r#"{sale} --line "Shirt;qty=2 Box;rate=1200;note=Blue, size 40" --ship-to Chennai"#
+        ));
+        assert_eq!(total, "2520.00");
+        let way = run(&format!(
+            "gst eway {number} --vehicle KA01AB1234 --distance 350"
+        ));
+        let bill = &way["billLists"][0];
+        assert_eq!(
+            (
+                &bill["transType"],
+                &bill["toPincode"],
+                &bill["actualToStateCode"],
+                &bill["toStateCode"]
+            ),
+            (&json!(2), &json!(600001), &json!(33), &json!(29)),
+            "{way}"
+        );
+        // The dearer piece has the higher rate, and a price may hold its tax.
+        assert_eq!(
+            show(&format!(r#"{sale} --line "Shirt;qty=1;rate=3000""#)).0,
+            "3540.00"
+        );
+        assert_eq!(
+            show(&format!(r#"{sale} --line "Shirt;qty=2;rate-with-tax=105""#)).0,
+            "210.00"
+        );
+        assert_eq!(
+            show(&format!(
+                r#"{sale} --line "Shirt;qty=1;rate-with-tax=3540""#
+            ))
+            .0,
+            "3540.00"
+        );
+        // Billed for nine of ten, and a charge of two percent without tax.
+        assert_eq!(
+            show(&format!(
+                r#"{sale} --line "Shirt;qty=10;billed=9;rate=100" --charge Freight=2%"#
+            ))
+            .0,
+            "963.00"
+        );
+        let stock = run("report stock --to 2026-05-01");
+        assert_eq!(stock["rows"][0]["closing"], "62", "{stock}");
+
+        // Freight on a purchase is part of what the goods cost.
+        run(r#"item create Lamp --unit Nos"#);
+        let bought = run(
+            r#"invoice create --kind purchase --party Metro --date 2026-05-02 --line "Lamp;qty=10;rate=100" --goods-cost Freight=200 --no-gst"#,
+        );
+        assert_eq!(bought["total"], "1200.00");
+        let stock = run("report stock --to 2026-05-02");
+        assert_eq!(stock["rows"][0]["closing_value"], "1200.00", "{stock}");
+        // Editing keeps what was not given again.
+        let mut store = Store::open(&desk.0).unwrap();
+        let company = store.companies().unwrap()[0].id;
+        let voucher = store.trade_vouchers(company).unwrap()[0].0;
+        let printed = store.tax_document_html(company, voucher).unwrap();
+        for text in ["Blue, size 40", "9 Beach Road", "2 Box"] {
+            assert!(printed.contains(text), "{text}");
+        }
+        let super::entry::SavedEntry::Invoice(values) =
+            super::entry::saved_entry(&mut store, company, voucher).unwrap()
+        else {
+            panic!("the invoice cannot be edited");
+        };
+        assert_eq!(values["line"][0]["unit"], "Box", "{values:?}");
+        assert_eq!(values["line"][0]["note"], "Blue, size 40");
+        desk.refused(
+            &[
+                "invoice",
+                "create",
+                "--kind",
+                "sale",
+                "--party",
+                "Asha",
+                "--line",
+                "Shirt;qty=1 Bag;rate=1",
+            ],
+            1,
+            "no unit Bag",
+        );
+    }
+
+    #[test]
     fn payments_without_tax_go_on_the_statements() {
         let desk = Desk::new("untaxed");
         desk.traders();

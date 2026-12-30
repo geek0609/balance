@@ -10,6 +10,8 @@ use std::collections::HashMap;
 /// Links, by table and first column, whose rows are part of what they point to.
 pub(crate) const OWNED: &[(&str, &str)] = &[
     ("postings", "voucher_id"),
+    ("voucher_addresses", "voucher_id"),
+    ("invoice_line_extras", "line_id"),
     ("bank_clearance_events", "voucher_id"),
     ("bank_instruments", "voucher_id"),
     ("bank_match_events", "voucher_id"),

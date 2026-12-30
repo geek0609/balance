@@ -77,6 +77,8 @@ pub struct GstChoices {
     pub export_with_tax: bool,
     /// The law allows no credit for this purchase, so its tax is cost.
     pub no_credit: bool,
+    /// Another address of the party this is billed to, with its own GSTIN.
+    pub billed: Option<crate::invoice_extras::PartyAddress>,
     /// Round the total to the nearest rupee using this ledger.
     pub round_off: Option<i64>,
 }
@@ -241,7 +243,13 @@ impl Store {
         let date = crate::parse_date(&draft.date)?.to_string();
         let sale = draft.kind == InvoiceKind::Sale;
         let business = self.gst_profile(company)?;
-        let party = self.gst_party(company, draft.party_ledger_id)?;
+        let mut party = self.gst_party(company, draft.party_ledger_id)?;
+        if let Some(billed) = &choices.billed {
+            if let Some(state) = state_code(&billed.region).or_else(|| state_code(&billed.gstin)) {
+                party.state = Some(state);
+            }
+            party.gstin.clone_from(&billed.gstin);
+        }
         let regular = |registration: &str, gstin: &str| {
             !gstin.trim().is_empty()
                 && !["Composition", "Unregistered", "Unregistered/Consumer"]
@@ -926,7 +934,12 @@ fn item_line(
 ) -> GstLine {
     let rate = book
         .rate(Some(item), Some(ledger), date)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .at_price(if quantity == 0 {
+            0
+        } else {
+            i128::from(taxable.abs()) * 1000 / i128::from(quantity.abs())
+        });
     let facts = book.items.get(&item);
     GstLine {
         description: facts.map(|f| f.name.clone()).unwrap_or_default(),
