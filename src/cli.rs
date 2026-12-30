@@ -2834,6 +2834,183 @@ mod tests {
             desk.row(&["ledger", "list"], "name", "Input CGST")["balance"],
             "45.00"
         );
+        // So does a return, whose voucher holds no tax of its own.
+        run(r#"invoice return L1 --reduce "Legal fees=200" --date 2026-06-20 --reason less"#);
+        assert_eq!(due()["rows"][0]["cgst"], "-18.00", "{}", due());
+        run("gst post-reverse-charge --month 2026-06");
+        assert_eq!(due()["rows"], json!([]));
+        for (name, balance) in [("Input CGST", "27.00"), ("Output SGST", "-27.00")] {
+            assert_eq!(
+                desk.row(&["ledger", "list"], "name", name)["balance"],
+                balance
+            );
+        }
+    }
+
+    #[test]
+    fn a_lock_holds_the_type_a_voucher_had() {
+        let desk = Desk::new("typelock");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                "locked",
+            );
+        };
+        run("voucher-type save Retail --base sales");
+        let paid =
+            run("voucher post --type payment --date 2026-05-10 --debit Rent=5 --credit Bank=5")
+                ["id"]
+                .to_string();
+        let sold =
+            run("voucher post --type Retail --date 2026-05-10 --debit Asha=5 --credit Sales=5")
+                ["id"]
+                .to_string();
+        run("company lock --type payment --through 2026-06-30 --reason Closed");
+        run("company lock --type Retail --through 2026-06-30 --reason Closed");
+        no(&format!("voucher update {paid} --type journal"));
+        no(&format!(
+            "voucher update {paid} --type journal --date 2026-07-10"
+        ));
+        no(&format!("voucher update {sold} --type sales"));
+        no(&format!("voucher delete {sold}"));
+        no(&format!("voucher delete {paid}"));
+        // Nothing stands in the way of other vouchers, or once it is lifted.
+        let other =
+            run("voucher post --type journal --date 2026-05-10 --debit Rent=5 --credit Sales=5")
+                ["id"]
+                .to_string();
+        run(&format!("voucher update {other} --narration Shop"));
+        run("company lock --type payment --reason Reopened");
+        run(&format!("voucher update {paid} --type journal"));
+    }
+
+    #[test]
+    fn a_changed_voucher_keeps_its_bills_right() {
+        let desk = Desk::new("billedit");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let no = |line: &str| {
+            let words = words(line);
+            desk.refused(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                1,
+                "names bills",
+            );
+        };
+        run(
+            r#"voucher post --type journal --date 2026-05-01 --debit Asha=100 --credit Sales=100 --bill "Asha; name=OB1; kind=new""#,
+        );
+        run(
+            r#"voucher post --type journal --date 2026-05-01 --debit Asha=50 --credit Sales=50 --bill "Asha; name=OB2; kind=new""#,
+        );
+        let got = run(r#"voucher post --type receipt --date 2026-05-02 --debit Bank=100 --credit Asha=100 --bill "Asha; name=OB1""#)["id"].to_string();
+        let open = || run("report outstanding --as-of 2026-05-31").to_string();
+        assert!(!open().contains("OB1"), "{}", open());
+        // The one bill it settles follows the smaller amount.
+        run(&format!(
+            "voucher update {got} --debit Bank=40 --credit Asha=40"
+        ));
+        assert!(
+            open().contains("60.00") && open().contains("OB1"),
+            "{}",
+            open()
+        );
+        run(&format!("voucher update {got} --narration Cheque"));
+        assert!(
+            open().contains("60.00") && open().contains("OB1"),
+            "{}",
+            open()
+        );
+        no(&format!(
+            "voucher update {got} --debit Bank=40 --credit Metro=40"
+        ));
+        no(&format!(
+            "voucher update {got} --debit Asha=40 --credit Bank=40 --type payment"
+        ));
+        let both = run(r#"voucher post --type receipt --date 2026-05-03 --debit Bank=80 --credit Asha=80 --bill "Asha; name=OB1; amount=30" --bill "Asha; name=OB2; amount=50""#)["id"].to_string();
+        no(&format!(
+            "voucher update {both} --debit Bank=70 --credit Asha=70"
+        ));
+        // More money than the bills is on account.
+        run(&format!(
+            "voucher update {both} --debit Bank=90 --credit Asha=90"
+        ));
+        assert!(open().contains("30.00"), "{}", open());
+    }
+
+    #[test]
+    fn openings_from_tally_reach_ledgers_that_exist() {
+        let desk = Desk::new("openings-exist");
+        desk.traders();
+        let run = |line: &str| {
+            let words = words(line);
+            desk.ok(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        run("ledger create Till --under Cash-in-Hand");
+        run(r#"ledger create Dev --under "Sundry Debtors" --opening 700"#);
+        run("item create Lamp --unit Nos");
+        run("item create Fan --unit Nos");
+        run("item adjust Fan --qty 3 --reason Found --date 2026-04-01");
+        let ledger = |name: &str, parent: &str, opening: &str| {
+            format!("<LEDGER NAME=\"{name}\"><PARENT>{parent}</PARENT><OPENINGBALANCE>{opening}</OPENINGBALANCE></LEDGER>")
+        };
+        let item = |name: &str| {
+            format!("<STOCKITEM NAME=\"{name}\"><BASEUNITS>Nos</BASEUNITS><OPENINGBALANCE> 10 Nos</OPENINGBALANCE><OPENINGVALUE>-500.00</OPENINGVALUE></STOCKITEM>")
+        };
+        let path = std::env::temp_dir().join(format!("openings-{}.xml", std::process::id()));
+        std::fs::write(
+            &path,
+            format!(
+                "<ENVELOPE><TALLYMESSAGE>{}{}{}{}</TALLYMESSAGE></ENVELOPE>",
+                ledger("Till", "Cash-in-Hand", "-1000.00"),
+                ledger("Dev", "Sundry Debtors", "-500.00"),
+                item("Lamp"),
+                item("Fan")
+            ),
+        )
+        .unwrap();
+        let file = path.display().to_string();
+        for _ in 0..2 {
+            desk.ok(&[
+                "tally",
+                "migrate",
+                "--file",
+                &file,
+                "--into",
+                "Traders",
+                "--books-from",
+                "2026-04-01",
+            ]);
+            let balance = |name| desk.row(&["ledger", "list"], "name", name)["balance"].clone();
+            assert_eq!(
+                (balance("Till"), balance("Dev")),
+                (json!("1000.00"), json!("700.00"))
+            );
+            let stock = run("report stock --from 2026-04-01 --to 2026-05-31");
+            let rows = stock["rows"].as_array().unwrap();
+            let lamp = rows.iter().find(|row| row["item"] == "Lamp").unwrap();
+            assert_eq!(lamp["closing_value"], "500.00", "{stock}");
+            let told = run("tally exceptions").to_string();
+            assert!(
+                told.contains("Opening of Dev") && told.contains("Opening of Fan"),
+                "{told}"
+            );
+            assert!(
+                !told.contains("Opening of Till") && !told.contains("Opening of Lamp"),
+                "{told}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -5511,6 +5688,43 @@ mod tests {
         assert!(says(post(crate::VoucherKind::Payment, &now, 100_001)).contains("over your limit"));
         assert!(says(post(crate::VoucherKind::Journal, &now, 1)).contains("only enter Payment"));
         assert!(says(post(crate::VoucherKind::Payment, "2026-04-01", 1)).contains("days back"));
+
+        // Turning another type into one's own is no way round the limit.
+        let paid = post(crate::VoucherKind::Payment, &now, 100).unwrap();
+        store.sign_in("Asha", "long enough").unwrap();
+        let ravi = store
+            .create_user("Ravi", "long enough", crate::access::Role::Accountant)
+            .unwrap();
+        let limits = crate::controls::UserLimits {
+            types: vec!["Journal".into()],
+            ..Default::default()
+        };
+        store.set_user_limits(ravi, &limits).unwrap();
+        store.sign_in("Ravi", "long enough").unwrap();
+        let mut change = |voucher: i64, narration: &str| -> Result<()> {
+            store.as_one(true, |store| {
+                store.update_voucher_with_reference(
+                    company,
+                    voucher,
+                    crate::VoucherKind::Journal,
+                    "J1",
+                    &now,
+                    narration,
+                    &[
+                        crate::Posting {
+                            ledger_id: rent,
+                            amount: 100,
+                        },
+                        crate::Posting {
+                            ledger_id: bank,
+                            amount: -100,
+                        },
+                    ],
+                )
+            })
+        };
+        let refused = change(paid, "").unwrap_err().to_string();
+        assert!(refused.contains("only enter Journal"), "{refused}");
     }
 
     #[test]

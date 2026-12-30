@@ -686,6 +686,7 @@ impl Store {
             if supply.total == 0 {
                 supply.total = postings.iter().map(|(_, a, _)| (*a).max(0)).sum();
             }
+            let mut charged = Vec::new();
             if let Some(invoice) = f.linked {
                 let original = self
                     .conn
@@ -716,6 +717,10 @@ impl Store {
                         supply.pos = state_code(&first.place_of_supply).unwrap_or("").into();
                     }
                     supply.reverse_charge |= first.reverse_charge;
+                    if !outward && first.reverse_charge {
+                        charged = self.saved_gst_lines(voucher)?;
+                        supply.blocked = self.is_blocked_credit(voucher)?;
+                    }
                 }
             }
             let place = if supply.pos.is_empty() {
@@ -730,7 +735,7 @@ impl Store {
                 state_code(&supply.pos)
             };
             supply.pos = place.unwrap_or_default().into();
-            supply.blocked = self.is_blocked_credit(source)?;
+            supply.blocked |= self.is_blocked_credit(source)?;
             supply.stateless = !supply.abroad
                 && party_state.is_none()
                 && party_ledger.is_some_and(|id| !book.is_till(id));
@@ -775,6 +780,7 @@ impl Store {
             if supply.lines.is_empty() {
                 continue;
             }
+            return_reverse_charge(&mut supply.lines, &charged);
             supplies.push(supply);
         }
         Ok(supplies)
@@ -915,6 +921,38 @@ impl Store {
         }
         spread_tax(&mut lines, tax);
         Ok(lines)
+    }
+}
+
+/// The supplier charges no tax under reverse charge, so a note against such a
+/// bill holds none. It takes back the same share of the bill's tax.
+fn return_reverse_charge(lines: &mut [GstLine], charged: &[GstLine]) {
+    if lines
+        .iter()
+        .any(|l| l.cgst != 0 || l.sgst != 0 || l.igst != 0 || l.cess != 0)
+    {
+        return;
+    }
+    for line in lines {
+        let Some(first) = charged
+            .iter()
+            .find(|first| first.description == line.description && first.taxable != 0)
+        else {
+            continue;
+        };
+        let share = |tax: i64| -> i64 {
+            let (whole, over) = (
+                i128::from(tax) * i128::from(line.taxable),
+                i128::from(first.taxable),
+            );
+            ((whole * 2 + over) / (over * 2)) as i64
+        };
+        (line.cgst, line.sgst, line.igst, line.cess) = (
+            share(first.cgst),
+            share(first.sgst),
+            share(first.igst),
+            share(first.cess),
+        );
     }
 }
 

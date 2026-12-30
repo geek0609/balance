@@ -4,6 +4,7 @@ use crate::access::Role;
 use crate::sharing::Cached as _;
 use crate::{parse_date, required, Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 
 pub(crate) const TABLES: &[&str] = &["user_limits", "type_locks"];
 
@@ -56,6 +57,10 @@ struct Touched {
     dates: Vec<String>,
     /// Its type and the standard type under it.
     types: [String; 2],
+    /// The same from before the work, for a voucher that was there already.
+    first: Option<[String; 2]>,
+    /// Every type it had on the way.
+    earlier: Vec<String>,
     number: String,
     amount: i64,
     changed: bool,
@@ -169,19 +174,55 @@ impl Store {
     }
 
     fn touched(&self, since: i64) -> Result<Vec<Touched>> {
-        let ids: Vec<(i64, Option<String>, Option<String>)> = self
+        let ids: Vec<i64> = self
             .conn
             .prepare_cached(
-                "SELECT id, MIN(before), MAX(after) FROM (
-                    SELECT record_id AS id, before, after FROM audit_log WHERE id > ?1 AND record = 'vouchers'
-                    UNION ALL SELECT json_extract(COALESCE(after, before), '$.voucher_id'), NULL, NULL
+                "SELECT DISTINCT id FROM (
+                    SELECT record_id AS id FROM audit_log WHERE id > ?1 AND record = 'vouchers'
+                    UNION ALL SELECT json_extract(COALESCE(after, before), '$.voucher_id')
                         FROM audit_log WHERE id > ?1 AND record = 'postings')
-                 WHERE id IS NOT NULL GROUP BY id",
+                 WHERE id IS NOT NULL ORDER BY id",
             )?
-            .query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([since], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        // What each voucher said before every change, in the order of the work.
+        // Nothing stands for a voucher, or its own type, that was not there.
+        let mut before: HashMap<i64, Vec<Option<serde_json::Value>>> = HashMap::new();
+        let mut statement = self.conn.prepare_cached(
+            "SELECT record_id, before FROM audit_log
+             WHERE id > ?1 AND record = 'vouchers' AND record_id IS NOT NULL ORDER BY id",
+        )?;
+        let mut rows = statement.query([since])?;
+        while let Some(row) = rows.next()? {
+            let text: Option<String> = row.get(1)?;
+            before
+                .entry(row.get(0)?)
+                .or_default()
+                .push(text.and_then(|text| serde_json::from_str(&text).ok()));
+        }
+        let mut own_before: HashMap<i64, Vec<Option<String>>> = HashMap::new();
+        let mut statement = self.conn.prepare_cached(
+            "SELECT json_extract(COALESCE(before, after), '$.voucher_id'),
+                (SELECT name FROM voucher_types WHERE id = json_extract(before, '$.voucher_type_id'))
+             FROM audit_log WHERE id > ?1 AND record = 'voucher_details' ORDER BY id",
+        )?;
+        let mut rows = statement.query([since])?;
+        while let Some(row) = rows.next()? {
+            if let Some(voucher) = row.get(0)? {
+                own_before.entry(voucher).or_default().push(row.get(1)?);
+            }
+        }
+        let base = |kind: &str| -> String {
+            crate::VoucherKind::ALL
+                .into_iter()
+                .find(|one| one.as_str() == kind)
+                .map_or_else(
+                    || kind.to_owned(),
+                    |one| crate::voucher_types::base_name(one).to_owned(),
+                )
+        };
         let mut touched = Vec::new();
-        for (id, before, after) in ids {
+        for id in ids {
             let now: Option<(i64, String, String, String, Option<String>, i64)> = self
                 .conn
                 .read_row(
@@ -193,46 +234,66 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let read = |text: Option<String>| -> serde_json::Value {
-                text.and_then(|text| serde_json::from_str(&text).ok())
-                    .unwrap_or_default()
+            let changes = before.remove(&id).unwrap_or_default();
+            // Entered within this work, so it had nothing to protect before.
+            let new = matches!(changes.first(), Some(None));
+            let old: Vec<serde_json::Value> = if new {
+                Vec::new()
+            } else {
+                changes.into_iter().flatten().collect()
             };
-            let old = read(before);
-            let was = |name: &str| old[name].as_str().map(str::to_owned);
-            let base = |kind: &str| -> String {
-                crate::VoucherKind::ALL
-                    .into_iter()
-                    .find(|one| one.as_str() == kind)
-                    .map_or_else(
-                        || kind.to_owned(),
-                        |one| crate::voucher_types::base_name(one).to_owned(),
-                    )
+            let owned = if new {
+                Vec::new()
+            } else {
+                own_before.remove(&id).unwrap_or_default()
             };
+            let text = |value: &serde_json::Value, name: &str| {
+                value[name].as_str().unwrap_or_default().to_owned()
+            };
+            let first_kind = old.first().map(|value| base(&text(value, "kind")));
+            let mut dates: Vec<String> = old.iter().map(|value| text(value, "date")).collect();
+            let mut earlier: Vec<String> =
+                old.iter().map(|value| base(&text(value, "kind"))).collect();
+            earlier.extend(owned.iter().flatten().cloned());
             touched.push(match now {
-                Some((company, date, kind, number, own, amount)) => Touched {
-                    company,
-                    dates: [Some(date), was("date")].into_iter().flatten().collect(),
-                    types: [own.unwrap_or_else(|| base(&kind)), base(&kind)],
-                    number,
-                    amount,
-                    changed: true,
-                },
+                Some((company, date, kind, number, own, amount)) => {
+                    let kind = base(&kind);
+                    dates.push(date);
+                    let types = [own.clone().unwrap_or_else(|| kind.clone()), kind];
+                    let first = (!new).then(|| {
+                        let base = first_kind.unwrap_or_else(|| types[1].clone());
+                        // A type of its own that did not change was there before.
+                        let own = owned.first().cloned().unwrap_or(own);
+                        [own.unwrap_or_else(|| base.clone()), base]
+                    });
+                    Touched {
+                        company,
+                        dates,
+                        types,
+                        first,
+                        earlier,
+                        number,
+                        amount,
+                        changed: true,
+                    }
+                }
                 None => {
-                    let gone = if old.is_null() {
-                        read(after)
-                    } else {
-                        old.clone()
-                    };
                     // Entered and removed again within the same work.
+                    let (Some(gone), Some(kind)) = (old.first(), first_kind) else {
+                        continue;
+                    };
                     let Some(company) = gone["company_id"].as_i64() else {
                         continue;
                     };
-                    let kind = base(gone["kind"].as_str().unwrap_or_default());
+                    let own = owned.first().cloned().flatten();
+                    let types = [own.unwrap_or_else(|| kind.clone()), kind];
                     Touched {
                         company,
-                        dates: was("date").into_iter().collect(),
-                        types: [kind.clone(), kind],
-                        number: gone["reference"].as_str().unwrap_or_default().to_owned(),
+                        dates,
+                        first: Some(types.clone()),
+                        types,
+                        earlier,
+                        number: text(gone, "reference"),
                         amount: 0,
                         changed: false,
                     }
@@ -270,14 +331,28 @@ impl Store {
                 place.insert(self.type_locks(one.company)?);
             }
             for lock in &company_locks[&one.company] {
-                if is(&lock.voucher_type) && one.dates.iter().any(|date| *date <= lock.through) {
+                let was = one
+                    .earlier
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&lock.voucher_type));
+                if (is(&lock.voucher_type) || was)
+                    && one.dates.iter().any(|date| *date <= lock.through)
+                {
                     return refuse(format!(
                         "{name}: {} vouchers are locked through {}",
                         lock.voucher_type, lock.through
                     ));
                 }
             }
-            if !limits.types.is_empty() && !limits.types.iter().any(|wanted| is(wanted)) {
+            let allowed = |types: &[String; 2]| {
+                limits
+                    .types
+                    .iter()
+                    .any(|wanted| types.iter().any(|name| name.eq_ignore_ascii_case(wanted)))
+            };
+            if !limits.types.is_empty()
+                && !(allowed(&one.types) && one.first.as_ref().is_none_or(allowed))
+            {
                 return refuse(format!(
                     "{name}: you may only enter {}. Someone else can approve it after proposal add",
                     limits.types.join(", ")

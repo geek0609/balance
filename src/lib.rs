@@ -1682,6 +1682,7 @@ impl Store {
                 "Voucher not found in the selected company".into(),
             ));
         }
+        details::fit_bill_references(&tx, voucher_id, draft.postings)?;
         let shared = costs::take_allocations(&tx, company_id, voucher_id)?;
         tx.change("DELETE FROM postings WHERE voucher_id = ?1", [voucher_id])?;
         tx.change("DELETE FROM gst_lines WHERE voucher_id = ?1", [voucher_id])?;

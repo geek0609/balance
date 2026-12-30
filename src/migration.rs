@@ -883,7 +883,9 @@ impl Run<'_, '_> {
             if index % 200 == 0 {
                 self.step("Ledgers", index, data.ledgers.len())?;
             }
-            if self.books.ledgers.contains_key(&key(&record.name)) {
+            if let Some(info) = self.books.ledgers.get(&key(&record.name)) {
+                let (id, category) = (info.id, info.category);
+                self.opening_of_known_ledger(record, id, category)?;
                 continue;
             }
             let conn = self.books.conn;
@@ -906,6 +908,61 @@ impl Run<'_, '_> {
         }
         self.count("Ledgers", data.ledgers.len(), added, failed);
         Ok(())
+    }
+
+    /// A ledger that was here already takes Tally's opening when it has none.
+    /// A different one is left for a person to look at.
+    fn opening_of_known_ledger(
+        &mut self,
+        record: &LedgerRecord,
+        id: i64,
+        category: Category,
+    ) -> Result<()> {
+        if record.opening == 0 && record.bills.is_empty() {
+            return Ok(());
+        }
+        let company = self.books.company;
+        let (entered, here): (i64, i64) = self.conn().read_row(
+            "SELECT COUNT(*), COALESCE(SUM(p.amount), 0) FROM postings p JOIN vouchers v ON v.id = p.voucher_id
+             WHERE v.company_id = ?1 AND p.ledger_id = ?2 AND EXISTS(
+                SELECT 1 FROM postings o JOIN company_controls c ON c.opening_difference_ledger_id = o.ledger_id
+                WHERE o.voucher_id = v.id AND c.company_id = v.company_id)",
+            params![company, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let reason = if entered == 0 && !self.linked("ledger", id)? {
+            match attempt(self.books.conn, || {
+                self.write_openings(record, id, category)
+            }) {
+                Ok(()) => return Ok(()),
+                Err(Error::Validation(reason)) => reason,
+                Err(other) => return Err(other),
+            }
+        } else if here != record.opening {
+            format!(
+                "The ledger was here already with an opening of {}, and Tally has {}. Set the right one with ledger opening",
+                crate::format_amount(here),
+                crate::format_amount(record.opening)
+            )
+        } else {
+            return Ok(());
+        };
+        self.except(
+            "Not imported",
+            format!("Opening of {}", record.name),
+            reason,
+            "",
+        );
+        Ok(())
+    }
+
+    /// Whether an earlier copy from Tally made this record.
+    fn linked(&self, kind: &str, id: i64) -> Result<bool> {
+        Ok(self.conn().read_row(
+            "SELECT EXISTS(SELECT 1 FROM imported_record_metadata WHERE company_id = ?1 AND kind = ?2 AND local_id = ?3)",
+            params![self.books.company, kind, id],
+            |r| r.get(0),
+        )?)
     }
 
     fn write_ledger(&self, record: &LedgerRecord) -> Result<LedgerInfo> {
@@ -1218,7 +1275,9 @@ impl Run<'_, '_> {
             if index % 200 == 0 {
                 self.step("Stock items", index, data.items.len())?;
             }
-            if self.books.items.contains_key(&key(&record.name)) {
+            if let Some((id, unit)) = self.books.items.get(&key(&record.name)) {
+                let (id, unit) = (*id, Arc::clone(unit));
+                self.opening_of_known_item(record, id, &unit)?;
                 continue;
             }
             let group = groups.get(&key(&record.parent)).copied().unwrap_or(primary);
@@ -1299,8 +1358,66 @@ impl Run<'_, '_> {
             ],
         )?;
         self.rates("StockItem", id, &record.rates)?;
+        self.write_opening_stock(record, id, &unit)?;
+        Ok((id, unit))
+    }
+
+    /// The same as for a ledger that was here already.
+    fn opening_of_known_item(
+        &mut self,
+        record: &source::ItemRecord,
+        id: i64,
+        unit: &UnitMeasure,
+    ) -> Result<()> {
+        if record.openings.is_empty() {
+            return Ok(());
+        }
+        let mut wanted = 0;
         for opening in &record.openings {
-            let quantity = self.quantity(&unit, &opening.quantity)?;
+            // One that cannot be read is told about when it is written.
+            wanted += self.quantity(unit, &opening.quantity).unwrap_or_default();
+        }
+        let (entered, here): (i64, i64) = self.conn().read_row(
+            "SELECT COUNT(*), COALESCE(SUM(quantity), 0) FROM stock_adjustments WHERE company_id = ?1 AND item_id = ?2 AND date <= ?3",
+            params![self.books.company, id, self.opening_date],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let reason = if entered == 0 && !self.linked("stockitem", id)? {
+            match attempt(self.books.conn, || {
+                self.write_opening_stock(record, id, unit)
+            }) {
+                Ok(()) => return Ok(()),
+                Err(Error::Validation(reason)) => reason,
+                Err(other) => return Err(other),
+            }
+        } else if here != wanted {
+            format!(
+                "The item was here already with an opening stock of {}, and Tally has {}. Correct it with item adjust",
+                crate::inventory::format_quantity(here.into()),
+                crate::inventory::format_quantity(wanted.into())
+            )
+        } else {
+            return Ok(());
+        };
+        self.except(
+            "Not imported",
+            format!("Opening of {}", record.name),
+            reason,
+            "",
+        );
+        Ok(())
+    }
+
+    fn write_opening_stock(
+        &self,
+        record: &source::ItemRecord,
+        id: i64,
+        unit: &UnitMeasure,
+    ) -> Result<()> {
+        let company = self.books.company;
+        let conn = self.conn();
+        for opening in &record.openings {
+            let quantity = self.quantity(unit, &opening.quantity)?;
             if quantity == 0 {
                 continue;
             }
@@ -1330,7 +1447,7 @@ impl Run<'_, '_> {
                 )?;
             }
         }
-        Ok((id, unit))
+        Ok(())
     }
 
     /// Quantities finer than the books keep are rounded to a thousandth.
@@ -2995,6 +3112,11 @@ pub(crate) mod tests {
         let company = store.companies().unwrap()[0].id;
         let vouchers = store.vouchers(company).unwrap().len();
         let again = run(&mut store, &data, Target::Existing(company));
+        let problems = store.migration_exceptions(again).unwrap();
+        assert!(
+            problems.iter().all(|e| !e.name.starts_with("Opening of")),
+            "{problems:?}"
+        );
         assert_eq!(store.vouchers(company).unwrap().len(), vouchers);
         assert!(store
             .migration_counts(again)

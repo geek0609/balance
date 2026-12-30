@@ -5,6 +5,7 @@
 use crate::sharing::Cached as _;
 use crate::{Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
 
 pub(crate) const TABLES: &[&str] = &[
     "voucher_types",
@@ -234,6 +235,53 @@ pub(crate) fn write_voucher_details(
         return Err(Error::Validation(
             "Voucher not found in the selected company".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Keep the bills a voucher names within what it comes to for the party. A
+/// single bill that is settled follows a smaller amount. Anything else is
+/// refused, since only a person can say which bills are meant.
+pub(crate) fn fit_bill_references(
+    conn: &Connection,
+    voucher: i64,
+    postings: &[crate::Posting],
+) -> Result<()> {
+    let mut found: BTreeMap<i64, Vec<(i64, String, i64)>> = BTreeMap::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT ledger_id, id, kind, amount FROM bill_references WHERE voucher_id = ?1 ORDER BY id",
+    )?;
+    let mut rows = statement.query([voucher])?;
+    while let Some(row) = rows.next()? {
+        found
+            .entry(row.get(0)?)
+            .or_default()
+            .push((row.get(1)?, row.get(2)?, row.get(3)?));
+    }
+    for (ledger, bills) in found {
+        let named: i128 = bills.iter().map(|bill| i128::from(bill.2)).sum();
+        let now: i128 = postings
+            .iter()
+            .filter(|posting| posting.ledger_id == ledger)
+            .map(|posting| i128::from(posting.amount))
+            .sum();
+        if named == 0 || (now.signum() == named.signum() && now.abs() >= named.abs()) {
+            continue;
+        }
+        match bills.as_slice() {
+            [(id, kind, _)] if kind == "Agst Ref" && now.signum() == named.signum() => {
+                conn.change(
+                    "UPDATE bill_references SET amount = ?1 WHERE id = ?2",
+                    params![now as i64, id],
+                )?;
+            }
+            _ => {
+                return Err(Error::Validation(
+                    "This voucher names bills that come to more than its new amount for the party. Delete it and enter it again with the bills"
+                        .into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
